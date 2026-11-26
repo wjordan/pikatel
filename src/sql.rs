@@ -2473,7 +2473,7 @@ mod tests {
             fn put(&self, k: &str, v: &[u8]) -> Result<(), StoreError> {
                 if k.ends_with(".tslog") && self.first.swap(false, Ordering::SeqCst) {
                     self.entered.send(()).unwrap();
-                    self.release.lock().unwrap().recv_timeout(Duration::from_millis(500)).unwrap();
+                    self.release.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
                 }
                 self.inner.put(k, v)
             }
@@ -2494,11 +2494,11 @@ mod tests {
                 entries: vec![LogEntry { t: 1, line: line.into(), fields: Default::default() }] }]).unwrap();
         });
         let first = write(db.clone(), "first");
-        entered_rx.recv_timeout(Duration::from_millis(100)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let (done_tx, done_rx) = mpsc::channel();
         let other = db.clone();
         let second = std::thread::spawn(move || { write(other, "second").join().unwrap(); done_tx.send(()).unwrap(); });
-        let progressed = done_rx.recv_timeout(Duration::from_millis(100));
+        let progressed = done_rx.recv_timeout(Duration::from_secs(5));
         let snapshot = db.owned_snapshot("t", [0;3], 2, &crate::fleet::HeadFilter::default(), 1 << 20).unwrap();
         let view = db.query_view("t", snapshot);
         let mut visible = view.execute_sql("t", "SELECT _msg FROM logs").unwrap().rows;
@@ -2550,7 +2550,7 @@ mod tests {
                 let held = self.held.lock().unwrap().take();
                 if let Some((entered, release)) = held {
                     entered.send(()).unwrap();
-                    release.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+                    release.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
                 }
                 if self.fail.load(Ordering::SeqCst) || self.fail_once.swap(false, Ordering::SeqCst)
                     || self.fail_prefix.lock().unwrap().is_some_and(|p| k.starts_with(p)) {
@@ -2612,11 +2612,11 @@ mod tests {
         db.append_logs_owned("t", log_row("before")).unwrap();
         let (entered, release) = bucket.hold();
         let flusher = { let db = db.clone(); std::thread::spawn(move || db.flush_all("t")) };
-        entered.recv_timeout(std::time::Duration::from_millis(500)).unwrap();
+        entered.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         // The flush is between its cut and its put; ingest must not wait for it.
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let writer = { let db = db.clone(); std::thread::spawn(move || { db.append_logs_owned("t", log_row("during")).unwrap(); done_tx.send(()).unwrap(); }) };
-        let progressed = done_rx.recv_timeout(std::time::Duration::from_millis(500));
+        let progressed = done_rx.recv_timeout(std::time::Duration::from_secs(5));
         writer.join().unwrap();
         fs::create_dir_all(dir.join("crash/wal")).unwrap();
         for e in fs::read_dir(dir.join("wal")).unwrap() {

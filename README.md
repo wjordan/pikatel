@@ -9,7 +9,7 @@ cargo build --release
 ./target/release/pikatel serve /var/lib/pikatel --port=8080 --s3-bucket=my-telemetry
 ```
 
-## stack scorecard
+## observability engine benchmarks
 
 Complete observability stacks averaged equally across logs, metrics, and traces on identical public corpora and verified query oracles. Multipliers compare each stack against `pikatel` (lower is better). Interactive charts live at [wjordan-pikatel-benchmarks.kedge.run](https://wjordan-pikatel-benchmarks.kedge.run).
 

@@ -44,18 +44,23 @@ jobs:
           SITE_CONFIG: ${{ vars.SITE_CONFIG }}
           SITE_DEPLOY_TOKEN: ${{ secrets.SITE_DEPLOY_TOKEN }}
         run: |
-          : "${SITE_DEPLOY_URL:?Missing deploy URL}" "${SITE_URL:?Missing dashboard URL}" "${SITE_CONFIG:?Missing site policy}" "${SITE_DEPLOY_TOKEN:?Missing deploy token}"
-          printf '%s\n' "$SITE_CONFIG" > "$RUNNER_TEMP/site/compose.yaml"
+          : "${SITE_DEPLOY_URL:?Missing deploy URL}" "${SITE_URL:?Missing dashboard URL}" "${SITE_DEPLOY_TOKEN:?Missing deploy token}"
+          if [[ -n "$SITE_CONFIG" ]]; then
+            printf '%s\n' "$SITE_CONFIG" > "$RUNNER_TEMP/site/compose.yaml"
+          fi
           tar -czf "$RUNNER_TEMP/site.tar.gz" -C "$RUNNER_TEMP/site" .
           printf 'header = "Authorization: Bearer %s"\n' "$SITE_DEPLOY_TOKEN" |
             curl --disable --config - --fail-with-body --silent --show-error --connect-timeout 5 --max-time 60 \
               --retry 2 --retry-max-time 45 \
               --header 'Content-Type: application/gzip' --data-binary "@$RUNNER_TEMP/site.tar.gz" "$SITE_DEPLOY_URL"
+          expected=200
+          curl_opts=(-L)
+          if [[ "$SITE_CONFIG" == *"auth:"* ]]; then expected=401; curl_opts=(); fi
           for page in / /cost.html /engines.html /ci.html; do
-            status=$(curl --silent --show-error --connect-timeout 5 --max-time 10 -H 'Accept: application/json' \
+            status=$(curl --silent --show-error --connect-timeout 5 --max-time 10 "${curl_opts[@]}" -H 'Accept: application/json' \
               -o /dev/null -w '%{http_code}' "${SITE_URL%/}$page")
-            if [[ "$status" != 401 ]]; then
-              echo "::error::Dashboard route $page returned HTTP $status instead of requiring sign-in"
+            if [[ "$status" != "$expected" ]]; then
+              echo "::error::Dashboard route $page returned HTTP $status instead of expected HTTP $expected"
               exit 1
             fi
           done

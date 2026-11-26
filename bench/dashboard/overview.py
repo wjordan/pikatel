@@ -1,4 +1,4 @@
-"""Stack scorecard and per-signal overview from suite bench-record/v1 archives."""
+"""Observability engine benchmarks and per-signal overview from suite bench-record/v1 archives."""
 import calendar
 import json
 import math
@@ -118,7 +118,7 @@ def build(records, history=None, current=None):
     records = [r for r in records if r["seed"] == 1 and r["benchmark"].split("/")[0] in SIGNALS]
     hero = [r for r in records if r["engine"]["name"] == HERO and r["engine"].get("commit") and not r["engine"].get("dirty")]
     if not hero:
-        return dict(signals=[], engines=[], host=None)
+        return dict(signals=[], engines=[], host=None, updated=None)
     host = engines.host_of(max(hero, key=epoch))
     runner_groups = any(r["host"].get("comparison") for r in hero)
     if not runner_groups:
@@ -133,7 +133,7 @@ def build(records, history=None, current=None):
     by_bench = defaultdict(lambda: defaultdict(list))
     for r in records:
         by_bench[r["benchmark"]][r["engine"]["name"]].append(r)
-    signals, seen = defaultdict(list), {}
+    signals, seen, updated = defaultdict(list), {}, None
     for key in sorted(by_bench, key=lambda k: (order.index(k) if k in order else len(order), k)):
         if active and runner_groups and key not in active:
             continue
@@ -184,6 +184,8 @@ def build(records, history=None, current=None):
                                series={e: [col.get(e, {}).get(card) for col in columns] for e in shown})
         for e, r in now.items():
             seen.setdefault(e, r)
+            if r.get("time") and (updated is None or r["time"] > updated):
+                updated = r["time"]
         x = []
         for p in points:
             sha = p["engine"]["commit"]
@@ -198,7 +200,7 @@ def build(records, history=None, current=None):
                  store=uses_store(r)) for e, r in seen.items()]
     return dict(signals=[dict(id=s, corpora=signals[s], rollup=rollup(signals[s], split_timing),
                               split_timing=split_timing) for s in SIGNALS if s in signals], engines=info,
-                host=None if runner_groups else dict(cpu=host[0], cores=host[1]))
+                host=None if runner_groups else dict(cpu=host[0], cores=host[1]), updated=updated)
 
 
 # ---- Stack scorecard + compact visual bars ----
@@ -218,6 +220,15 @@ def _fmt_pct(v):
 
 def _fmt_mib(v):
     return f"{v:,.0f} MiB" if v >= 20 else f"{v:.1f} MiB"
+
+
+def _fmt_updated(ts):
+    if not ts:
+        return ""
+    if "T" in ts and ts.endswith("Z"):
+        date, clock = ts[:-1].split("T", 1)
+        return f"{date} {clock[:5]} UTC"
+    return ts
 
 
 def _simple_bars(items, fmt, hero_id="pikatel", unit_mult=True):
@@ -280,7 +291,11 @@ def _stack_scorecard_html(data, cost_data):
         return ""
 
     months = cost_data["months"] if cost_data else cost_mod.KEPT
-    out = [f'<section class="scorecard"><div class="headline"><h1>Stack scorecard</h1>{cost_mod.months_bar(months)}</div>',
+    updated = data.get("updated") or max((e.get("time") for e in data.get("engines", []) if e.get("time")), default=None)
+    stamp = (f'<span class="updated">last updated <time datetime="{esc(updated)}">{esc(_fmt_updated(updated))}</time></span>'
+             if updated else "")
+    out = [f'<section class="scorecard"><div class="headline"><div class="headline-title">'
+           f'<h1>Observability engine benchmarks</h1>{stamp}</div>{cost_mod.months_bar(months)}</div>',
            '<p class="lead">Full observability stacks averaged equally across logs, metrics, and traces on identical public corpora and checked query oracles. Lower is better.</p>',
            cost_mod.cost_legend()]
 
@@ -404,7 +419,7 @@ def signal_card_html(card, signal, slots):
     bars_html = _simple_bars(items, fmt, hero_id=HERO)
     return (f'<article class="ov-card" data-card="{card["id"]}"><div class="metric-heading">'
             f'<h3>{esc(card["title"])}</h3>{card_info(card, signal)}</div>'
-            f'{bars_html}<div class="trend"></div></article>')
+            f'{bars_html}</article>')
 
 
 def page(data, cost_data=None):
@@ -460,7 +475,6 @@ def page(data, cost_data=None):
          "Every corpus runs on one runner, with each engine pinned to four processors. ") +
         "Simulated 10 ms S3 RTT; 512 MiB peak RSS cap for pikatel.",
         "Stack costs bytes-weight datasets within each signal and average logs, metrics, and traces equally. Managed list prices keep all ingested data searchable using each corpus's measured event, span, and active-series densities.",
-        "Trend lines show matching commits on the same corpora and query classes; hover or focus a plot to inspect without shifting layout.",
     ]
     out.append('<details class="about" id="method"><summary>Methodology &amp; pricing</summary><ul class="method">'
                + "".join(f"<li>{esc(p)}</li>" for p in points) +
@@ -472,15 +486,11 @@ def page(data, cost_data=None):
 
 def render(data, cost_data=None):
     here = Path(__file__).parent
-    payload = json.dumps(data, allow_nan=False, separators=(",", ":")).replace("<", "\\u003c")
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>pikatel · benchmarks</title><style>{(here / "dashboard.css").read_text()}</style></head>
+<title>pikatel · observability engine benchmarks</title><style>{(here / "dashboard.css").read_text()}</style></head>
 <body class="overview-page"><header><div class="frame mast"><strong>pikatel</strong><span>/</span> benchmarks
 <a href="index.html" aria-current="page">Overview</a><a href="cost.html">Cost</a><a href="engines.html">Queries</a><a href="ci.html">CI history</a></div></header>
 <main class="frame">{page(data, cost_data)}</main>
-<script type="application/json" id="overview-data">{payload}</script>
 <script>const OUTLIER = {cost_mod.OUTLIER}, CAP_PCT = {cost_mod.CAP_PCT}, DEFAULT_MONTHS = {cost_mod.KEPT};
-{(here / "plot.js").read_text()}
-{(here / "cost.js").read_text()}
-{(here / "overview.js").read_text()}</script></body></html>"""
+{(here / "cost.js").read_text()}</script></body></html>"""

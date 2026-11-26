@@ -107,7 +107,6 @@ for (const btn of document.querySelectorAll("[data-sig-tab]")) {
       b.setAttribute("aria-pressed", String(b.dataset.sigTab === sig));
     for (const p of document.querySelectorAll("[data-sig-panel]"))
       p.hidden = p.dataset.sigPanel !== sig;
-    if (typeof window.redrawTrends === "function") window.redrawTrends();
   });
 }
 

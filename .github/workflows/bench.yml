@@ -89,8 +89,10 @@ jobs:
           ALL: ${{ (github.ref == 'refs/heads/main' || inputs.all) && '--all' || '' }}
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq zlib1g-dev libzstd-dev  # older baselines link system zstd
-          # the branch's previous tip; its parent for a new branch or a manual run
-          if [ -z "$BEFORE" ] || ! git fetch --quiet --depth=1 origin "$BEFORE" 2>/dev/null; then BEFORE=HEAD~1; fi
+          # the branch's previous tip; its parent for a new branch or a manual run (or HEAD on a root commit)
+          if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git fetch --quiet --depth=1 origin "$BEFORE" 2>/dev/null; then
+            BEFORE=$(git rev-parse --verify HEAD~1 2>/dev/null || git rev-parse HEAD)
+          fi
           bench/bench build "$BEFORE"
           bench/bench build HEAD
           echo "before=$(git rev-parse "$BEFORE")" >> "$GITHUB_OUTPUT"
@@ -135,7 +137,7 @@ jobs:
           INDEX: ${{ strategy.job-index }}
         run: |
           chmod +x /tmp/pikatel-bench/build/*/pikatel/target/release/pikatel
-          git fetch --quiet --depth=1 origin "$BEFORE"
+          git cat-file -e "$BEFORE^{commit}" 2>/dev/null || git fetch --quiet --depth=1 origin "$BEFORE"
           if [ "$BENCHMARK" != coverage/api ]; then
             python3 -m pip install --quiet pyarrow==26.0.0
             bench/bench corpus prepare "${BENCHMARK#*/}" > /dev/null
@@ -295,10 +297,10 @@ jobs:
         env:
           ARCHIVE: ${{ steps.report.outputs.archive }}
         run: |
-          html="$RUNNER_TEMP/tsdb-bench-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.html"
+          html="$RUNNER_TEMP/pikatel-bench-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.html"
           PYTHONPATH=bench python3 -m dashboard.ci "$ARCHIVE" "$html" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "html=$html" >> "$GITHUB_OUTPUT"
-          engines="$RUNNER_TEMP/tsdb-engines-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.html"
+          engines="$RUNNER_TEMP/pikatel-engines-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.html"
           shopt -s nullglob
           records=(/tmp/pikatel-bench/shards/{logs,metrics,traces}/*/records.jsonl)
           if (( ${#records[@]} )); then  # the released engines were measured in this run

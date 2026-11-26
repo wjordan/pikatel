@@ -101,6 +101,18 @@ select {
 .headline {
   margin: 28px 0 12px;
 }
+.headline-title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px 14px;
+  flex-wrap: wrap;
+}
+.updated {
+  color: var(--muted);
+  font: 12px var(--mono);
+  opacity: 0.8;
+  white-space: nowrap;
+}
 h1,
 h2,
 h3,
