@@ -1,0 +1,115 @@
+# pikatel
+
+A single-binary observability engine for logs, metrics, and traces backed by object storage. It ingests OTLP/JSON, Prometheus remote-write, and Loki push over HTTP, packs telemetry into indexed S3 objects via [`zform`](https://github.com/wjordan/zform), and answers PromQL, LogQL, TraceQL, MCP, and optional DataFusion SQL.
+
+There is no UI, dashboard builder, or alerting engine inside it. Point Grafana at one URL for all three data sources, or let an agent query it over MCP during an incident.
+
+```sh
+cargo build --release
+./target/release/pikatel serve /var/lib/pikatel --port=8080 --s3-bucket=my-telemetry
+```
+
+## stack scorecard
+
+Complete observability stacks averaged equally across logs, metrics, and traces on identical public corpora and verified query oracles. Multipliers compare each stack against `pikatel` (lower is better). Interactive charts live at [wjordan-pikatel-benchmarks.kedge.run](https://wjordan-pikatel-benchmarks.kedge.run).
+
+| stack | binary size | stored / raw | cold query | warm query | 3-mo cost / TB |
+|---|---:|---:|---:|---:|---:|
+| **pikatel** | **8.2 MiB** (1x) | **5.6%** (1x) | **36 ms** (1x) | **4.2 ms** (1x) | **$5.80** (1x) |
+| Grafana OSS (Loki, Mimir, Tempo) | 377 MiB (46x) | 16.9% (3.0x) | 407 ms (11x) | 231 ms (55x) | $13.50 (2.3x) |
+| Victoria (VL, VM, VT) | 77 MiB (9.4x) | 17.0% (3.1x) | n/a | 22.1 ms (5.3x) | $31.53 (5.4x) |
+| GreptimeDB | 605 MiB (74x) | 19.0% (3.4x) | 340 ms (9.5x) | 67.2 ms (16x) | $88.81 (15x) |
+| OpenObserve | 195 MiB (24x) | 53.0% (9.5x) | 2,034 ms (57x) | 54.4 ms (13x) | $131 (23x) |
+| ClickHouse | 852 MiB (104x) | 13.2% (2.4x) | 223 ms (6.2x) | 20.3 ms (4.9x) | $840 (145x) |
+| Grafana Cloud Pro | n/a | n/a | n/a | n/a | $3,568 (615x) |
+| Datadog | n/a | n/a | n/a | n/a | $8,269 (1,426x) |
+
+<details>
+<summary>methodology and pricing</summary>
+
+Single-binary runs on four cores with a simulated 10 ms S3 RTT and a 512 MiB cap for `pikatel` (see [`bench/SPEC.md`](bench/SPEC.md)). Data comes from the 2026-11-22 sweep, with ClickHouse metrics re-run on 2026-11-23 after fixing inner-table cleanup.
+
+Self-hosted 3-month costs sum AWS us-east-1 Fargate vCPU, S3 PUT/LIST requests, and S3 Standard (or EBS gp3 for Victoria) storage per raw TB. Datasets are bytes-weighted within each signal and averaged equally across logs, metrics, and traces.
+
+Managed list prices keep all ingested data searchable using each corpus's measured density (594k log events/GB, 2.51M spans/GB, 386k active series per raw TB/month). Grafana Cloud Pro prices logs and traces at $0.45/GB plus $0.10/GB/month, and metrics at $6.50 per 1,000 DPM-normalized series. Datadog prices Flex Starter logs ($100/TB plus $0.60/M events/month), APM traces ($100/TB plus $1.70/M indexed spans), and custom metrics ($0.05/series/month).
+
+</details>
+
+## storage and compression
+
+All storage compression is delegated to [`zform`](https://github.com/wjordan/zform). Incoming rows land in a local WAL and in-memory head, then flush to `raw` objects in S3. Recent flushes merge into indexed `draft` objects. Full or aged groups compact once into final `1d` objects with learned templates, sparse JSON trees, cross-field rules, and a shared value dictionary.
+
+GH Archive 2020-06-17 hours 16 and 17 (<!--claim gh2h-rows-->250,493<!--/claim--> events, <!--claim gh2h-raw-mb-->999<!--/claim--> MB raw NDJSON, no profile supplied):
+
+<!--table gh2h-sizes-->
+| store | bytes | vs raw | vs zstd -3 |
+|---|---:|---:|---:|
+| zstd -3 of the NDJSON | 105,935,831 | 9.4x | 1.00 |
+| zstd -19 of the NDJSON | 74,818,606 | 13.4x | 1.42 |
+| pikatel, settled bucket | 40,383,540 | 24.7x | 2.62 |
+<!--/table-->
+
+Unstructured HDFS logs (400,000 lines) settle <!--claim hdfs-raw-ratio-->43x<!--/claim--> smaller than raw (<!--claim hdfs-vs-zstd19-->0.39x<!--/claim--> the size of `zstd -19`). Captured `node_exporter` metrics (<!--claim node-exporter-samples-->98,280<!--/claim--> samples) settle into <!--claim node-exporter-kb-->52.1<!--/claim--> kB, index and manifest included. Measurements marked in this file are checked by `bench/bench claims check` against [`bench/claims.jsonl`](bench/claims.jsonl).
+
+## interfaces
+
+| | endpoints |
+|---|---|
+| ingest logs | `POST /loki/api/v1/push`, `POST /v1/logs` (OTLP/JSON), `POST /insert/jsonline`, `POST /v1/logs/ingest` |
+| ingest metrics | `POST /api/v1/write` (remote-write protobuf v1/v2, text exposition, JSON), `POST /v1/metrics` (OTLP/JSON) |
+| ingest traces | `POST /v1/traces` (OTLP/JSON), `POST /v1/traces/ingest` |
+| query | Prometheus `/api/v1/query`, `query_range`, `labels`, `series`; Loki `/loki/api/v1/query_range`, `labels`, `series`, `index/volume`; Tempo `/api/traces/{id}`, `/api/search`, `/api/v2/search/tags`; optional `POST /v1/sql` |
+| agent tools | `POST /mcp`: hybrid BM25 + Model2Vec search, trace lookup, PromQL, optional SQL |
+| operate | `POST /v1/maintain`, `GET /v1/stats`, `GET /api/v1/status/cache`, `GET /healthz` |
+
+Tenant is selected via `X-Scope-OrgID` (default `default`). Set `--auth-token=TOKEN` or `PIKATEL_TOKEN` to require `Authorization: Bearer TOKEN` on every route except `/healthz`.
+
+<details>
+<summary>CLI and optional DataFusion SQL</summary>
+
+```sh
+pikatel serve <dir> --port=8080 [--s3-endpoint=https://... --s3-bucket=B --s3-region=R --owner=writer-1]
+pikatel ingest <file.ndjson[.gz] | -> --dir=<dir> --tenant=default
+pikatel maintain <dir> --tenant=default
+pikatel sql "SELECT ..." --dir=<dir>          # requires --features sql-datafusion
+pikatel inspect <dir>
+pikatel profile <dir> <tenant> show|train|set <hash>
+```
+
+SQL is an opt-in DataFusion addon (`cargo build --release --features sql-datafusion`, Rust 1.94+). Core protocols (HTTP, SigV4, protobuf, snappy, regex) stay in-tree so the default stripped binary stays at 8.2 MiB.
+
+</details>
+
+## building and testing
+
+Keep `pikatel/` and [`zform/`](https://github.com/wjordan/zform) side by side at the revision recorded in [`zform-commit`](zform-commit):
+
+```sh
+git clone https://github.com/wjordan/zform ../zform
+git -C ../zform checkout "$(cat zform-commit)"
+cargo build --release
+cargo test --release --workspace
+```
+
+Run benchmark suite checks:
+
+```sh
+PYTHONPATH=bench python3 -m unittest discover -s bench/tests
+bench/bench claims check
+```
+
+## documentation
+
+- [`docs/architecture.md`](docs/architecture.md): workspace layout and component boundaries
+- [`docs/storage.md`](docs/storage.md): S3 object lifecycle, manifests, compaction, and conditional `If-Match` ownership
+- [`docs/fleet.md`](docs/fleet.md): multi-writer pools, gateways, and live-head reads
+- [`docs/metrics-tsm2.md`](docs/metrics-tsm2.md): TSM2 metrics format, postings, and selective reads
+- [`docs/log-wal.md`](docs/log-wal.md): local WAL format and crash recovery
+- [`docs/scope.md`](docs/scope.md): supported protocols, query coverage, and intentional limits
+- [`docs/sql-datafusion.md`](docs/sql-datafusion.md): optional DataFusion SQL schemas and limits
+- [`docs/performance-limits.md`](docs/performance-limits.md): recorded architectural tradeoffs against other engines
+- [`bench/SPEC.md`](bench/SPEC.md): benchmark methodology, corpora, and scoring rules
+
+## license
+
+Apache License 2.0. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).

@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>CI history · pikatel</title>
+    <style>
+      /* dashboard.css */
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="frame mast">
+        <strong>pikatel</strong><span>/</span> benchmarks
+        <a class="site" href="index.html" hidden>Overview</a>
+        <a class="site" href="cost.html" hidden>Cost</a>
+        <a class="site" href="engines.html" hidden>Queries</a>
+        <a class="site" href="ci.html" aria-current="page" hidden>CI history</a>
+        <a href="https://github.com/wjordan/pikatel/actions/workflows/bench.yml"
+          >CI runs ↗</a
+        >
+      </div>
+    </header>
+    <main id="history-view" class="frame">
+      <div class="headline">
+        <h1>CI history</h1>
+        <label
+          >Branch
+          <select id="branch"></select
+        ></label>
+      </div>
+      <small id="last-measured" class="muted"></small>
+      <p id="warning" role="status"></p>
+      <nav aria-label="Signal" id="signals"></nav>
+      <div class="bar">
+        <div id="legend" aria-label="Visible corpora"></div>
+        <div class="chart-options">
+          <label
+            >Show
+            <select id="mode">
+              <option value="value">Measured values</option>
+              <option value="change">Change vs baseline</option>
+            </select></label
+          ><label
+            >History
+            <select id="window">
+              <option value="20">Last 20 runs</option>
+              <option value="50">Last 50 runs</option>
+              <option value="0">All runs</option>
+            </select></label
+          >
+        </div>
+      </div>
+      <p id="empty" hidden>No measurements for this selection.</p>
+      <div id="groups"></div>
+      <div id="run-details">
+        <details>
+          <summary>Suite comparisons</summary>
+          <label
+            >Run
+            <select id="report-run"></select
+          ></label>
+          <p id="run-links"></p>
+          <pre id="report"></pre>
+        </details>
+      </div>
+    </main>
+    <dialog id="detail" aria-labelledby="detail-title">
+      <div class="dialog-head">
+        <h2 id="detail-title"></h2>
+        <button id="close">Close</button>
+      </div>
+      <div id="detail-content"></div>
+    </dialog>
+    <script type="application/json" id="history">
+      "__TSDB_BENCH_HISTORY__"
+    </script>
+    <script>
+      /* plot.js */
+      /* dashboard.js */
+    </script>
+  </body>
+</html>

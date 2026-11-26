@@ -1,0 +1,4 @@
+#!/bin/sh
+# The benchmark suite's entrypoint; see bench/SPEC.md.
+here=$(dirname "$(readlink -f "$0")")
+PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m suite "$@"

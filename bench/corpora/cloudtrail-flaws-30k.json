@@ -1,0 +1,50 @@
+{
+  "schema": "telemetry-corpus/v1",
+  "id": "cloudtrail-flaws-30k",
+  "title": "AWS CloudTrail (flaws.cloud)",
+  "signal": "logs",
+  "format": "ndjson.gz",
+  "license": "unknown; published by Summit Route as a public dataset without a stated license",
+  "transform": "First 30,000 entries of the Records array of flaws_cloudtrail00.json.gz, each re-serialized as compact JSON on one line.",
+  "sources": [
+    "https://summitroute.com/downloads/flaws_cloudtrail_logs.tar"
+  ],
+  "prepare": {
+    "source": {
+      "url": "https://summitroute.com/downloads/flaws_cloudtrail_logs.tar",
+      "range": [
+        1024,
+        19210773
+      ],
+      "file": "flaws_cloudtrail00.json.gz",
+      "sha256": "62dadeb453cefd0ac3a863003fa340b09375380daac3009855907234fa42845e"
+    },
+    "records": "Records",
+    "take": 30000,
+    "source_rows": 100000
+  },
+  "rows": {
+    "kind": "json",
+    "time": "eventTime",
+    "time_format": "%Y-%m-%dT%H:%M:%SZ",
+    "labels": {
+      "source": "eventSource",
+      "region": "awsRegion"
+    },
+    "identifier": "sourceIPAddress",
+    "group": "eventName"
+  },
+  "expected": {
+    "rows": 30000,
+    "raw_bytes": 27267361,
+    "zstd3_bytes": 4015379,
+    "zstd19_bytes": 3667944
+  },
+  "files": [
+    {
+      "path": "cloudtrail-flaws-30k.gz",
+      "bytes": 4273515,
+      "sha256": "c365df716c3c2b1c2d226220238d516d73a07c8784b76026e4067cc71a5eccfd"
+    }
+  ]
+}

@@ -1,0 +1,44 @@
+{
+  "schema": "telemetry-corpus/v1",
+  "id": "hdfs-v1-400k",
+  "title": "HDFS logs (Loghub)",
+  "signal": "logs",
+  "format": "text.gz",
+  "license": "Loghub: free for research and academic use; no redistribution grant",
+  "transform": "First 400,000 lines of HDFS.log, unchanged.",
+  "sources": [
+    "https://zenodo.org/records/8196385/files/HDFS_v1.zip"
+  ],
+  "prepare": {
+    "source": {
+      "url": "https://zenodo.org/records/8196385/files/HDFS_v1.zip",
+      "file": "HDFS_v1.zip",
+      "sha256": "04f919f2185821f23f045dca611a7586429bdabc601bd7b43f30005f8e289b01"
+    },
+    "member": "HDFS.log",
+    "take": 400000,
+    "source_rows": 11175629
+  },
+  "rows": {
+    "kind": "text",
+    "pattern": "^(?P<time>\\d{6} \\d{6}) \\d+ (?P<level>\\w+) (?P<component>[^:]+):",
+    "time_format": "%y%m%d %H%M%S",
+    "labels": [
+      "level",
+      "component"
+    ]
+  },
+  "expected": {
+    "rows": 400000,
+    "raw_bytes": 56127397,
+    "zstd3_bytes": 5180931,
+    "zstd19_bytes": 3352113
+  },
+  "files": [
+    {
+      "path": "hdfs-v1-400k.gz",
+      "bytes": 5139016,
+      "sha256": "c039e3ab68242b52265a0e6102bda4b66171d1fdf0331717ac0da8235e9f34de"
+    }
+  ]
+}

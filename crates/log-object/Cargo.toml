@@ -1,0 +1,16 @@
+[package]
+name = "log-object"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Log and span object layout, indexes and selective reads over zform payloads"
+
+[dependencies]
+itoa = "1"
+resource-budget = { path = "../resource-budget" }
+telemetry-digest = { path = "../telemetry-digest" }
+zform.workspace = true
+
+[features]
+test-support = []

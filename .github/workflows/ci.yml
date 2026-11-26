@@ -1,0 +1,35 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: pikatel
+      - id: zform
+        run: echo "commit=$(cat pikatel/zform-commit)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          repository: wjordan/zform
+          path: zform
+          ref: ${{ steps.zform.outputs.commit }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Rust tests and checks
+        working-directory: pikatel
+        run: |
+          cargo check --workspace --all-targets
+          cargo test --release --workspace
+      - name: Benchmark suite tests and claims
+        working-directory: pikatel
+        run: |
+          PYTHONPATH=bench python3 -m unittest discover -s bench/tests
+          bench/bench claims check

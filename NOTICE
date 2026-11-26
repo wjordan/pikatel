@@ -1,0 +1,11 @@
+tsdb
+
+This product includes software derived from VictoriaMetrics
+(https://github.com/VictoriaMetrics/VictoriaMetrics),
+Copyright 2019-2026 VictoriaMetrics, Inc., licensed under the Apache License,
+Version 2.0.
+
+  - encoding.go: the int64 block codec (nearest-delta and delta-of-delta
+    encoding, gauge/counter detection, the zstd gain threshold) and the
+    float-to-decimal mapping are adapted from VictoriaMetrics' lib/encoding
+    and lib/decimal packages. The file header lists the modifications.

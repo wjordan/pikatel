@@ -1,0 +1,44 @@
+{
+  "schema": "telemetry-corpus/v1",
+  "id": "gharchive-2020-06-17-h16-20k",
+  "title": "GitHub events (GH Archive)",
+  "signal": "logs",
+  "format": "ndjson.gz",
+  "license": "CC-BY-4.0 (GH Archive); event content is subject to GitHub's terms",
+  "transform": "First 20,000 lines of the hour file, one GitHub event per line, unchanged.",
+  "sources": [
+    "https://data.gharchive.org/2020-06-17-16.json.gz"
+  ],
+  "prepare": {
+    "source": {
+      "url": "https://data.gharchive.org/2020-06-17-16.json.gz",
+      "file": "gharchive-2020-06-17-16.json.gz",
+      "sha256": "c7082d5c661b2e3298cb40e57ff55120926ed3762d4f1e8c7caf7b73e74481c9"
+    },
+    "take": 20000,
+    "source_rows": 126568
+  },
+  "rows": {
+    "kind": "json",
+    "time": "created_at",
+    "time_format": "%Y-%m-%dT%H:%M:%SZ",
+    "labels": {
+      "type": "type"
+    },
+    "identifier": "actor.login",
+    "group": "repo.name"
+  },
+  "expected": {
+    "rows": 20000,
+    "raw_bytes": 74350968,
+    "zstd3_bytes": 8255452,
+    "zstd19_bytes": 5868323
+  },
+  "files": [
+    {
+      "path": "gharchive-2020-06-17-h16-20k.gz",
+      "bytes": 10327605,
+      "sha256": "e2bd8e75efa949835d4b5defe902f809087b7b8a32f710a789a46e96e83449bf"
+    }
+  ]
+}

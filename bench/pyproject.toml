@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "telemetry-benchkit"
+version = "0.1.0"
+requires-python = ">=3.10"
+description = "Corpus contracts and shared fixtures for telemetry benchmarks"
+
+[tool.setuptools]
+packages = ["benchkit"]

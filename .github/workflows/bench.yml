@@ -1,0 +1,619 @@
+# Compares each push with the commit the branch pointed to before it (bench/SPEC.md).
+# One job builds both engines, one job per benchmark measures them back to back on the
+# same machine, and one job merges the records and gives the verdict.
+name: bench
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      all:
+        description: Include the slow benchmarks
+        type: boolean
+        default: false
+      engines:
+        description: Also measure the released engines and build the cross-engine page
+        type: boolean
+        default: false
+      sweep:
+        description: Run the full cross-engine suite on four runners
+        type: boolean
+        default: false
+      sweep_signals:
+        description: On a retry, rerun these comma-separated signals or corpus IDs
+        type: string
+        default: ''
+      sweep_reuse:
+        description: Previous sweep run ID and attempt, joined by a hyphen
+        type: string
+        default: ''
+      sweep_engine:
+        description: Engine commit to preserve when reusing earlier measurements
+        type: string
+        default: ''
+      sweep_overlay:
+        description: Additional retry run-attempt and its comma-separated corpora, separated by a colon
+        type: string
+        default: ''
+concurrency:
+  group: bench-${{ github.ref }}${{ inputs.sweep && '-sweep' || '' }}${{ inputs.sweep_reuse != '' && inputs.sweep && '-retry' || '' }}${{ inputs.sweep_signals }}
+  cancel-in-progress: true
+env:
+  PYTHONUNBUFFERED: "1"  # progress lines appear as they happen
+  # The suite's files go under /tmp: on these runners that is a disk, and the home
+  # directory is memory, which a large corpus or a kept engine directory exhausts.
+  BENCH_OUT: /tmp/pikatel-bench
+  BENCH_DATA: /tmp/pikatel-bench/data
+jobs:
+  plan:
+    if: ${{ !inputs.sweep }}
+    runs-on: kedge
+    timeout-minutes: 45
+    outputs:
+      before: ${{ steps.build.outputs.before }}
+      benchmarks: ${{ steps.build.outputs.benchmarks }}
+    steps:
+      - &checkout
+        uses: actions/checkout@v7
+        with:
+          path: pikatel
+          fetch-depth: 2
+      - &zform-pin
+        id: zform
+        run: echo "commit=$(cat pikatel/zform-commit)" >> "$GITHUB_OUTPUT"
+      - &zform
+        uses: actions/checkout@v7
+        with:
+          repository: wjordan/zform
+          path: zform
+          ref: ${{ steps.zform.outputs.commit }}
+          fetch-depth: 0  # the baseline can pin a different revision
+      - &rust
+        uses: dtolnay/rust-toolchain@stable
+      - &python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Check the suite
+        working-directory: pikatel
+        run: |
+          PYTHONPATH=bench python3 -m unittest discover -s bench/tests
+          bench/bench claims check
+      - name: Build both engines
+        id: build
+        working-directory: pikatel
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+          BENCH_HELD_OUT: ${{ secrets.BENCH_HELD_OUT }}
+          # the slow benchmarks run on main and on request
+          ALL: ${{ (github.ref == 'refs/heads/main' || inputs.all) && '--all' || '' }}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq zlib1g-dev libzstd-dev  # older baselines link system zstd
+          # the branch's previous tip; its parent for a new branch or a manual run
+          if [ -z "$BEFORE" ] || ! git fetch --quiet --depth=1 origin "$BEFORE" 2>/dev/null; then BEFORE=HEAD~1; fi
+          bench/bench build "$BEFORE"
+          bench/bench build HEAD
+          echo "before=$(git rev-parse "$BEFORE")" >> "$GITHUB_OUTPUT"
+          echo "benchmarks=$(bench/bench list --json $ALL)" >> "$GITHUB_OUTPUT"
+      # Jobs hand files on through the cache: artifact storage is a billed quota.
+      - uses: actions/cache/save@v6
+        with:
+          path: /tmp/pikatel-bench/build/*/pikatel/target/release/pikatel
+          key: bench-engines-${{ github.run_id }}
+  measure:
+    needs: plan
+    runs-on: kedge
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        benchmark: ${{ fromJSON(needs.plan.outputs.benchmarks) }}
+    steps:
+      - *checkout
+      - *zform-pin
+      - *zform
+      - *rust  # the compiler's version is part of a build's identity
+      - *python
+      - &engines
+        uses: actions/cache/restore@v6
+        with:
+          path: /tmp/pikatel-bench/build/*/pikatel/target/release/pikatel
+          key: bench-engines-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - uses: actions/cache@v6
+        with:
+          path: /tmp/pikatel-bench/data
+          key: bench-corpus-${{ matrix.benchmark }}-${{ hashFiles('pikatel/bench/corpora/*.json') }}
+      - name: Measure
+        working-directory: pikatel
+        shell: bash
+        env:
+          BENCHMARK: ${{ matrix.benchmark }}
+          BEFORE: ${{ needs.plan.outputs.before }}
+          BENCH_SEED: ${{ secrets.BENCH_SEED }}
+          BENCH_HELD_OUT: ${{ secrets.BENCH_HELD_OUT }}
+          INDEX: ${{ strategy.job-index }}
+        run: |
+          chmod +x /tmp/pikatel-bench/build/*/pikatel/target/release/pikatel
+          git fetch --quiet --depth=1 origin "$BEFORE"
+          if [ "$BENCHMARK" != coverage/api ]; then
+            python3 -m pip install --quiet pyarrow==26.0.0
+            bench/bench corpus prepare "${BENCHMARK#*/}" > /dev/null
+          fi
+          # Both engines are measured here, one after the other, so a comparison never
+          # crosses machines. A wrong answer is judged when the records are merged.
+          # A failed run keeps its engine directory, which is no use here and would travel with the records.
+          measure() { bench/bench run --select "$BENCHMARK" "$@" || true; rm -rf /tmp/pikatel-bench/runs/*/work; }
+          measure --commit "$BEFORE" --run-id before
+          measure --commit HEAD --run-id after
+          if [ -n "$BENCH_SEED" ]; then  # again on data nobody optimizing locally has seen
+            measure --commit "$BEFORE" --seed "$BENCH_SEED" --run-id before-seed > /dev/null
+            measure --commit HEAD --seed "$BENCH_SEED" --run-id after-seed > /dev/null
+          fi
+          mkdir -p /tmp/pikatel-bench/shards && mv /tmp/pikatel-bench/runs /tmp/pikatel-bench/shards/$INDEX
+      - uses: actions/cache/save@v6
+        with:
+          path: /tmp/pikatel-bench/shards/${{ strategy.job-index }}
+          key: bench-records-${{ github.run_id }}-${{ strategy.job-index }}
+  # pikatel and the released engines of one signal, one after another on one machine, so
+  # the cross-engine page never compares times across machines.
+  engines:
+    needs: plan
+    if: ${{ github.ref == 'refs/heads/main' || inputs.engines }}
+    runs-on: kedge
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {signal: logs, others: loki victorialogs}
+          - {signal: metrics, others: prometheus victoriametrics greptimedb}
+          - {signal: traces, others: tempo}
+    steps:
+      - *checkout
+      - *zform-pin
+      - *zform
+      - *rust
+      - *python
+      - *engines
+      - uses: actions/cache@v6
+        with:
+          path: /tmp/pikatel-bench/data
+          key: bench-corpus-${{ matrix.signal }}-${{ hashFiles('pikatel/bench/corpora/*.json') }}
+      - uses: actions/cache@v6
+        with:
+          path: /tmp/pikatel-bench/engines  # the pinned release archives, unpacked
+          key: bench-released-${{ matrix.signal }}-${{ hashFiles('pikatel/bench/suite/engines.py') }}
+      - name: Measure
+        working-directory: pikatel
+        shell: bash
+        env:
+          SIGNAL: ${{ matrix.signal }}
+          OTHERS: ${{ matrix.others }}
+        run: |
+          chmod +x /tmp/pikatel-bench/build/*/pikatel/target/release/pikatel
+          python3 -m pip install --quiet pyarrow==26.0.0
+          for id in $(bench/bench list --json | python3 -c 'import json, sys; print(*json.load(sys.stdin))'); do
+            if [ "${id%%/*}" = "$SIGNAL" ]; then bench/bench corpus prepare "${id#*/}" > /dev/null; fi
+          done
+          # an engine that answers wrongly still has a record, and the page says so
+          bench/bench run --commit HEAD --select "$SIGNAL/" --run-id pikatel || true
+          for engine in $OTHERS; do bench/bench run --engine "$engine" --run-id "$engine" || true; done
+          rm -rf /tmp/pikatel-bench/runs/*/work
+          mkdir -p /tmp/pikatel-bench/shards && mv /tmp/pikatel-bench/runs /tmp/pikatel-bench/shards/$SIGNAL
+      - uses: actions/cache/save@v6
+        with:
+          path: /tmp/pikatel-bench/shards/${{ matrix.signal }}
+          key: bench-records-${{ github.run_id }}-${{ matrix.signal }}
+  compare:
+    needs: [plan, measure, engines]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    permissions:
+      contents: write  # publish HTML to the private benchmark reports release
+    runs-on: kedge
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *python
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Collect the shards
+        # one cache per measuring job; the cache action restores one key, so this loops
+        run: npm install --silent --no-save --prefix "$RUNNER_TEMP/kit" @actions/cache@6.3.0
+      - uses: actions/github-script@v8
+        env:
+          BENCHMARKS: ${{ needs.plan.outputs.benchmarks }}
+        with:
+          script: |
+            const cache = require(process.env.RUNNER_TEMP + '/kit/node_modules/@actions/cache');
+            const shards = [...JSON.parse(process.env.BENCHMARKS).keys(), 'logs', 'metrics', 'traces'];
+            for (const shard of shards) {
+              const hit = await cache.restoreCache(['/tmp/pikatel-bench/shards/' + shard], `bench-records-${context.runId}-${shard}`);
+              core.info(`${shard}: ${hit ? 'restored' : 'none'}`);
+            }
+      - name: Compare
+        working-directory: pikatel
+        shell: bash
+        env:
+          BENCHMARKS: ${{ needs.plan.outputs.benchmarks }}
+        run: |
+          cache="/tmp/pikatel-bench"
+          for run in before after before-seed after-seed; do
+            files=("$cache"/shards/*/"$run"/records.jsonl)
+            if [ -e "${files[0]}" ]; then mkdir -p "$cache/runs/$run" && cat "${files[@]}" > "$cache/runs/$run/records.jsonl"; fi
+          done
+          # A release can fix a wrong answer, so a run may hold failed checks; it may not
+          # lack a benchmark or hold one that crashed.
+          PYTHONPATH=bench python3 - <<'PYTHON'
+          import json, os, sys
+          from pathlib import Path
+          from suite import record
+          runs = Path("/tmp/pikatel-bench/runs")
+          for run in sorted(p.name for p in runs.iterdir()) if runs.is_dir() else []:
+              rows = record.load(runs / run)
+              if sorted(r["benchmark"] for r in rows) != sorted(json.loads(os.environ["BENCHMARKS"])) or any("run" in r["phases"] for r in rows):
+                  sys.exit(f"Incomplete or crashed run: {run}")
+          if not (runs / "before").is_dir() or not (runs / "after").is_dir():
+              sys.exit("No measurements")
+          PYTHON
+          bench/bench compare before after | tee "$cache/compare.txt"
+          if [ -d "$cache/runs/before-seed" ]; then
+            bench/bench compare before-seed after-seed | tee "$cache/compare-seed.txt"
+          fi
+      - name: Collect comparison records
+        id: report
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          report_dir="/tmp/pikatel-bench"
+          files=()
+          for file in runs/before/records.jsonl runs/after/records.jsonl compare.txt compare-seed.txt; do
+            if [[ -s "$report_dir/$file" ]]; then files+=("$file"); fi
+          done
+          if (( ${#files[@]} == 0 )); then
+            echo 'Benchmark measurements unavailable. See the first failed step.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # pikatel and the released engines as measured side by side: the overview's lines
+          for file in "$report_dir"/shards/{logs,metrics,traces}/*/records.jsonl; do
+            name="engines/${file#"$report_dir"/shards/}"
+            if [[ -s "$file" ]]; then
+              mkdir -p "$report_dir/${name%/*}" && cp "$file" "$report_dir/$name" && files+=("$name")
+            fi
+          done
+          printf '%s\n' "$GITHUB_REF_NAME" > "$report_dir/ref.txt"
+          files+=(ref.txt)
+          archive="$RUNNER_TEMP/comparisons/$GITHUB_SHA/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tar.gz"
+          mkdir -p "$(dirname "$archive")"
+          tar -czf "$archive" -C "$report_dir" "${files[@]}"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+      - name: Render comparison
+        id: render
+        if: ${{ !cancelled() && steps.report.outputs.archive != '' }}
+        working-directory: pikatel
+        env:
+          ARCHIVE: ${{ steps.report.outputs.archive }}
+        run: |
+          html="$RUNNER_TEMP/tsdb-bench-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.html"
+          PYTHONPATH=bench python3 -m dashboard.ci "$ARCHIVE" "$html" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "html=$html" >> "$GITHUB_OUTPUT"
+          engines="$RUNNER_TEMP/tsdb-engines-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.html"
+          shopt -s nullglob
+          records=(/tmp/pikatel-bench/shards/{logs,metrics,traces}/*/records.jsonl)
+          if (( ${#records[@]} )); then  # the released engines were measured in this run
+            bench/bench engines "${records[@]}" --output "$engines" > /dev/null
+            echo "engines=$engines" >> "$GITHUB_OUTPUT"
+          fi
+        shell: bash
+      - name: Publish interactive report
+        id: publish
+        if: ${{ !cancelled() && steps.render.outputs.html != '' }}
+        uses: actions/github-script@v8
+        env:
+          REPORT: ${{ steps.render.outputs.html }}
+          ENGINES: ${{ steps.render.outputs.engines }}
+        with:
+          script: |
+            const {readFile} = require('node:fs/promises');
+            const {basename} = require('node:path');
+            const repo = context.repo;
+            const month = new Date().toISOString().slice(0, 7);
+            const tag = 'benchmark-reports-' + month;
+            const getRelease = () => github.rest.repos.getReleaseByTag({...repo, tag});
+            let release;
+            try {
+              release = await getRelease();
+            } catch (e) {
+              if (e.status !== 404) throw e;
+              try {
+                release = await github.rest.repos.createRelease({
+                  ...repo, tag_name: tag, target_commitish: context.payload.repository.default_branch,
+                  name: 'Benchmark reports · ' + month, prerelease: true, make_latest: 'false',
+                  body: 'Download an HTML report and open it in a browser. Filenames include the Actions run ID and attempt.'
+                });
+              } catch (createError) {
+                if (createError.status !== 422) throw createError;
+                release = await getRelease(); // another run may have created this month's release
+              }
+            }
+            for (const [output, file] of [['url', process.env.REPORT], ['engines', process.env.ENGINES]]) {
+              if (!file) continue;
+              const asset = await github.rest.repos.uploadReleaseAsset({
+                ...repo, release_id: release.data.id, name: basename(file),
+                data: await readFile(file), headers: {'content-type': 'text/html'}
+              });
+              core.setOutput(output, asset.data.browser_download_url);
+            }
+      - name: Link dashboards
+        if: ${{ !cancelled() }}
+        env:
+          REPORT_URL: ${{ steps.publish.outputs.url }}
+          ENGINES_URL: ${{ steps.publish.outputs.engines }}
+          HISTORY_URL: ${{ vars.BENCH_DASHBOARD_URL }}
+        run: |
+          if [[ -n "$REPORT_URL" ]]; then echo "[Download this run’s interactive HTML report]($REPORT_URL)" >> "$GITHUB_STEP_SUMMARY"; fi
+          if [[ -n "$ENGINES_URL" ]]; then echo "[Download this run’s cross-engine page]($ENGINES_URL)" >> "$GITHUB_STEP_SUMMARY"; fi
+          if [[ -n "$HISTORY_URL" ]]; then
+            site="${HISTORY_URL%/}"
+            printf '\nBenchmark dashboard · [Overview](%s/) · [Engines](%s/engines.html) · [CI history](%s/ci.html)\n' "$site" "$site" "$site" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Archive benchmark reports
+        if: ${{ !cancelled() && steps.report.outputs.archive != '' && vars.BENCH_REPORTS_BUCKET != '' }}
+        continue-on-error: true
+        shell: bash
+        env:
+          archive: ${{ steps.report.outputs.archive }}
+          BENCH_REPORTS_BUCKET: ${{ vars.BENCH_REPORTS_BUCKET }}
+          AWS_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: ${{ secrets.BENCH_REPORTS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.BENCH_REPORTS_SECRET_ACCESS_KEY }}
+        run: |
+          : "${AWS_ACCESS_KEY_ID:?Set BENCH_REPORTS_ACCESS_KEY_ID}" "${AWS_SECRET_ACCESS_KEY:?Set BENCH_REPORTS_SECRET_ACCESS_KEY}"
+          digest=$(sha256sum "$archive")
+          key="comparisons/$GITHUB_SHA/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tar.gz"
+          printf 'user = "%s:%s"\n' "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" |
+            curl --disable --config - --fail --silent --show-error --retry 2 --connect-timeout 5 --max-time 15 \
+              --aws-sigv4 "aws:amz:$AWS_REGION:s3" --header 'Content-Type: application/gzip' \
+              --header "x-amz-content-sha256: ${digest%% *}" --upload-file "$archive" \
+              "https://$BENCH_REPORTS_BUCKET.s3.$AWS_REGION.amazonaws.com/$key"
+          printf 'Archived benchmark reports to s3://%s/%s\n' "$BENCH_REPORTS_BUCKET" "$key"
+  sweep-plan:
+    if: ${{ inputs.sweep }}
+    runs-on: kedge
+    timeout-minutes: 45
+    outputs:
+      benchmarks: ${{ steps.build.outputs.benchmarks }}
+      matrix: ${{ steps.build.outputs.matrix }}
+      engine: ${{ steps.build.outputs.engine }}
+      release-cache: ${{ steps.releases.outputs.key }}
+    steps:
+      - *checkout
+      - *zform-pin
+      - *zform
+      - *rust
+      - *python
+      - uses: actions/cache/restore@v6
+        if: ${{ inputs.sweep_reuse != '' }}
+        with:
+          path: /tmp/pikatel-bench/build/*/pikatel/target/release/pikatel
+          key: bench-sweep-build-${{ inputs.sweep_reuse }}
+          fail-on-cache-miss: true
+      - name: Build the engine
+        id: build
+        working-directory: pikatel
+        env:
+          SIGNALS: ${{ inputs.sweep_signals }}
+          REUSE: ${{ inputs.sweep_reuse }}
+          ENGINE_REF: ${{ inputs.sweep_engine || github.sha }}
+        run: |
+          if [[ ! "$ENGINE_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'The engine reference must be a full commit SHA.' >&2
+            exit 1
+          fi
+          if [[ -n "$SIGNALS" && ( ! "$REUSE" =~ ^[0-9]+-[0-9]+$ || "$ENGINE_REF" == "$GITHUB_SHA" ) ]]; then
+            echo 'Selective reruns require the earlier run-attempt and engine commit.' >&2
+            exit 1
+          fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq zlib1g-dev libzstd-dev
+          git cat-file -e "$ENGINE_REF^{commit}" || git fetch --no-tags --depth=1 origin "$ENGINE_REF"
+          engine=$(git rev-parse --verify "$ENGINE_REF^{commit}")
+          bench/bench build "$engine"
+          benchmarks=$(bench/bench list --sweep --json)
+          matrix=$(python3 -c 'import json, sys; selection = sys.argv[1].split(","); print(json.dumps([b for b in json.load(sys.stdin) if not sys.argv[1] or b in selection or b.split("/", 1)[0] in selection]))' "$SIGNALS" <<< "$benchmarks")
+          if [[ "$matrix" == '[]' ]]; then echo 'No benchmarks match the sweep selection.' >&2; exit 1; fi
+          printf 'engine=%s\nbenchmarks=%s\nmatrix=%s\n' "$engine" "$benchmarks" "$matrix" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/save@v6
+        with:
+          path: /tmp/pikatel-bench/build/*/pikatel/target/release/pikatel
+          key: bench-sweep-build-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Identify pinned engine releases
+        id: releases
+        working-directory: pikatel
+        env:
+          ARCH: ${{ runner.arch }}
+          MATRIX: ${{ steps.build.outputs.matrix }}
+        run: |
+          PYTHONPATH=bench python3 - <<'PY'
+          import hashlib, json, os
+          from suite.engines import ENGINES, SWEEP_ENGINES
+          signals = {b.split('/')[0] for b in json.loads(os.environ['MATRIX'])}
+          names = {name for signal in signals for name in SWEEP_ENGINES[signal]} - {'pikatel'}
+          pins = '\n'.join(f'{name} {ENGINES[name].version} {ENGINES[name].sha256}' for name in sorted(names))
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write(f"key=bench-sweep-releases-{os.environ['ARCH']}-{hashlib.sha256(pins.encode()).hexdigest()}\n")
+          PY
+      - uses: actions/cache@v6
+        id: release-cache
+        with:
+          path: /tmp/pikatel-bench/engines
+          key: ${{ steps.releases.outputs.key }}
+      - name: Prepare pinned engine releases
+        if: ${{ steps.release-cache.outputs.cache-hit != 'true' }}
+        working-directory: pikatel
+        env:
+          MATRIX: ${{ steps.build.outputs.matrix }}
+        run: |
+          PYTHONPATH=bench python3 - <<'PY'
+          import json, os
+          from concurrent.futures import ThreadPoolExecutor
+          from suite.__main__ import out_root
+          from suite.engines import ENGINES, SWEEP_ENGINES
+          signals = {b.split('/')[0] for b in json.loads(os.environ['MATRIX'])}
+          names = {name for signal in signals for name in SWEEP_ENGINES[signal]} - {'pikatel'}
+          (out_root() / 'engines').mkdir(parents=True, exist_ok=True)
+          with ThreadPoolExecutor(3) as pool:
+              for binary in pool.map(lambda name: ENGINES[name].prepare(out_root() / 'engines'), sorted(names)):
+                  print(binary)
+          PY
+  sweep:
+    needs: sweep-plan
+    runs-on: kedge
+    timeout-minutes: 120  # a streamed benchmark is ten minutes an engine
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        benchmark: ${{ fromJSON(needs.sweep-plan.outputs.matrix) }}
+    steps:
+      - *checkout
+      - *zform-pin
+      - *zform
+      - *rust
+      - *python
+      - uses: actions/cache/restore@v6
+        with:
+          path: /tmp/pikatel-bench/build/*/pikatel/target/release/pikatel
+          key: bench-sweep-build-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v6
+        with:
+          path: /tmp/pikatel-bench/engines
+          key: ${{ needs.sweep-plan.outputs.release-cache }}
+      - uses: actions/cache@v6
+        with:
+          path: /tmp/pikatel-bench/data
+          key: bench-sweep-corpus-${{ strategy.job-index }}-${{ hashFiles('pikatel/bench/corpora/*.json') }}
+      - name: Measure all engines on this corpus
+        working-directory: pikatel
+        env:
+          BENCHMARK: ${{ matrix.benchmark }}
+          BENCH_HOST_GROUP: ${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+          ENGINE_COMMIT: ${{ needs.sweep-plan.outputs.engine }}
+        run: |
+          git cat-file -e "$ENGINE_COMMIT^{commit}" || git fetch --no-tags --depth=1 origin "$ENGINE_COMMIT"
+          chmod +x /tmp/pikatel-bench/build/*/pikatel/target/release/pikatel
+          python3 -m pip install --quiet pyarrow==26.0.0
+          mkdir -p "$BENCH_OUT/sweep"
+          if [[ "$BENCHMARK" != coverage/api ]]; then bench/bench corpus prepare "${BENCHMARK#*/}"; fi
+          for engine in $(bench/bench engines-for "$BENCHMARK"); do
+            args=()
+            if [[ "$engine" == pikatel ]]; then args=(--commit "$ENGINE_COMMIT"); fi
+            if bench/bench run --engine "$engine" --jobs 1 --select "$BENCHMARK" --run-id "$engine" "${args[@]}"; then
+              echo "$engine passed" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "$engine failed checks or crashed" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            mkdir -p "$BENCH_OUT/sweep/$engine"
+            if [[ -s "$BENCH_OUT/runs/$engine/records.jsonl" ]]; then
+              cp "$BENCH_OUT/runs/$engine/records.jsonl" "$BENCH_OUT/sweep/$engine/records.jsonl"
+            fi
+          done
+      - uses: actions/cache/save@v6
+        if: ${{ !cancelled() }}
+        with:
+          path: /tmp/pikatel-bench/sweep
+          key: bench-sweep-data-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+  sweep-report:
+    needs: [sweep-plan, sweep]
+    if: ${{ !cancelled() && needs.sweep-plan.result == 'success' }}
+    runs-on: kedge
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *python
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: npm install --silent --no-save --prefix "$RUNNER_TEMP/kit" @actions/cache@6.3.0
+      - uses: actions/github-script@v8
+        env:
+          BENCHMARKS: ${{ needs.sweep-plan.outputs.benchmarks }}
+          MATRIX: ${{ needs.sweep-plan.outputs.matrix }}
+          REUSE: ${{ inputs.sweep_reuse }}
+          OVERLAY: ${{ inputs.sweep_overlay }}
+        with:
+          script: |
+            const cache = require(process.env.RUNNER_TEMP + '/kit/node_modules/@actions/cache');
+            const fs = require('node:fs');
+            fs.mkdirSync('/tmp/pikatel-bench/engines', {recursive: true});
+            const matrix = JSON.parse(process.env.MATRIX);
+            const benchmarks = JSON.parse(process.env.BENCHMARKS);
+            const [overlayRun, overlaySelection] = process.env.OVERLAY.split(':');
+            const selectors = overlaySelection?.split(',') || [];
+            const overlay = benchmarks.filter(b => selectors.includes(b) || selectors.includes(b.split('/')[0]));
+            for (const [idx, benchmark] of benchmarks.entries()) {
+              const path = '/tmp/pikatel-bench/sweep';
+              const current = matrix.indexOf(benchmark);
+              const previous = overlay.indexOf(benchmark);
+              const key = current >= 0 ? `bench-sweep-data-${context.runId}-${process.env.GITHUB_RUN_ATTEMPT}-${current}` :
+                previous >= 0 ? `bench-sweep-data-${overlayRun}-${previous}` : `bench-sweep-data-${process.env.REUSE}-${idx}`;
+              let hit = await cache.restoreCache([path], key);
+              for (let i = 0; current < 0 && !hit && i < 12; i++) {
+                await new Promise(resolve => setTimeout(resolve, 10000));
+                hit = await cache.restoreCache([path], key);
+              }
+              if (hit) fs.renameSync(path, '/tmp/pikatel-bench/engines/' + idx);
+              else core.warning('Missing shard ' + idx);
+            }
+      - name: Assemble sweep archive
+        id: report
+        working-directory: pikatel
+        env:
+          BENCHMARKS: ${{ needs.sweep-plan.outputs.benchmarks }}
+          ENGINE_COMMIT: ${{ needs.sweep-plan.outputs.engine }}
+        run: |
+          PYTHONPATH=bench python3 - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          from suite import record
+          from suite.engines import SWEEP_ENGINES
+          expected = {(b, e) for b in json.loads(os.environ['BENCHMARKS']) for e in SWEEP_ENGINES[b.split('/')[0]]}
+          rows = [r for p in (Path(os.environ['BENCH_OUT']) / 'engines').glob('*/*/records.jsonl') for r in record.load(p)]
+          present = {(r['benchmark'], r['engine']['name']) for r in rows}
+          if present != expected or len(rows) != len(expected):
+              sys.exit(f'Incomplete sweep: missing {sorted(expected - present)}, unexpected {sorted(present - expected)}')
+          builds = {(r['engine']['commit'], r['engine']['binary_sha256']) for r in rows if r['engine']['name'] in ('pikatel', 'tsdb-rs')}
+          if len(builds) != 1 or next(iter(builds))[0] != os.environ['ENGINE_COMMIT']:
+              sys.exit('The sweep shards measured different pikatel builds')
+          for benchmark in json.loads(os.environ['BENCHMARKS']):
+              groups = {r['host'].get('comparison') for r in rows if r['benchmark'] == benchmark}
+              if len(groups) != 1 or None in groups:
+                  sys.exit(f'The engines for {benchmark} ran on different runners')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              summary.write(f"{len(rows)} benchmark records, {sum(r['correct'] for r in rows)} passed every check.\n")
+          PY
+          cd "$BENCH_OUT"
+          printf '%s\n' "$GITHUB_REF_NAME" > ref.txt
+          printf '%s\n' "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > sweep.txt
+          archive="$RUNNER_TEMP/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tar.gz"
+          tar -czf "$archive" engines ref.txt sweep.txt
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+      - name: Archive sweep records
+        env:
+          archive: ${{ steps.report.outputs.archive }}
+          BENCH_REPORTS_BUCKET: ${{ vars.BENCH_REPORTS_BUCKET }}
+          AWS_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: ${{ secrets.BENCH_REPORTS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.BENCH_REPORTS_SECRET_ACCESS_KEY }}
+          HISTORY_URL: ${{ vars.BENCH_DASHBOARD_URL }}
+        run: |
+          : "${AWS_ACCESS_KEY_ID:?Set BENCH_REPORTS_ACCESS_KEY_ID}" "${AWS_SECRET_ACCESS_KEY:?Set BENCH_REPORTS_SECRET_ACCESS_KEY}"
+          digest=$(sha256sum "$archive")
+          key="comparisons/$GITHUB_SHA/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tar.gz"
+          printf 'user = "%s:%s"\n' "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" |
+            curl --disable --config - --fail --silent --show-error --retry 2 --connect-timeout 5 --max-time 15 \
+              --aws-sigv4 "aws:amz:$AWS_REGION:s3" --header 'Content-Type: application/gzip' \
+              --header "x-amz-content-sha256: ${digest%% *}" --upload-file "$archive" \
+              "https://$BENCH_REPORTS_BUCKET.s3.$AWS_REGION.amazonaws.com/$key"
+          if [[ -n "$HISTORY_URL" ]]; then printf '[Benchmark dashboard](%s/)\n' "${HISTORY_URL%/}" >> "$GITHUB_STEP_SUMMARY"; fi

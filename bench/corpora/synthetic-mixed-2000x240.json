@@ -1,0 +1,31 @@
+{
+  "schema": "telemetry-corpus/v1",
+  "id": "synthetic-mixed-2000x240",
+  "signal": "metrics",
+  "format": "MTB1",
+  "license": "Apache-2.0",
+  "transform": "benchkit.generate_metrics('mixed', 2000, 240): counters, gauges, histogram buckets and constants, 15 s apart.",
+  "sources": [],
+  "prepare": {
+    "generate": {
+      "kind": "mixed",
+      "series": 2000,
+      "points": 240
+    }
+  },
+  "rows": {
+    "kind": "mtb"
+  },
+  "expected": {
+    "series": 2000,
+    "samples": 480000,
+    "raw_bytes": 7680000
+  },
+  "files": [
+    {
+      "path": "synthetic-mixed-2000x240.mtb",
+      "bytes": 7921900,
+      "sha256": "8b949d43c70a8cfd60e8067da53f81dfd5cb8304ed21fe4e6a6207470b565ef1"
+    }
+  ]
+}

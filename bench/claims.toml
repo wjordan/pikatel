@@ -1,0 +1,31 @@
+# Published numbers and the benchmark results behind them (bench/SPEC.md, Published numbers).
+# `bench/bench claims update RUN` rewrites the spans in `documents` and claims.jsonl.
+# `{expression}` or `{expression|format spec}` is computed from the benchmark's record:
+# `<phase>.<metric>` and `corpus.<fact>`; the default format is `,.0f`.
+documents = ["README.md"]
+
+[claim."logs/gharchive-2020-06-17-h16-17"]
+gh2h-rows = "{corpus.rows}"
+gh2h-raw-mb = "{corpus.raw_bytes / 1000000}"
+gh2h-stored-mb = "{settle.stored_bytes / 1000000|.1f}"
+gh2h-vs-zstd3 = "{corpus.zstd3_bytes / settle.stored_bytes|.1f}x"
+gh2h-ingest-rss-mib = "{ingest.peak_rss_bytes / 1048576}"
+gh2h-settle-rss-mib = "{settle.peak_rss_bytes / 1048576}"
+
+[claim."logs/hdfs-v1-400k"]
+hdfs-raw-ratio = "{corpus.raw_bytes / settle.stored_bytes|.0f}x"
+hdfs-vs-zstd19 = "{settle.stored_bytes / corpus.zstd19_bytes|.2f}x"
+
+[claim."metrics/node-exporter-1638x60"]
+node-exporter-samples = "{corpus.samples}"
+node-exporter-kb = "{settle.stored_bytes / 1000|.1f}"
+
+[table.gh2h-sizes]
+benchmark = "logs/gharchive-2020-06-17-h16-17"
+header = ["store", "bytes", "vs raw", "vs zstd -3"]
+align = "lrrr"
+rows = [
+  ["zstd -3 of the NDJSON", "{corpus.zstd3_bytes|,.0f}", "{corpus.raw_bytes / corpus.zstd3_bytes|.1f}x", "1.00"],
+  ["zstd -19 of the NDJSON", "{corpus.zstd19_bytes|,.0f}", "{corpus.raw_bytes / corpus.zstd19_bytes|.1f}x", "{corpus.zstd3_bytes / corpus.zstd19_bytes|.2f}"],
+  ["pikatel, settled bucket", "{settle.stored_bytes|,.0f}", "{corpus.raw_bytes / settle.stored_bytes|.1f}x", "{corpus.zstd3_bytes / settle.stored_bytes|.2f}"],
+]

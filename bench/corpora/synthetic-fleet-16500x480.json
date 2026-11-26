@@ -1,0 +1,32 @@
+{
+  "schema": "telemetry-corpus/v1",
+  "id": "synthetic-fleet-16500x480",
+  "title": "Generated fleet, 500 instances",
+  "signal": "metrics",
+  "format": "MTB1",
+  "license": "Apache-2.0",
+  "transform": "benchkit.synthetic.generate_fleet(500, 480): 30 series an instance, 15 s apart; counters reset at restarts, a tenth of the instances leave halfway and as many join.",
+  "sources": [],
+  "prepare": {
+    "generate": {
+      "kind": "fleet",
+      "instances": 500,
+      "points": 480
+    }
+  },
+  "rows": {
+    "kind": "mtb"
+  },
+  "expected": {
+    "series": 16500,
+    "samples": 7200000,
+    "raw_bytes": 115200000
+  },
+  "files": [
+    {
+      "path": "synthetic-fleet-16500x480.mtb",
+      "bytes": 117322408,
+      "sha256": "d692bf11b260e23c667bd1eabf03662828097b4e0d55891ad871b1217c882eeb"
+    }
+  ]
+}

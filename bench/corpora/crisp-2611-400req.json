@@ -1,0 +1,34 @@
+{
+  "schema": "telemetry-corpus/v1",
+  "id": "crisp-2611-400req",
+  "title": "CRISP traces (Uber)",
+  "signal": "traces",
+  "format": "otlp-json-lines.gz",
+  "license": "CC-BY-4.0 (CRISP)",
+  "transform": "First 400 lines of crisp2611.otlp.jsonl.gz, the OTLP/JSON export that bench/traces/fetch.py --only crisp2611 builds from a stratified sample of the CRISP archive; one trace per line.",
+  "sources": [
+    "https://zenodo.org/api/records/24065087/files/CRISP-main.zip/content"
+  ],
+  "prepare": {
+    "source": {
+      "built_by": "python3 bench/traces/fetch.py OUT --only crisp2611",
+      "file": "crisp2611.otlp.jsonl.gz",
+      "sha256": "e01dfb05d1352c2d230c48279e0ab5c5057a7562ffd37afd44ab739a5c827c44"
+    },
+    "take": 400,
+    "source_rows": 4096
+  },
+  "expected": {
+    "rows": 400,
+    "raw_bytes": 9533560,
+    "zstd3_bytes": 1037344,
+    "zstd19_bytes": 751528
+  },
+  "files": [
+    {
+      "path": "crisp-2611-400req.gz",
+      "bytes": 1042087,
+      "sha256": "c6c6680cdab87438eee5ffc709ec47611e55a25ab282175cb4ae87f70a5de9e1"
+    }
+  ]
+}

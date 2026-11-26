@@ -1,0 +1,140 @@
+{
+  "demo": {
+    "url": "https://storage.googleapis.com/hyperdx/sample.tar.gz?generation=1792769529451107",
+    "sha256": "833fe6c5787bb9a72ea6637592932ee286c726eead0194d546b59e931b2e6c4c",
+    "bytes": 7359635,
+    "license": "not specified in sample guide",
+    "source": "OpenTelemetry demo capture"
+  },
+  "rcaeval": {
+    "url": "https://huggingface.co/datasets/phamquiluan/RCAEval/resolve/afeacb11bcc94dadfd1c8f483ee4377b2b8b614e/re2ob_checkoutservice_delay_1/traces.parquet",
+    "sha256": "a86818c7ab72aa360c3d81aafd9c4dc6a4da0ef75204cbf3a0c70d07a1fd44da",
+    "bytes": 10233639,
+    "source_rows": 405229,
+    "license": "MIT",
+    "case": "re2ob_checkoutservice_delay_1"
+  },
+  "crisp2611": {
+    "url": "https://zenodo.org/api/records/24065087/files/CRISP-main.zip/content",
+    "archive_bytes": 2404750139,
+    "published_archive_md5": "be5f2443b604e8ec9035ad35c5ea0cb1",
+    "license": "CC-BY-4.0",
+    "sample": "16 archive-order strata x 256 complete trace files",
+    "trace_files": 4096,
+    "verification": "downloaded range SHA-256 and every selected ZIP member CRC; whole archive MD5 not verified",
+    "ranges": [
+      {
+        "first": 1858284266,
+        "last": 1858837665,
+        "sha256": "aafca794c6f0efeab3521cfbe761c38622eb4ffa3eace83ed43951808a17fb50",
+        "first_member": "CRISP-main/data/bottom-up-trace/00000003c9a2831a.json",
+        "last_member": "CRISP-main/data/bottom-up-trace/00004423ac8169fa.json"
+      },
+      {
+        "first": 1873125632,
+        "last": 1873889180,
+        "sha256": "ddb7ae99ad6e5293132b94522d3204bd14d5c7ae1790bb35617fa965476b1a23",
+        "first_member": "CRISP-main/data/bottom-up-trace/001350e90b0cb22a.json",
+        "last_member": "CRISP-main/data/bottom-up-trace/0014297ff56ea7aa.json"
+      },
+      {
+        "first": 1895220546,
+        "last": 1898296777,
+        "sha256": "176e12fadf19035c8ef6892774c3247e32675d014fa84788e1e8894eabd7eca8",
+        "first_member": "CRISP-main/data/bottom-up-trace/02a779f5c085e363.json",
+        "last_member": "CRISP-main/data/bottom-up-trace/0315b143257493f9.json"
+      },
+      {
+        "first": 1938732644,
+        "last": 1939356859,
+        "sha256": "752543938864e472b5e98d6ae450b6680cfb579d66af2ae0b94a19ef07831d19",
+        "first_member": "CRISP-main/data/bottom-up-trace/0d6c96433fb6e95f.json",
+        "last_member": "CRISP-main/data/bottom-up-trace/0de052f3eb81e50d.json"
+      },
+      {
+        "first": 1976794103,
+        "last": 1977838678,
+        "sha256": "21f547f480d162f5eedf9d8431fd741cebc3e47cf5fea8ea12bdedc759a40f21",
+        "first_member": "CRISP-main/data/bottom-up-trace/1846f4621febff36.json",
+        "last_member": "CRISP-main/data/bottom-up-trace/18b65e0ec60bbaef.json"
+      },
+      {
+        "first": 2009229091,
+        "last": 2013095287,
+        "sha256": "2e91f3335900e4fdde247d6370a2a03ad8da892f0dc6d7f129bda67e7279a996",
+        "first_member": "CRISP-main/data/bottom-up-trace/231f1deeba970eee.json",
+        "last_member": "CRISP-main/data/bottom-up-trace/239e4b540b01c0a6.json"
+      },
+      {
+        "first": 2050367814,
+        "last": 2051310337,
+        "sha256": "14827e9d9e22ab47fd14716de6eb6227e73efdff932557c97d7bfa195d919bc3",
+        "first_member": "CRISP-main/data/bottom-up-trace/2e23b9cfe107e125.json",
+        "last_member": "CRISP-main/data/bottom-up-trace/2e98f619f350d976.json"
+      },
+      {
+        "first": 2088931327,
+        "last": 2090234585,
+        "sha256": "b8f770a3e0e16940f7208157d30e0769d69f2a82dc56a0c9a524b18447fee03b",
+        "first_member": "CRISP-main/data/bottom-up-trace/39315e0a4b0772f9.json",
+        "last_member": "CRISP-main/data/bottom-up-trace/399918d12565bb92.json"
+      },
+      {
+        "first": 2119148636,
+        "last": 2119946003,
+        "sha256": "9cfb9b2fdeb4a432576913fd941f71245414af2dfa7a6d62cf4688ba6b654627",
+        "first_member": "CRISP-main/data/bottom-up-trace/446e1cb668698c3e.json",
+        "last_member": "CRISP-main/data/bottom-up-trace/44de215ef4855246.json"
+      },
+      {
+        "first": 2162455956,
+        "last": 2163645763,
+        "sha256": "3c51eb7ed21bd39ece4d7c336fa51bfe2ae90d85460e2f791455ce1e222118dc",
+        "first_member": "CRISP-main/data/bottom-up-trace/4f8206fd0d97fd5d.json",
+        "last_member": "CRISP-main/data/bottom-up-trace/4ff9579fb2c2c8cb.json"
+      },
+      {
+        "first": 2192808200,
+        "last": 2193745112,
+        "sha256": "d2f70d676a20494e5b7cfd04f13dc95eb5322fbc0fcf1080744ee42032b5b2a7",
+        "first_member": "CRISP-main/data/bottom-up-trace/5ab6e78413a9dd7b.json",
+        "last_member": "CRISP-main/data/bottom-up-trace/5b2b0b0864856751.json"
+      },
+      {
+        "first": 2224494052,
+        "last": 2225321204,
+        "sha256": "d285adb1401cd4a0fe3d32eaf55a24fa3c5388008acdcf3811e74b14fb38eb5f",
+        "first_member": "CRISP-main/data/bottom-up-trace/65d66f5952e770f5.json",
+        "last_member": "CRISP-main/data/bottom-up-trace/665cd0cbb41aa716.json"
+      },
+      {
+        "first": 2270351002,
+        "last": 2271805707,
+        "sha256": "d395ad5c9951e67d1cbd2ec797f71c3005d8790f21f0f53678c4114de0c93699",
+        "first_member": "CRISP-main/data/bottom-up-trace/71149d294efcc4ae.json",
+        "last_member": "CRISP-main/data/bottom-up-trace/71886976fafb420f.json"
+      },
+      {
+        "first": 2314844591,
+        "last": 2315551681,
+        "sha256": "7c1d3bcc34d378898311b2ef572c83b553da10ead6ad2efa30551bbef6f236ef",
+        "first_member": "CRISP-main/data/bottom-up-trace/7c2f38f3053371b6.json",
+        "last_member": "CRISP-main/data/bottom-up-trace/7ca1e0b5ddf8ed43.json"
+      },
+      {
+        "first": 2339038184,
+        "last": 2340349026,
+        "sha256": "2da0363f62cb35b93c2f06383c3b6f998657fcfa5a9b1c9c94a7802d52fbe0bb",
+        "first_member": "CRISP-main/data/bottom-up-trace/a0a485e0eec3c9b3.json",
+        "last_member": "CRISP-main/data/bottom-up-trace/a2c41510aec1f5f0.json"
+      },
+      {
+        "first": 2363725364,
+        "last": 2364751321,
+        "sha256": "24ae04dec2df2185a7f241679245a858adcfa789a78fee913adea25c90a2d363",
+        "first_member": "CRISP-main/data/bottom-up-trace/d2c99b23a585635f.json",
+        "last_member": "CRISP-main/data/bottom-up-trace/d4afdda40abdd69e.json"
+      }
+    ]
+  }
+}

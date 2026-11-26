@@ -1,0 +1,22 @@
+{
+  "schema": "telemetry-corpus/v1",
+  "id": "smoke-metrics-v1",
+  "signal": "metrics",
+  "format": "MTB1",
+  "license": "Apache-2.0",
+  "transform": "Two fixed series; timestamps in milliseconds. No sampling or external input.",
+  "sources": [],
+  "expected": {
+    "series": 2,
+    "samples": 6,
+    "min_t": 0,
+    "max_t": 30000
+  },
+  "files": [
+    {
+      "path": "smoke-metrics-v1.mtb",
+      "bytes": 213,
+      "sha256": "26ab98257c64000a5df28c5628d9ad5506c8a7cddf6ddef20f14d92a100148b2"
+    }
+  ]
+}

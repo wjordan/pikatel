@@ -1,0 +1,55 @@
+[workspace]
+members = [".", "crates/resource-budget", "crates/log-object", "crates/telemetry-digest"]
+resolver = "3"
+
+[workspace.dependencies]
+zform = { path = "../zform/crates/zform" }
+
+[package]
+name = "pikatel"
+version = "0.1.0"
+edition = "2024"
+description = "Single-binary multi-signal observability engine (logs, metrics, traces) backed by object storage"
+license = "Apache-2.0"
+repository = "https://github.com/wjordan/pikatel"
+readme = "README.md"
+
+[features]
+default = ["jemalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
+# Compiles jemalloc statistics in for `jemalloc_stats`; separate so the default allocator build is unchanged.
+jemalloc-stats = ["jemalloc", "dep:tikv-jemalloc-sys", "tikv-jemalloc-sys/stats"]
+sql-datafusion = ["dep:datafusion", "dep:tokio", "dep:futures", "dep:async-trait"]
+
+[lib]
+name = "pikatel"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pikatel"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[dependencies]
+zform.workspace = true
+log-object = { path = "crates/log-object" }
+telemetry-digest = { path = "crates/telemetry-digest" }
+resource-budget = { path = "crates/resource-budget" }
+libc = "0.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1.0.11"
+datafusion = { version = "55.0.0", default-features = false, features = ["sql", "recursive_protection", "datetime_expressions", "string_expressions", "unicode_expressions", "regex_expressions", "math_expressions"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
+futures = { version = "0.3", optional = true }
+async-trait = { version = "0.1", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = { version = "0.7", optional = true }
+tikv-jemalloc-sys = { version = "0.7", optional = true }
+
+[dev-dependencies]
+log-object = { path = "crates/log-object", features = ["test-support"] }

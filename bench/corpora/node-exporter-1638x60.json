@@ -1,0 +1,28 @@
+{
+  "schema": "telemetry-corpus/v1",
+  "id": "node-exporter-1638x60",
+  "title": "node_exporter, one host",
+  "signal": "metrics",
+  "format": "jsonl.gz",
+  "license": "Apache-2.0",
+  "root": "repo",
+  "transform": "Recorded node_exporter labels and 60 consecutive values per series; timestamps are synthetic, 15 s apart from 1700000000000 ms.",
+  "sources": [],
+  "rows": {
+    "kind": "values-jsonl",
+    "start_ms": 1700000000000,
+    "interval_ms": 15000
+  },
+  "expected": {
+    "series": 1638,
+    "samples": 98280,
+    "raw_bytes": 1572480
+  },
+  "files": [
+    {
+      "path": "testdata/node_exporter.jsonl.gz",
+      "bytes": 112965,
+      "sha256": "1e3f954964f848179131462284566d52740efbd0329f7ffd4de50ae260377584"
+    }
+  ]
+}

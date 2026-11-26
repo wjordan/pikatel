@@ -1,0 +1,62 @@
+name: Publish benchmark dashboard
+on:
+  workflow_run:
+    workflows: [bench]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.head_repository.full_name == github.repository &&
+        (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    environment: bench-dashboard
+    concurrency:
+      group: bench-dashboard
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build dashboard from the private archive
+        env:
+          BENCH_REPORTS_BUCKET: ${{ vars.BENCH_REPORTS_BUCKET }}
+          AWS_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: ${{ secrets.ARCHIVE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.ARCHIVE_SECRET_ACCESS_KEY }}
+        run: |
+          : "${BENCH_REPORTS_BUCKET:?Missing reports bucket}" "${AWS_ACCESS_KEY_ID:?Missing archive key}" "${AWS_SECRET_ACCESS_KEY:?Missing archive secret}"
+          bench/bench dashboard --output "$RUNNER_TEMP/site"
+      - name: Deploy dashboard
+        env:
+          SITE_DEPLOY_URL: ${{ vars.SITE_DEPLOY_URL }}
+          SITE_URL: ${{ vars.SITE_URL }}
+          SITE_CONFIG: ${{ vars.SITE_CONFIG }}
+          SITE_DEPLOY_TOKEN: ${{ secrets.SITE_DEPLOY_TOKEN }}
+        run: |
+          : "${SITE_DEPLOY_URL:?Missing deploy URL}" "${SITE_URL:?Missing dashboard URL}" "${SITE_CONFIG:?Missing site policy}" "${SITE_DEPLOY_TOKEN:?Missing deploy token}"
+          printf '%s\n' "$SITE_CONFIG" > "$RUNNER_TEMP/site/compose.yaml"
+          tar -czf "$RUNNER_TEMP/site.tar.gz" -C "$RUNNER_TEMP/site" .
+          printf 'header = "Authorization: Bearer %s"\n' "$SITE_DEPLOY_TOKEN" |
+            curl --disable --config - --fail-with-body --silent --show-error --connect-timeout 5 --max-time 60 \
+              --retry 2 --retry-max-time 45 \
+              --header 'Content-Type: application/gzip' --data-binary "@$RUNNER_TEMP/site.tar.gz" "$SITE_DEPLOY_URL"
+          for page in / /cost.html /engines.html /ci.html; do
+            status=$(curl --silent --show-error --connect-timeout 5 --max-time 10 -H 'Accept: application/json' \
+              -o /dev/null -w '%{http_code}' "${SITE_URL%/}$page")
+            if [[ "$status" != 401 ]]; then
+              echo "::error::Dashboard route $page returned HTTP $status instead of requiring sign-in"
+              exit 1
+            fi
+          done
+          printf '[Benchmark dashboard](%s/)\n' "${SITE_URL%/}" >> "$GITHUB_STEP_SUMMARY"
