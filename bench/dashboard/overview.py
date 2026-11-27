@@ -14,7 +14,7 @@ from .engines import HERO, SIGNALS, esc, normalize_records, num, uses_store
 
 REPO = Path(__file__).resolve().parents[2]
 CARDS = (("cold", "Cold query", "ms", ""), ("warm", "Warm query", "ms", ""),
-         ("size", "Stored / raw", "%", ""), ("ingest", "Ingest CPU", "s/GB", ""))
+         ("size", "Storage ratio", "%", ""), ("ingest", "Ingest CPU", "s/GB", ""))
 QUERY_METRICS = {"cold": "cold_time", "warm": "query_time"}
 ENGINE_LABELS = {"pikatel": "pikatel", "tsdb-rs": "pikatel", "victorialogs": "VictoriaLogs",
                  "victoriametrics": "VictoriaMetrics", "victoriatraces": "VictoriaTraces",
@@ -314,7 +314,7 @@ def _stack_scorecard_html(data, cost_data):
             f'{cost_bars}</article>'
         )
 
-    # 2. Four compact visual cards: Cold query -> Warm query -> Stored / raw -> Binary size
+    # 2. Four compact visual cards: Cold query -> Warm query -> Storage ratio -> Binary size
     cards_html = [
         ('<article class="ov-card"><div class="metric-heading"><h3>Cold query</h3>'
          '<small class="muted">ms · S3 engines</small></div>'
@@ -324,8 +324,8 @@ def _stack_scorecard_html(data, cost_data):
          '<small class="muted">ms · all engines</small></div>'
          + _simple_bars([dict(s, value=s["warm"]) for s in stacks], _fmt_ms)
          + '</article>'),
-        ('<article class="ov-card"><div class="metric-heading"><h3>Stored / raw</h3>'
-         '<small class="muted">settled size</small></div>'
+        ('<article class="ov-card"><div class="metric-heading"><h3>Storage ratio</h3>'
+         '<small class="muted">% of raw input</small></div>'
          + _simple_bars([dict(s, value=s["size"]) for s in stacks], _fmt_pct)
          + '</article>'),
         ('<article class="ov-card"><div class="metric-heading"><h3>Binary size</h3>'
@@ -378,7 +378,7 @@ def _stack_scorecard_html(data, cost_data):
             )
     out.append(
         '<div class="table-wrap score-table-wrap"><table class="score-table" data-score-table>'
-        f'<thead><tr><th>Stack</th><th>Binary size</th><th>Stored / raw</th><th>Cold query</th><th>Warm query</th>'
+        f'<thead><tr><th>Stack</th><th>Binary size</th><th>Storage ratio</th><th>Cold query</th><th>Warm query</th>'
         f'<th data-cost-head>{months}-mo cost / TB</th></tr></thead><tbody>{"".join(trows)}</tbody></table></div></section>'
     )
     return "\n".join(out)
@@ -388,7 +388,7 @@ def card_info(card, signal):
     id = card["id"]
     datasets = signal["corpora"]
     if id == "size":
-        intro = "Final stored bytes ÷ raw input bytes."
+        intro = "Stored bytes after compaction as a percentage of raw input bytes (lower is smaller)."
     elif id == "ingest":
         intro = "CPU seconds to ingest and settle one raw GB."
     elif id == "cold":

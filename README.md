@@ -13,7 +13,7 @@ cargo build --release
 
 Complete observability stacks averaged equally across logs, metrics, and traces on identical public corpora and verified query oracles. Multipliers compare each stack against `pikatel` (lower is better). Interactive charts live at [wjordan-pikatel-benchmarks.kedge.run](https://wjordan-pikatel-benchmarks.kedge.run).
 
-| stack | binary size | stored / raw | cold query | warm query | 3-mo cost / TB |
+| stack | binary size | storage ratio | cold query | warm query | 3-mo cost / TB |
 |---|---:|---:|---:|---:|---:|
 | **pikatel** | **8.2 MiB** (1x) | **5.6%** (1x) | **36 ms** (1x) | **4.2 ms** (1x) | **$5.80** (1x) |
 | Grafana OSS (Loki, Mimir, Tempo) | 377 MiB (46x) | 16.9% (3.0x) | 407 ms (11x) | 231 ms (55x) | $13.50 (2.3x) |

@@ -4,6 +4,8 @@
 name: bench
 on:
   push:
+  schedule:
+    - cron: '17 7 * * *'  # daily cross-engine sweep on main (07:17 UTC)
   workflow_dispatch:
     inputs:
       all:
@@ -35,7 +37,7 @@ on:
         type: string
         default: ''
 concurrency:
-  group: bench-${{ github.ref }}${{ inputs.sweep && '-sweep' || '' }}${{ inputs.sweep_reuse != '' && inputs.sweep && '-retry' || '' }}${{ inputs.sweep_signals }}
+  group: bench-${{ github.ref }}${{ (inputs.sweep || github.event_name == 'schedule') && '-sweep' || '' }}${{ inputs.sweep_reuse != '' && inputs.sweep && '-retry' || '' }}${{ inputs.sweep_signals }}
   cancel-in-progress: true
 env:
   PYTHONUNBUFFERED: "1"  # progress lines appear as they happen
@@ -45,7 +47,7 @@ env:
   BENCH_DATA: /tmp/pikatel-bench/data
 jobs:
   plan:
-    if: ${{ !inputs.sweep }}
+    if: ${{ !inputs.sweep && github.event_name != 'schedule' }}
     runs-on: kedge
     timeout-minutes: 45
     outputs:
@@ -381,7 +383,7 @@ jobs:
               "https://$BENCH_REPORTS_BUCKET.s3.$AWS_REGION.amazonaws.com/$key"
           printf 'Archived benchmark reports to s3://%s/%s\n' "$BENCH_REPORTS_BUCKET" "$key"
   sweep-plan:
-    if: ${{ inputs.sweep }}
+    if: ${{ inputs.sweep || github.event_name == 'schedule' }}
     runs-on: kedge
     timeout-minutes: 45
     outputs:
