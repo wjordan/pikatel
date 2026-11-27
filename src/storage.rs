@@ -789,43 +789,17 @@ pub struct S3Bucket {
     host: String,
     /// Idle keep-alive connections to `ep`; each sits between complete responses.
     pool: Mutex<Vec<Conn>>,
-    /// Whether the endpoint enforces PUT preconditions; probed beside the first `put`, or by
-    /// the first `put_if`.
-    conditional: std::sync::OnceLock<bool>,
-    /// The probe's key, deleted beside the next conditional write rather than in a round of its own.
-    probe_key: Mutex<Option<String>>,
+    /// Whether the endpoint enforces PUT preconditions (`If-None-Match` / `If-Match`).
+    /// Assumed true (AWS S3, Tigris, R2, GCS, MinIO, etc.); flipped to false with a warning
+    /// if the endpoint rejects conditional headers with 400 or 501.
+    conditional: AtomicBool,
 }
 
 impl S3Bucket {
     pub fn new(cfg: S3Config) -> Result<Arc<Self>, StoreError> {
         let ep = Endpoint::parse(&cfg.endpoint).map_err(StoreError::Io)?;
         let host = ep.host_header();
-        Ok(Arc::new(Self { cfg, ep, host, pool: Mutex::new(Vec::new()), conditional: std::sync::OnceLock::new(), probe_key: Mutex::new(None) }))
-    }
-
-    /// Creates one probe key twice with `If-None-Match: *`: an endpoint that enforces PUT
-    /// preconditions refuses the second. One that ignores or rejects the header gets
-    /// `put_if`'s compare-then-write instead, and a warning.
-    fn conditional(&self) -> Result<bool, StoreError> {
-        use std::hash::{BuildHasher, Hasher};
-        if let Some(&known) = self.conditional.get() {
-            return Ok(known);
-        }
-        let key = format!("_probe/{:016x}", std::collections::hash_map::RandomState::new().build_hasher().finish());
-        let uri = self.uri_for_key(&key);
-        let create = || self.request("PUT", &uri, &[], &[("if-none-match", "*")], b"").map(|r| r.0);
-        let enforced = match create()? {
-            // A retried first request can meet its own earlier attempt.
-            412 => true,
-            200..=299 => create()? == 412,
-            s @ (500 | 502 | 503 | 504) => return Err(StoreError::Io(format!("S3 PUT {key} status {s}"))),
-            _ => false,
-        };
-        *self.probe_key.lock().unwrap() = Some(key);
-        if !enforced {
-            eprintln!("warning: {} does not enforce conditional writes; a second writer using this owner ID is detected by a read before each manifest write, not atomically", self.cfg.endpoint);
-        }
-        Ok(*self.conditional.get_or_init(|| enforced))
+        Ok(Arc::new(Self { cfg, ep, host, pool: Mutex::new(Vec::new()), conditional: AtomicBool::new(true) }))
     }
 
     /// Computes AWS Signature Version 4 `Authorization` header value.
@@ -1092,14 +1066,7 @@ impl ObjectStore for S3Bucket {
 
     fn put(&self, key: &str, data: &[u8]) -> Result<(), StoreError> {
         let uri = self.uri_for_key(key);
-        // An object's PUT precedes the manifest write that names it, which needs the probe.
-        // A failed probe is retried there.
-        let (status, _, _) = std::thread::scope(|s| {
-            let probe = self.conditional.get().is_none().then(|| s.spawn(|| self.conditional()));
-            let sent = self.request("PUT", &uri, &[], &[], data);
-            if let Some(probe) = probe { let _ = probe.join(); }
-            sent
-        })?;
+        let (status, _, _) = self.request("PUT", &uri, &[], &[], data)?;
         if (200..300).contains(&status) {
             Ok(())
         } else {
@@ -1117,23 +1084,9 @@ impl ObjectStore for S3Bucket {
     }
 
     fn put_if(&self, key: &str, data: &[u8], tag: Option<&str>) -> Result<String, StoreError> {
-        let mut cond: Vec<(&str, &str)> = Vec::new();
-        if self.conditional()? {
-            cond.push(tag.map_or(("if-none-match", "*"), |t| ("if-match", t)));
-        } else {
-            let current = match self.get_tagged(key) {
-                Ok((_, tag)) => Some(tag),
-                Err(StoreError::NotFound(_)) => None,
-                Err(e) => return Err(e),
-            };
-            if current.as_deref() != tag {
-                return Err(StoreError::Conflict(key.to_string()));
-            }
-        }
         let uri = self.uri_for_key(key);
-        let probe = self.probe_key.lock().unwrap().take();
-        std::thread::scope(|s| {
-            if let Some(probe) = probe { s.spawn(move || { let _ = self.delete(&probe); }); }
+        if self.conditional.load(Ordering::Relaxed) {
+            let cond = [tag.map_or(("if-none-match", "*"), |t| ("if-match", t))];
             // 409: another conditional write to the key was in flight and this one was not judged.
             for _ in 0..3 {
                 let (status, headers, _) = self.request("PUT", &uri, &[], &cond, data)?;
@@ -1142,11 +1095,33 @@ impl ObjectStore for S3Bucket {
                     // `If-Match` on a key that has since been deleted answers 404.
                     412 | 404 => return Err(StoreError::Conflict(key.to_string())),
                     409 => continue,
+                    400 | 501 => {
+                        if self.conditional.swap(false, Ordering::Relaxed) {
+                            eprintln!("warning: {} does not support conditional writes (HTTP {status}); falling back to read-before-write", self.cfg.endpoint);
+                        }
+                        break;
+                    }
                     _ => return Err(StoreError::Io(format!("S3 PUT {} status {}", key, status))),
                 }
             }
-            Err(StoreError::Io(format!("S3 PUT {key}: concurrent conditional writes")))
-        })
+            if self.conditional.load(Ordering::Relaxed) {
+                return Err(StoreError::Io(format!("S3 PUT {key}: concurrent conditional writes")));
+            }
+        }
+        let current = match self.get_tagged(key) {
+            Ok((_, tag)) => Some(tag),
+            Err(StoreError::NotFound(_)) => None,
+            Err(e) => return Err(e),
+        };
+        if current.as_deref() != tag {
+            return Err(StoreError::Conflict(key.to_string()));
+        }
+        let (status, headers, _) = self.request("PUT", &uri, &[], &[], data)?;
+        if (200..300).contains(&status) {
+            headers.get("etag").cloned().ok_or_else(|| StoreError::Io(format!("S3 PUT {key}: no ETag")))
+        } else {
+            Err(StoreError::Io(format!("S3 PUT {} status {}", key, status)))
+        }
     }
 
     fn put_file(&self, key: &str, path: &Path, memory: &Arc<crate::resources::Budget>) -> Result<(), StoreError> {
@@ -2488,7 +2463,13 @@ impl<C: SignalCodec> Engine<C> {
         let gone: HashSet<String> = due.into_iter().zip(deleted).filter_map(|(k, ok)| ok.then_some(k)).collect();
         if gone.is_empty() { return Ok(()); }
         self.state.lock().unwrap().retired.entry(tenant.to_owned()).or_default().retain(|r| !gone.contains(&r.key));
-        self.persist_manifest(tenant)
+        // Once objects are gone from the bucket, leaving a few retired names in the manifest
+        // until the next manifest write is harmless (a restart's DELETE on a missing key is a
+        // free no-op) and avoids an extra PUT after every compaction.
+        if self.cfg.manifest_interval == 0 || gone.len() >= 64 {
+            return self.persist_manifest(tenant);
+        }
+        Ok(())
     }
 
     /// Runs the configured compaction policy (`FixedWindows` `raw -> 1h -> 1d` or `Adaptive` size-tiered),
@@ -4703,14 +4684,13 @@ mod tests {
                     assert_eq!(rows, ["row=0", "row=1", "row=2", "row=3"], "fixed={fixed_windows} crash_after={crash_after} now={now}");
                     eng.maintain("t", now).unwrap();
                 }
-                // Nothing is left behind: every stored object is one the manifest names.
+                // Nothing is left behind: every stored object is named as live in the manifest.
                 let eng = Engine::new(bucket.clone(), Arc::new(DummyCodec), cfg.clone());
-                let mut named: Vec<String> = eng.list_objects("t").unwrap().into_iter().map(|o| o.key).collect();
-                named.extend(eng.state.lock().unwrap().retired["t"].iter().map(|r| r.key.clone()));
-                named.sort();
+                let mut live: Vec<String> = eng.list_objects("t").unwrap().into_iter().map(|o| o.key).collect();
+                live.sort();
                 let stored: Vec<String> = bucket.list("metrics/t/").unwrap().into_iter().map(|i| i.key)
                     .filter(|k| !k.contains("/_manifest/")).collect();
-                assert_eq!(stored, named, "fixed={fixed_windows} crash_after={crash_after}");
+                assert_eq!(stored, live, "fixed={fixed_windows} crash_after={crash_after}");
                 if survived { break; }
             }
         }
@@ -4818,7 +4798,7 @@ mod tests {
     }
 
     #[test]
-    fn s3_conditional_writes_use_etags_and_fall_back_when_the_store_ignores_them() {
+    fn s3_conditional_writes_use_etags_and_fall_back_when_the_store_rejects_them() {
         for enforce in [true, false] {
             let objects: Arc<Mutex<HashMap<String, (Vec<u8>, u64)>>> = Arc::default();
             let conditions = Arc::new(AtomicU64::new(0));
@@ -4835,8 +4815,10 @@ mod tests {
                     "PUT" => {
                         let current = objects.get(target).map(|(_, v)| format!("\"v{v}\""));
                         let wanted = headers.get("if-match").cloned().map(Some).or(headers.get("if-none-match").map(|_| None));
-                        if !target.contains("_probe/") { seen.fetch_add(u64::from(wanted.is_some()), Ordering::SeqCst); }
-                        if enforce && wanted.is_some_and(|w| w != current) {
+                        seen.fetch_add(u64::from(wanted.is_some()), Ordering::SeqCst);
+                        if !enforce && wanted.is_some() {
+                            http_resp("501 Not Implemented", "", b"")
+                        } else if enforce && wanted.is_some_and(|w| w != current) {
                             http_resp("412 Precondition Failed", "", b"")
                         } else {
                             let v = objects.len() as u64 + objects.get(target).map_or(1, |(_, v)| v + 1);
@@ -4857,9 +4839,9 @@ mod tests {
             assert_ne!(replaced, created);
             assert!(matches!(s3.put_if("m", b"3", Some(&created)), Err(StoreError::Conflict(_))), "enforce={enforce}");
             assert_eq!(s3.get("m").unwrap(), b"2");
-            // The probe's key is gone, and only a store that enforces conditions is sent them.
+            // No probe object is written; a 501-rejecting store is probed once and falls back.
             assert_eq!(objects.lock().unwrap().len(), 1);
-            assert_eq!(conditions.load(Ordering::SeqCst), if enforce { 4 } else { 0 });
+            assert_eq!(conditions.load(Ordering::SeqCst), if enforce { 4 } else { 1 });
         }
     }
 

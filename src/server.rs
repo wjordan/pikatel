@@ -839,8 +839,7 @@ fn route_request(
                     value.as_i64().and_then(|v| v.checked_mul(1_000_000)).ok_or("invalid now_ms")?
                 } else { return Err("expected now_ns or now_ms".into()); }
             };
-            db.flush_all(tenant)?;
-            db.maintain_settled_ns(tenant, now_ns)?;
+            db.flush_and_maintain_settled_ns(tenant, now_ns)?;
             Ok("{\"status\":\"maintained\"}".to_string())
         }
         ("POST", "/insert/jsonline") | ("POST", "/v1/logs/ndjson") => {

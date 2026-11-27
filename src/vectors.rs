@@ -399,6 +399,12 @@ impl VectorStore {
         Ok(compacted)
     }
 
+    /// True if this process has created or loaded any vector namespace for `tenant`.
+    pub fn has_loaded_tenant(&self, tenant: &str) -> bool {
+        let t = sanitize_ident(if tenant.is_empty() { DEFAULT_TENANT } else { tenant });
+        self.namespaces.lock().unwrap().keys().any(|(k, _)| k == &t)
+    }
+
     /// Lists all known tenants with vector namespaces in `ObjectStore`, on disk, or in memory.
     pub fn list_tenants(&self) -> Vec<String> {
         let mut set = BTreeSet::new();

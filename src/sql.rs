@@ -860,6 +860,12 @@ impl UnifiedDb {
     /// `flush_all` for several tenants under one cut, so steady multi-tenant ingest still
     /// retires segments. Returns the tenants whose rows stayed in a head, with the error.
     fn flush_tenants(&self, tenants: &[String]) -> Result<Vec<(String, StoreError)>, StoreError> {
+        self.flush_tenants_inner(tenants, true).map(|(_, failed)| failed)
+    }
+
+    /// Flushes `tenants`' heads and optionally defers manifest commit + WAL truncation so an
+    /// immediate compaction pass can coalesce its manifest write with the flush.
+    fn flush_tenants_inner(&self, tenants: &[String], commit_wal: bool) -> Result<(Option<u64>, Vec<(String, StoreError)>), StoreError> {
         let _cycle = self.flush_cycle.lock().unwrap();
         let mut attempt = 1;
         loop {
@@ -892,11 +898,14 @@ impl UnifiedDb {
                 }
             }
             let concurrent = self.detached.drain();
-            if let (Some(wal), Some(cut), true) = (&self.wal, cut, failed.is_empty() && concurrent.is_empty() && idle) {
-                self.metrics.engine().commit_manifests()?;
-                self.logs.engine().commit_manifests()?;
-                self.traces.logs_store().engine().commit_manifests()?;
-                wal.delete_before(cut)?;
+            let retire_cut = if failed.is_empty() && concurrent.is_empty() && idle { cut } else { None };
+            if commit_wal {
+                if let (Some(wal), Some(cut)) = (&self.wal, retire_cut) {
+                    self.metrics.engine().commit_manifests()?;
+                    self.logs.engine().commit_manifests()?;
+                    self.traces.logs_store().engine().commit_manifests()?;
+                    wal.delete_before(cut)?;
+                }
             }
             // An active upload can defer a head or restore failed rows after the cut.
             // A final flush must cover those rows before reporting success.
@@ -905,10 +914,40 @@ impl UnifiedDb {
             if returned.is_empty() || attempt == FLUSH_ATTEMPTS {
                 failed.extend(returned.into_iter().map(|t|
                     (t.clone(), StoreError::Io("a concurrent flush deferred or returned rows; retry the checkpoint".into()))));
-                return Ok(failed);
+                return Ok((if failed.is_empty() { retire_cut } else { None }, failed));
             }
             attempt += 1;
         }
+    }
+
+    /// Flushes `tenant`'s buffered heads and compacts to settled form, coalescing the manifest
+    /// write before retiring WAL segments so a flush-then-maintain cycle saves one manifest PUT.
+    pub fn flush_and_maintain_settled_ns(&self, tenant: &str, now_ns: i64) -> Result<(), StoreError> {
+        let (cut, failed) = self.flush_tenants_inner(&[tenant.to_owned()], false)?;
+        if let Some((_, err)) = failed.into_iter().next() {
+            return Err(err);
+        }
+        self.maintain_settled_ns(tenant, now_ns)?;
+        if let (Some(wal), Some(cut)) = (&self.wal, cut) {
+            self.metrics.engine().commit_manifests()?;
+            self.logs.engine().commit_manifests()?;
+            self.traces.logs_store().engine().commit_manifests()?;
+            wal.delete_before(cut)?;
+        }
+        Ok(())
+    }
+
+    /// Signals touched by this process for `tenant`. When none has local state (e.g. a cold
+    /// dedicated compactor), returns all four so every signal is still discovered and maintained.
+    fn active_signals(&self, tenant: &str) -> (bool, bool, bool, bool) {
+        let m = self.metrics.active_head_tenants().iter().any(|t| t == tenant)
+            || self.metrics.engine().loaded_tenants().iter().any(|t| t == tenant);
+        let l = self.logs.active_head_tenants().iter().any(|t| t == tenant)
+            || self.logs.engine().loaded_tenants().iter().any(|t| t == tenant);
+        let t = self.traces.logs_store().active_head_tenants().iter().any(|x| x == tenant)
+            || self.traces.logs_store().engine().loaded_tenants().iter().any(|x| x == tenant);
+        let v = self.vectors.has_loaded_tenant(tenant);
+        if m || l || t || v { (m, l, t, v) } else { (true, true, true, true) }
     }
 
     pub fn maintain_all(&self, tenant: &str, now_ms: i64) -> Result<(), StoreError> {
@@ -917,31 +956,41 @@ impl UnifiedDb {
 
     pub fn maintain_all_ns(&self, tenant: &str, now_ns: i64) -> Result<(), StoreError> {
         let _gauge = crate::mem_gauges::Active::new(&crate::mem_gauges::MAINTAINING);
-        self.preload_maintain_tenant(tenant)?;
-        self.maintain_signals_ns(tenant, now_ns)?;
-        let _ = self.vectors.maintain_tenant(tenant);
+        let signals = self.active_signals(tenant);
+        self.preload_maintain_tenant(tenant, signals)?;
+        self.maintain_signals_ns(tenant, now_ns, signals)?;
+        if signals.3 {
+            let _ = self.vectors.maintain_tenant(tenant);
+        }
         Ok(())
     }
 
-    /// Loads any unloaded signal manifests and vector namespace listings for `tenant` side by side
-    /// so untouched signals share one store round instead of probing one after another.
-    fn preload_maintain_tenant(&self, tenant: &str) -> Result<(), StoreError> {
+    /// Loads any unloaded active signal manifests and vector namespace listings for `tenant` side
+    /// by side so signals share one store round instead of probing one after another.
+    fn preload_maintain_tenant(&self, tenant: &str, (do_m, do_l, do_t, do_v): (bool, bool, bool, bool)) -> Result<(), StoreError> {
         let (r_m, r_l, r_t) = std::thread::scope(|s| {
-            let m = s.spawn(|| self.metrics.engine().ensure_loaded_for_maintain(tenant));
-            let l = s.spawn(|| self.logs.engine().ensure_loaded_for_maintain(tenant));
-            let t = s.spawn(|| self.traces.logs_store().engine().ensure_loaded_for_maintain(tenant));
-            let _ = self.vectors.list_namespaces(tenant);
-            (m.join().unwrap(), l.join().unwrap(), t.join().unwrap())
+            let m = do_m.then(|| s.spawn(|| self.metrics.engine().ensure_loaded_for_maintain(tenant)));
+            let l = do_l.then(|| s.spawn(|| self.logs.engine().ensure_loaded_for_maintain(tenant)));
+            let t = do_t.then(|| s.spawn(|| self.traces.logs_store().engine().ensure_loaded_for_maintain(tenant)));
+            if do_v {
+                let _ = self.vectors.list_namespaces(tenant);
+            }
+            (
+                m.map_or(Ok(()), |h| h.join().unwrap()),
+                l.map_or(Ok(()), |h| h.join().unwrap()),
+                t.map_or(Ok(()), |h| h.join().unwrap()),
+            )
         });
         r_m?;
         r_l?;
         r_t
     }
 
-    fn maintain_signals_ns(&self, tenant: &str, now_ns: i64) -> Result<(), StoreError> {
-        self.metrics.maintain(tenant, now_ns.div_euclid(1_000_000))?;
-        self.logs.maintain(tenant, now_ns)?;
-        self.traces.maintain(tenant, now_ns)
+    fn maintain_signals_ns(&self, tenant: &str, now_ns: i64, (do_m, do_l, do_t, _): (bool, bool, bool, bool)) -> Result<(), StoreError> {
+        if do_m { self.metrics.maintain(tenant, now_ns.div_euclid(1_000_000))?; }
+        if do_l { self.logs.maintain(tenant, now_ns)?; }
+        if do_t { self.traces.maintain(tenant, now_ns)?; }
+        Ok(())
     }
 
     /// Repeats maintenance until a pass changes no object set. A one-shot command wants the end
@@ -950,14 +999,17 @@ impl UnifiedDb {
         let revisions = || [self.metrics.engine().revision(tenant), self.logs.engine().revision(tenant),
             self.traces.logs_store().engine().revision(tenant)];
         let _gauge = crate::mem_gauges::Active::new(&crate::mem_gauges::MAINTAINING);
-        self.preload_maintain_tenant(tenant)?;
+        let signals = self.active_signals(tenant);
+        self.preload_maintain_tenant(tenant, signals)?;
         // Vector namespaces are not in the revisions, so they compact once, not every pass.
         for _ in 0..1024 {
             let before = revisions();
-            self.maintain_signals_ns(tenant, now_ns)?;
+            self.maintain_signals_ns(tenant, now_ns, signals)?;
             if revisions() == before { break; }
         }
-        let _ = self.vectors.maintain_tenant(tenant);
+        if signals.3 {
+            let _ = self.vectors.maintain_tenant(tenant);
+        }
         Ok(())
     }
 
@@ -1046,13 +1098,13 @@ impl UnifiedDb {
             let (db, stop) = (self.clone(), stop.clone());
             handles.push(std::thread::spawn(move || {
                 let mut stopped = stop.0.lock().unwrap();
-                let mut discovered: Option<Instant> = None;
+                let mut discovered = Instant::now();
                 loop {
                     stopped = stop.1.wait_timeout_while(stopped, std::time::Duration::from_millis(interval.max(1)), |s| !*s).unwrap().0;
                     if *stopped { break; }
                     drop(stopped);
-                    let discover = !flush && discovered.map_or(true, |at| at.elapsed() >= Self::DISCOVER_EVERY);
-                    if discover { discovered = Some(Instant::now()); }
+                    let discover = !flush && discovered.elapsed() >= Self::DISCOVER_EVERY;
+                    if discover { discovered = Instant::now(); }
                     let tenants = db.background_tenants(discover);
                     if flush {
                         match db.flush_tenants(&tenants) {

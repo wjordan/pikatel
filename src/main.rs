@@ -431,7 +431,7 @@ fn main() {
             let _directory_lock = lock_directory(&dir).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2); });
             let flush_ms = parse_flag_val(&args[2..], "--flush-ms=")
                 .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(120_000);
+                .unwrap_or(600_000);
             let use_wal = !has_flag(&args[2..], "--no-wal") && !fleet.as_ref().is_some_and(|f| f.gateway);
             let wal_sync = parse_flag_val(&args[2..], "--wal-sync=").unwrap_or_else(|| "1s".into());
             let sync_every = match wal_sync.as_str() {
@@ -463,7 +463,7 @@ fn main() {
                     std::process::exit(0);
                 });
             }
-            let maintain_ms = parse_flag_val(&args[2..], "--maintain-ms=").and_then(|s| s.parse().ok()).unwrap_or(60_000);
+            let maintain_ms = parse_flag_val(&args[2..], "--maintain-ms=").and_then(|s| s.parse().ok()).unwrap_or(300_000);
             let _worker = if (flush_ms > 0 || maintain_ms > 0) && !fleet.as_ref().is_some_and(|f| f.gateway) {
                 Some(db.start_background_workers(flush_ms, maintain_ms))
             } else {
