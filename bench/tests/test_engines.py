@@ -84,6 +84,7 @@ class HelpersTest(unittest.TestCase):
             config_xml = (Path(work) / "config.xml").read_text()
             self.assertIn("<type>cache</type>", config_xml)
             self.assertIn("<max_cleanup_delay_period>1</max_cleanup_delay_period>", config_xml)
+            self.assertIn("<min_bytes_for_full_part_storage>536870912</min_bytes_for_full_part_storage>", config_xml)
             self.assertIn("TIME RANGES ENGINE = AggregatingMergeTree SETTINGS storage_policy='bench_s3'", ch.schemas["metrics"])
             self.assertIn("RECENT SAMPLES ENGINE = MergeTree SETTINGS storage_policy='bench_s3'", ch.schemas["metrics"])
             cache_file = Path(work) / "data" / "s3_cache" / "block"

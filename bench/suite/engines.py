@@ -589,10 +589,38 @@ class GreptimeDB(Released):
         "http.timeout=0s (30s) and body_limit=1GB (64MB): whole-corpus read-backs",
         "mysql and postgres listeners off; HTTP and gRPC on free loopback ports",
         "the catalog (metadata/) stays on local disk across a cold start: standalone mode has no other place for it",
-        "OTLP traces use GreptimeDB's v2 pipeline and JSON2 attributes; logs use the Loki write endpoint.",
+        "OTLP traces use GreptimeDB's v2 pipeline and JSON2 attributes on a single-partition table (standalone mode; skips the 16-way cluster trace_id sharding); logs use the Loki write endpoint.",
         "1.3.1 answers `rate` over a selector of many series wrongly for a few of them (the same series alone "
         "is right), which fails the alert class where it happens",
     )
+    trace_ddl = (
+        'CREATE TABLE IF NOT EXISTS "opentelemetry_traces" ('
+        '"timestamp" TIMESTAMP(9) NOT NULL, '
+        '"timestamp_end" TIMESTAMP(9) NULL, '
+        '"duration_nano" BIGINT NULL, '
+        '"parent_span_id" STRING NULL SKIPPING INDEX WITH(false_positive_rate = \'0.01\', granularity = \'10240\', type = \'BLOOM\'), '
+        '"trace_id" STRING NULL SKIPPING INDEX WITH(false_positive_rate = \'0.01\', granularity = \'10240\', type = \'BLOOM\'), '
+        '"span_id" STRING NULL, "span_kind" STRING NULL, "span_name" STRING NULL, '
+        '"span_status_code" STRING NULL, "span_status_message" STRING NULL, '
+        '"trace_state" STRING NULL, "scope_name" STRING NULL, "scope_version" STRING NULL, '
+        '"service_name" STRING NULL SKIPPING INDEX WITH(false_positive_rate = \'0.01\', granularity = \'10240\', type = \'BLOOM\'), '
+        '"span_attributes" JSON2(max_auto_expanded_paths = 100) NULL, '
+        '"scope_attributes" JSON2(max_auto_expanded_paths = 100) NULL, '
+        '"resource_attributes" JSON2(max_auto_expanded_paths = 100) NULL, '
+        '"span_events" JSON NULL, "span_links" JSON NULL, '
+        'TIME INDEX ("timestamp"), PRIMARY KEY ("service_name")'
+        ') ENGINE=mito WITH(append_mode = \'true\', '
+        '\'greptime.semantic.entity.service.id\' = \'service_name\', '
+        '\'greptime.semantic.pipeline\' = \'greptime_trace_v2\', '
+        '\'greptime.semantic.signal_type\' = \'trace\', '
+        '\'greptime.semantic.source\' = \'opentelemetry\', '
+        '\'greptime.semantic.trace.conventions\' = \'unknown\', '
+        'table_data_model = \'greptime_trace_v2\')'
+    )
+
+    def initialize(self, signal):
+        if signal == "traces":
+            self.sql(self.trace_ddl)
 
     def args(self):
         return ["standalone", "start", "-c", "{config}"]
@@ -801,7 +829,8 @@ CLICKHOUSE_CONFIG = """\
   </storage_configuration>
   <merge_tree><old_parts_lifetime>1</old_parts_lifetime><cleanup_delay_period>1</cleanup_delay_period>
     <max_cleanup_delay_period>1</max_cleanup_delay_period>
-    <cleanup_delay_period_random_add>0</cleanup_delay_period_random_add></merge_tree>
+    <cleanup_delay_period_random_add>0</cleanup_delay_period_random_add>
+    <min_bytes_for_full_part_storage>536870912</min_bytes_for_full_part_storage></merge_tree>
   <profiles><default><allow_experimental_time_series_table>1</allow_experimental_time_series_table></default></profiles>
   <users><default><password/><networks><ip>127.0.0.1</ip></networks><profile>default</profile></default></users>
   <http_handlers>
@@ -843,6 +872,7 @@ class ClickHouse(Released):
     notes = ("Run the server directly so process counters include its workers.",
              "MergeTree data is on an S3 disk with a 1 GiB local filesystem cache (wiped on cold start); the catalog and part metadata remain local.",
              "Logs use a time-ordered MergeTree; traces use exporter-style span rows; metrics use TimeSeries with all inner tables on the S3 policy.",
+             "merge_tree.min_bytes_for_full_part_storage=512 MiB (0): packs small MergeTree parts into a single S3 object instead of ~12 separate files per part.",
              "merge_tree.old_parts_lifetime=1s (8 min), cleanup_delay_period=1s (30 s) and max_cleanup_delay_period=1s (300 s): parts a merge replaced leave "
              "the bucket before stored bytes are read")
 
@@ -929,12 +959,12 @@ class OpenObserve(Released):
            "ZO_INGEST_ALLOWED_UPTO": "8760000", "ZO_MEMORY_CACHE_ENABLED": "true", "ZO_DISK_CACHE_ENABLED": "true",
            "ZO_RESULT_CACHE_ENABLED": "false",
            "RUST_LOG": "warn"}
-    timers = {"ZO_MAX_FILE_RETENTION_TIME": "2", "ZO_FILE_PUSH_INTERVAL": "1", "ZO_MEM_PERSIST_INTERVAL": "1"}
+    timers = {"ZO_MAX_FILE_RETENTION_TIME": "2", "ZO_FILE_PUSH_INTERVAL": "1", "ZO_MEM_PERSIST_INTERVAL": "10"}
     notes = ("Store stream data in the benchmark bucket. Keep only the SQLite catalog on cold start.",
              "Accept the historical corpora; enable memory and disk object caches (wiped on cold start) with result caching off.",
              "Preserve raw logs, stream labels and the manifest's named JSON fields. Event time retains nanoseconds in a separate column.",
              "Metrics only become queryable after persisting to S3. Charge that visibility wait to metrics ingestion.")
-    on_request = ("Use short WAL rotation and file push intervals (2 s, 1 s and 1 s).",)
+    on_request = ("Buffer in memory for 10 s during burst ingest, trigger PUT /node/flush when settling, and use short WAL push intervals (2 s, 1 s).",)
     email, password = "bench@example.com", "benchmark-only"
     auth = "Basic " + base64.b64encode(f"{email}:{password}".encode()).decode()
 
@@ -972,8 +1002,9 @@ class OpenObserve(Released):
 
     def finish_ingest(self, store):
         if self.signal == "metrics":
-            # PromQL reads the persisted stream; newly acknowledged batches can still be in the WAL.
+            # PromQL reads the persisted stream; flush buffered batches before waiting for S3.
             start = time.perf_counter()
+            self.request("PUT", "/node/flush", b"")
             self.wait_for_files(store)
             return time.perf_counter() - start
         return 0.0
@@ -984,10 +1015,7 @@ class OpenObserve(Released):
         return super().push(signal_name, body, headers, flush)
 
     def settle(self, store):
-        if self.stream:
-            # At its defaults rows stay in memory for 20 minutes. Asked, they go to local
-            # disk now, and from there to the bucket on its own timer, 10 minutes more.
-            self.request("PUT", "/node/flush", b"")
+        self.request("PUT", "/node/flush", b"")
         self.wait_for_files(store)
 
     def wait_for_files(self, store):
