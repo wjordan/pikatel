@@ -15,19 +15,19 @@ Complete observability stacks averaged equally across logs, metrics, and traces 
 
 | stack | binary size | storage ratio | cold query | warm query | 3-mo cost / TB |
 |---|---:|---:|---:|---:|---:|
-| **pikatel** | **8.2 MiB** (1x) | **5.6%** (1x) | **36 ms** (1x) | **4.2 ms** (1x) | **$5.80** (1x) |
-| Grafana OSS (Loki, Mimir, Tempo) | 377 MiB (46x) | 16.9% (3.0x) | 407 ms (11x) | 231 ms (55x) | $13.50 (2.3x) |
-| Victoria (VL, VM, VT) | 77 MiB (9.4x) | 17.0% (3.1x) | n/a | 22.1 ms (5.3x) | $31.53 (5.4x) |
-| GreptimeDB | 605 MiB (74x) | 19.0% (3.4x) | 340 ms (9.5x) | 67.2 ms (16x) | $88.81 (15x) |
-| OpenObserve | 195 MiB (24x) | 53.0% (9.5x) | 2,034 ms (57x) | 54.4 ms (13x) | $131 (23x) |
-| ClickHouse | 852 MiB (104x) | 13.2% (2.4x) | 223 ms (6.2x) | 20.3 ms (4.9x) | $840 (145x) |
-| Grafana Cloud Pro | n/a | n/a | n/a | n/a | $3,568 (615x) |
-| Datadog | n/a | n/a | n/a | n/a | $8,269 (1,426x) |
+| **pikatel** | **8.2 MiB** (1x) | **5.6%** (1x) | **38.5 ms** (1x) | **4.8 ms** (1x) | **$4.75** (1x) |
+| Grafana OSS (Loki, Mimir, Tempo) | 377 MiB (46x) | 16.9% (3.0x) | 427 ms (11x) | 238 ms (49x) | $13.58 (2.9x) |
+| Victoria (VL, VM, VT) | 77 MiB (9.4x) | 17.0% (3.0x) | n/a | 29.2 ms (6.0x) | $31.65 (6.7x) |
+| GreptimeDB | 605 MiB (74x) | 18.5% (3.3x) | 332 ms (8.6x) | 83.3 ms (17x) | $74.14 (16x) |
+| ClickHouse | 852 MiB (104x) | 13.2% (2.4x) | 95.0 ms (2.5x) | 21.3 ms (4.4x) | $88.53 (19x) |
+| OpenObserve | 195 MiB (24x) | 54.0% (9.7x) | 2,054 ms (53x) | 62.1 ms (13x) | $135 (28x) |
+| Grafana Cloud Pro | n/a | n/a | n/a | n/a | $3,568 (751x) |
+| Datadog | n/a | n/a | n/a | n/a | $8,269 (1,739x) |
 
 <details>
 <summary>methodology and pricing</summary>
 
-Single-binary runs on four cores with a simulated 10 ms S3 RTT and a 512 MiB cap for `pikatel` (see [`bench/SPEC.md`](bench/SPEC.md)). Data comes from the 2026-11-22 sweep, with ClickHouse metrics re-run on 2026-11-23 after fixing inner-table cleanup.
+Single-binary runs on four cores with a simulated 10 ms S3 RTT and a 512 MiB cap for `pikatel` (see [`bench/SPEC.md`](bench/SPEC.md)). Data comes from the 2026-11-29 cross-engine sweep.
 
 Self-hosted 3-month costs sum AWS us-east-1 Fargate vCPU, S3 PUT/LIST requests, and S3 Standard (or EBS gp3 for Victoria) storage per raw TB. Datasets are bytes-weighted within each signal and averaged equally across logs, metrics, and traces.
 
