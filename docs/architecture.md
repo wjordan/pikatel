@@ -40,20 +40,17 @@ See [SQL experiment scope](sql-datafusion.md) for schemas and resource limits.
 
 ## structured text
 
-Standalone compression belongs to zform. The former public compressor API, CLI,
-TSP1 framing, and extraction rehearsal have been removed.
+Standalone compression belongs to zform.
 
-Database object consumers still use `log-object` interfaces:
+Database object consumers use `log-object` interfaces:
 `store_view::NativeView`, object encoders, indexes, and selective decoding.
 Its zform adapter embeds message data and index regions and translates missing byte
 ranges into the host's cache and batched fetch protocol. All compaction writes zform
-messages. The planned writer, trainer, serializer, JSON walker, predicate evaluator and
-projection executor have been deleted. Standalone SQL uses the same codec matching and
-field APIs. The plan/template readers are also gone; ranking uses a codec-independent vocabulary
+messages. Standalone SQL uses the same codec matching and
+field APIs. Ranking uses a codec-independent vocabulary
 index with row postings, block upper bounds and IVF vector probing.
 
-The former second Rust log-object format and its conversion paths are gone. Logs and
-traces share bounded WAL row batches; recovery does not use database object decoders.
+Logs and traces share bounded WAL row batches; recovery does not use database object decoders.
 
 The crate separates object framing (`format`, `wire`, `object`), object assembly
 (`ingest_raw`, `object_write`), indexes, and selective reads (`lines`, `projection`, `scan`).
@@ -67,9 +64,9 @@ compacted objects. Database CLI dispatch and multi-object query orchestration re
 The term-index library builds one index file; its engine adapter discovers stores and
 handles command-line output.
 
-The normal binary dispatches database and profile commands. `examples/engine_tools.rs`
-owns the auxiliary CLI entry point for fixture queries, offline search/index commands,
-and older server/SQL benchmarks, so those paths are not linked into the normal binary.
+The normal binary dispatches database and profile commands. The library's
+`text::run_native_cli` in `src/text/cli.rs` dispatches fixture queries, offline
+search/index commands, and server/SQL benchmarks.
 
 Ranking sidecars are database vocabulary/row indexes, compressed by zform. The engine
 retains mappings with `Arc` and publishes replacements by rename, so active readers

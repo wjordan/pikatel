@@ -57,7 +57,7 @@ Unstructured HDFS logs (400,000 lines) settle <!--claim hdfs-raw-ratio-->43x<!--
 |---|---|
 | ingest logs | `POST /loki/api/v1/push`, `POST /v1/logs` (OTLP/JSON), `POST /insert/jsonline`, `POST /v1/logs/ingest` |
 | ingest metrics | `POST /api/v1/write` (remote-write protobuf v1/v2, text exposition, JSON), `POST /v1/metrics` (OTLP/JSON) |
-| ingest traces | `POST /v1/traces` (OTLP/JSON), `POST /v1/traces/ingest` |
+| ingest traces | `POST /v1/traces` (OTLP/HTTP JSON or protobuf), `POST /v1/traces/ingest` |
 | query | Prometheus `/api/v1/query`, `query_range`, `labels`, `series`; Loki `/loki/api/v1/query_range`, `labels`, `series`, `index/volume`; Tempo `/api/traces/{id}`, `/api/search`, `/api/v2/search/tags`; optional `POST /v1/sql` |
 | agent tools | `POST /mcp`: hybrid BM25 + Model2Vec search, trace lookup, PromQL, optional SQL |
 | operate | `POST /v1/maintain`, `GET /v1/stats`, `GET /api/v1/status/cache`, `GET /healthz` |
