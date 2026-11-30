@@ -86,7 +86,7 @@ fn print_help() {
     println!("                          Flags: --port=8080 --flush-ms=120000 --no-wal --wal-sync=1s|batch|off --dir=/tmp/pikatel-data");
     println!("                                 --owner=owner-1 --manifest-interval-ms=5000 --retire-delay-ms=5000 --head-flush-bytes=134217728");
     println!("                                 --compaction=adaptive|fixed");
-    println!("                                 --s3-endpoint=http://localhost:9000 --s3-bucket=tsdb --s3-region=us-east-1");
+    println!("                                 --s3-bucket=tsdb [--s3-region=us-east-1] [--s3-endpoint=http://localhost:9000]");
     println!("                                 --s3-access-key=... --s3-secret-key=...");
     println!("                                 --auth-token=TOKEN (or PIKATEL_TOKEN); terminate TLS at a reverse proxy");
     println!("                                 --retention=30d --logs-retention=7d --metrics-retention=90d --traces-retention=7d");
@@ -94,10 +94,10 @@ fn print_help() {
     println!("                                 --cache-dir=/path/to/cache --cache-disk-bytes=68719476736 (node-local disk cache; off unless --cache-dir is set)");
     println!("                                 --cache-live-memory-bytes=268435456 --cache-memory-bytes=67108864 --request-memory-bytes=134217728 --max-connections=0 --temporary-disk-bytes=4294967296 --memory-bytes=536870912 --compaction-memory-bytes=268435456 --scratch-memory-bytes=33554432 --scratch-disk-bytes=4294967296");
     println!("                                 --fetch-gap-bytes=524288 --fetch-parallelism=64 --peer-refresh-ms=2000 (object reads: coalescing gap, concurrent requests, manifest listing reuse)");
-    println!("  Fleet: serve DIR --fleet=CONFIG.json [--bucket-dir=SHARED_DIR | --s3-endpoint=... --s3-bucket=...]");
+    println!("  Fleet: serve DIR --fleet=CONFIG.json [--bucket-dir=SHARED_DIR | --s3-bucket=...]");
     println!("         --flush-ms=120000 --maintain-ms=60000 --ingest-memory-bytes=536870912 --tenant-ingest-bytes=536870912 --wal-max-bytes=4294967296");
     println!("  ingest <file|->         Ingest an NDJSON or .gz log file into storage and print compression stats");
-    println!("                          Flags: --dir=/tmp/pikatel-data --tenant=default --head-flush-bytes=134217728 --s3-endpoint=... --s3-bucket=...");
+    println!("                          Flags: --dir=/tmp/pikatel-data --tenant=default --head-flush-bytes=134217728 --s3-bucket=... [--s3-endpoint=...]");
     println!("  profile BUCKET TENANT train            Train and publish a zform profile for future compactions");
     println!("  maintain [dir]          Run compaction and retention until settled (as POST /v1/maintain) and print logs object sizes");
     println!("                          Flags: --dir=/tmp/pikatel-data --tenant=default --now-ms=<now> --retire-delay-ms=5000 --recompact --owner=<id>");
@@ -105,7 +105,7 @@ fn print_help() {
     println!("                          and embed a word index in compacted logs with --log-term-index[=counts] (=counts: no row offsets)");
     println!("                          --log-whole-open reads a log object's dictionaries whole at open: more bytes, fewer round trips");
     println!("  sql \"<query>\"           Execute SQL (requires --features sql-datafusion)");
-    println!("                          Flags: --dir=/tmp/pikatel-data --tenant=default --json --s3-endpoint=... --s3-bucket=...");
+    println!("                          Flags: --dir=/tmp/pikatel-data --tenant=default --json --s3-bucket=... [--s3-endpoint=...]");
     println!("  inspect <path>          Inspect column codecs and compression ratios of a .tslog/.tspan file or directory");
     println!("  help, --help, -h        Print this help message");
 }
@@ -170,38 +170,33 @@ fn ingest_lines(db: &UnifiedDb, tenant: &str, target: &str) -> Result<(usize, u6
     Ok((rows, raw_bytes))
 }
 
-fn open_configured_db(dir: &Path, args: &[String], use_wal: bool) -> Arc<UnifiedDb> {
-    let s3_endpoint = parse_flag_val(args, "--s3-endpoint=")
-        .or_else(|| std::env::var("TSDB_S3_ENDPOINT").ok())
-        .or_else(|| std::env::var("AWS_ENDPOINT_URL_S3").ok())
-        .or_else(|| std::env::var("AWS_ENDPOINT_URL").ok())
-        .filter(|s| !s.is_empty());
-    let s3_bucket = parse_flag_val(args, "--s3-bucket=")
-        .or_else(|| std::env::var("TSDB_S3_BUCKET").ok())
-        .filter(|s| !s.is_empty());
-
-    let bucket: Arc<dyn ObjectStore> = if let (Some(endpoint), Some(bkt)) = (s3_endpoint, s3_bucket)
-    {
-        let region = parse_flag_val(args, "--s3-region=")
-            .or_else(|| std::env::var("TSDB_S3_REGION").ok())
-            .or_else(|| std::env::var("AWS_REGION").ok())
-            .unwrap_or_else(|| "us-east-1".to_string());
-        let access_key = parse_flag_val(args, "--s3-access-key=")
-            .or_else(|| std::env::var("TSDB_S3_ACCESS_KEY").ok())
-            .or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok())
-            .unwrap_or_else(|| "minioadmin".to_string());
-        let secret_key = parse_flag_val(args, "--s3-secret-key=")
-            .or_else(|| std::env::var("TSDB_S3_SECRET_KEY").ok())
-            .or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok())
-            .unwrap_or_else(|| "minioadmin".to_string());
-        S3Bucket::new(S3Config {
-            endpoint,
-            region,
-            bucket: bkt,
-            access_key,
-            secret_key,
+fn s3_config(args: &[String], env: impl Fn(&str) -> Option<String>) -> Option<S3Config> {
+    let setting = |flag: &str, vars: &[&str]| {
+        parse_flag_val(args, flag).or_else(|| vars.iter().find_map(|name| env(name)))
+    };
+    let bucket = setting("--s3-bucket=", &["TSDB_S3_BUCKET"]).filter(|s| !s.is_empty())?;
+    let region = setting("--s3-region=", &["TSDB_S3_REGION", "AWS_REGION"])
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "us-east-1".into());
+    let endpoint = parse_flag_val(args, "--s3-endpoint=").filter(|s| !s.is_empty())
+        .or_else(|| {
+            ["TSDB_S3_ENDPOINT", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"]
+                .iter().filter_map(|name| env(name)).find(|s| !s.is_empty())
         })
-        .unwrap_or_else(|e| {
+        .unwrap_or_else(|| {
+            let domain = if region.starts_with("cn-") { "amazonaws.com.cn" } else { "amazonaws.com" };
+            format!("https://s3.{region}.{domain}")
+        });
+    let access_key = setting("--s3-access-key=", &["TSDB_S3_ACCESS_KEY", "AWS_ACCESS_KEY_ID"])
+        .unwrap_or_else(|| "minioadmin".into());
+    let secret_key = setting("--s3-secret-key=", &["TSDB_S3_SECRET_KEY", "AWS_SECRET_ACCESS_KEY"])
+        .unwrap_or_else(|| "minioadmin".into());
+    Some(S3Config { bucket, region, endpoint, access_key, secret_key })
+}
+
+fn open_configured_db(dir: &Path, args: &[String], use_wal: bool) -> Arc<UnifiedDb> {
+    let bucket: Arc<dyn ObjectStore> = if let Some(cfg) = s3_config(args, |key| std::env::var(key).ok()) {
+        S3Bucket::new(cfg).unwrap_or_else(|e| {
             eprintln!("error: {}", e);
             std::process::exit(2);
         })
@@ -660,6 +655,34 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn s3_bucket_uses_the_regional_aws_endpoint() {
+        let args = ["--s3-bucket=telemetry".into()];
+        let config = s3_config(&args, |_| None).unwrap();
+        assert_eq!(config.bucket, "telemetry");
+        assert_eq!(config.region, "us-east-1");
+        assert_eq!(config.endpoint, "https://s3.us-east-1.amazonaws.com");
+
+        for (region, endpoint) in [
+            ("eu-west-1", "https://s3.eu-west-1.amazonaws.com"),
+            ("cn-north-1", "https://s3.cn-north-1.amazonaws.com.cn"),
+        ] {
+            let config = s3_config(&args, |key| (key == "AWS_REGION").then(|| region.into())).unwrap();
+            assert_eq!(config.region, region);
+            assert_eq!(config.endpoint, endpoint);
+        }
+    }
+
+    #[test]
+    fn s3_endpoint_overrides_require_a_bucket() {
+        let env = |key: &str| (key == "AWS_ENDPOINT_URL_S3").then(|| "http://localhost:9000".into());
+        assert!(s3_config(&[], env).is_none());
+        let mut args = vec!["--s3-bucket=telemetry".into()];
+        assert_eq!(s3_config(&args, env).unwrap().endpoint, "http://localhost:9000");
+        args.push("--s3-endpoint=http://localhost:9001".into());
+        assert_eq!(s3_config(&args, env).unwrap().endpoint, "http://localhost:9001");
+    }
 
     #[test]
     fn wal_sync_interval_parses_ms_and_s() {

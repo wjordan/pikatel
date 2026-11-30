@@ -68,13 +68,15 @@ Tenant is selected via `X-Scope-OrgID` (default `default`). Set `--auth-token=TO
 <summary>CLI and optional DataFusion SQL</summary>
 
 ```sh
-pikatel serve <dir> --port=8080 [--s3-endpoint=https://... --s3-bucket=B --s3-region=R --owner=writer-1]
+pikatel serve <dir> --port=8080 [--s3-bucket=B] [--s3-region=R] [--s3-endpoint=https://...] [--owner=writer-1]
 pikatel ingest <file.ndjson[.gz] | -> --dir=<dir> --tenant=default
 pikatel maintain <dir> --tenant=default
 pikatel sql "SELECT ..." --dir=<dir>          # requires --features sql-datafusion
 pikatel inspect <dir>
 pikatel profile <dir> <tenant> show|train|set <hash>
 ```
+
+With `--s3-bucket`, pikatel uses the AWS S3 endpoint for `--s3-region`, `TSDB_S3_REGION`, or `AWS_REGION` (default `us-east-1`). Supply credentials through `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Set `--s3-endpoint` for an S3-compatible store.
 
 SQL is an opt-in DataFusion addon (`cargo build --release --features sql-datafusion`, Rust 1.94+). Core protocols (HTTP, SigV4, protobuf, snappy, regex) stay in-tree so the default stripped binary stays at 8.2 MiB.
 
