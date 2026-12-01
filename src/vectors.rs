@@ -1,5 +1,5 @@
 //! Vector & RAG Engine (`Model2VecWeights` zero-copy `.safetensors` + `tokenizer.json` loader,
-//! `ByovNamespaceStore` `COL_VECTOR` `int8` affine quantization + dynamic `sqrt(N)` IVF + `.tomb`
+//! `ByovNamespaceStore` `COL_VECTOR` `int8` affine quantization + dynamic `sqrt(N)` IVF +
 //! primary-key tombstones, and multi-tenant LRU-bounded `VectorStore`).
 
 pub use crate::text::{
@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 pub const DEFAULT_TENANT: &str = "default";
 pub const DEFAULT_MAX_RESIDENT_NAMESPACES: usize = 256;
@@ -69,20 +69,27 @@ impl ByovNamespaceStore {
     }
 }
 
+type NamespaceHandle = Arc<Mutex<ByovNamespaceStore>>;
+
+#[derive(Default)]
+struct NamespaceCache {
+    resident: HashMap<(String, String), ResidentNamespaceEntry>,
+    borrowed: HashMap<(String, String), Weak<Mutex<ByovNamespaceStore>>>,
+}
+
 struct ResidentNamespaceEntry {
     store: Arc<Mutex<ByovNamespaceStore>>,
     last_access_tick: u64,
 }
 
 /// Multi-tenant, multi-namespace BYOV vector store managing mutable RAG / code-search namespaces
-/// with primary-key upserts, `.tomb` deletion bitmaps, cost-based filtered IVF `int8` ANN search,
+/// with primary-key upserts, deletion bitmaps, cost-based filtered IVF `int8` ANN search,
 /// `ObjectStore` (`S3Bucket` / `FsBucket` / `MemBucket`) persistence, and an LRU-bounded resident
 /// namespace cache so a single node can serve arbitrary numbers of tenants.
 pub struct VectorStore {
     root_dir: PathBuf,
     bucket: Option<Arc<dyn ObjectStore>>,
-    namespaces: Mutex<HashMap<(String, String), ResidentNamespaceEntry>>,
-    bucket_namespaces: Mutex<HashMap<String, BTreeSet<String>>>,
+    namespaces: Mutex<NamespaceCache>,
     max_resident_namespaces: usize,
     access_clock: AtomicU64,
     evictions: AtomicU64,
@@ -129,8 +136,7 @@ impl VectorStore {
         Ok(Self {
             root_dir: root,
             bucket,
-            namespaces: Mutex::new(HashMap::new()),
-            bucket_namespaces: Mutex::new(HashMap::new()),
+            namespaces: Mutex::default(),
             max_resident_namespaces: max_resident_namespaces.max(1),
             access_clock: AtomicU64::new(1),
             evictions: AtomicU64::new(0),
@@ -142,51 +148,12 @@ impl VectorStore {
         self.bucket.as_ref()
     }
 
-    fn bucket_keys(tenant: &str, namespace: &str) -> (String, String) {
-        let t = sanitize_ident(if tenant.is_empty() {
-            DEFAULT_TENANT
-        } else {
-            tenant
-        });
-        let ns = sanitize_ident(namespace);
-        (
-            format!("vectors/tenants/{}/{}/namespace.byov", t, ns),
-            format!("vectors/tenants/{}/{}/namespace.byov.tomb", t, ns),
-        )
-    }
-
-    fn sync_namespace_to_bucket(
-        &self,
-        tenant: &str,
-        namespace: &str,
-        ns: &mut ByovNamespaceStore,
-    ) -> Result<(), String> {
-        let Some(ref bucket) = self.bucket else {
-            return Ok(());
-        };
-        let (byov_key, tomb_key) = Self::bucket_keys(tenant, namespace);
-        let byov_bytes = ns.encode_bytes();
-        let tomb_bytes = ns.tombstones.serialize();
-        bucket
-            .put(&byov_key, &byov_bytes)
-            .map_err(|e| e.to_string())?;
-        bucket
-            .put(&tomb_key, &tomb_bytes)
-            .map_err(|e| e.to_string())?;
-        let t_clean = sanitize_ident(if tenant.is_empty() { DEFAULT_TENANT } else { tenant });
-        let ns_clean = sanitize_ident(namespace);
-        if let Some(known) = self.bucket_namespaces.lock().unwrap().get_mut(&t_clean) {
-            known.insert(ns_clean);
-        }
-        Ok(())
-    }
-
     pub fn embedder(&self) -> Option<&Arc<Model2VecWeights>> {
         self.embedder.as_ref()
     }
 
     pub fn resident_namespaces_count(&self) -> usize {
-        self.namespaces.lock().unwrap().len()
+        self.namespaces.lock().unwrap().resident.len()
     }
 
     pub fn evictions_count(&self) -> u64 {
@@ -212,20 +179,20 @@ impl VectorStore {
         (sanitize_ident(t_default), sanitize_ident(raw_ns))
     }
 
-    fn namespace_dir(&self, tenant: &str, namespace: &str) -> PathBuf {
+    fn namespace_dir(&self, tenant: &str, namespace: &str) -> Result<PathBuf, String> {
         let t = sanitize_ident(if tenant.is_empty() {
             DEFAULT_TENANT
         } else {
             tenant
         });
         let ns = sanitize_ident(namespace);
-        if t == DEFAULT_TENANT {
+        if self.bucket.is_none() && t == DEFAULT_TENANT {
             let legacy_dir = self.root_dir.join(&ns);
-            if legacy_dir.join("namespace.byov").exists() {
-                return legacy_dir;
+            if legacy_dir.join("namespace.byov").try_exists().map_err(|e| e.to_string())? {
+                return Ok(legacy_dir);
             }
         }
-        self.root_dir.join("tenants").join(t).join(ns)
+        Ok(self.root_dir.join("tenants").join(t).join(ns))
     }
 
     pub fn get_or_create_namespace(
@@ -243,66 +210,54 @@ impl VectorStore {
         namespace: &str,
         default_dim: usize,
     ) -> Result<Arc<Mutex<ByovNamespaceStore>>, String> {
-        let (t, ns) = Self::resolve_tenant_and_namespace(tenant, namespace);
-        let key = (t.clone(), ns.clone());
+        self.namespace(tenant, namespace, Some(default_dim))?.ok_or_else(|| "namespace creation failed".into())
+    }
+
+    pub(crate) fn find_tenant_namespace(&self, tenant: &str, namespace: &str) -> Result<Option<NamespaceHandle>, String> {
+        let Some(handle) = self.namespace(tenant, namespace, None)? else { return Ok(None); };
+        {
+            let mut store = handle.lock().unwrap();
+            store.refresh_if_needed()?;
+            if !store.is_committed() { return Ok(None); }
+        }
+        Ok(Some(handle))
+    }
+
+    fn namespace(&self, tenant: &str, namespace: &str, create_dim: Option<usize>) -> Result<Option<NamespaceHandle>, String> {
+        let key = Self::resolve_tenant_and_namespace(tenant, namespace);
         let tick = self.access_clock.fetch_add(1, Ordering::Relaxed);
-        let mut g = self.namespaces.lock().unwrap();
-        if let Some(ent) = g.get_mut(&key) {
-            ent.last_access_tick = tick;
-            return Ok(ent.store.clone());
+        let mut cache = self.namespaces.lock().unwrap();
+        if let Some(entry) = cache.resident.get_mut(&key) {
+            entry.last_access_tick = tick;
+            return Ok(Some(entry.store.clone()));
         }
-
-        // Evict least-recently-used resident namespace if at capacity
-        while g.len() >= self.max_resident_namespaces {
-            let lru_key = g
-                .iter()
-                .min_by_key(|(_, v)| v.last_access_tick)
-                .map(|(k, _)| k.clone());
-            if let Some(k) = lru_key {
-                if let Some(evicted) = g.remove(&k) {
-                    if let Ok(mut st) = evicted.store.lock() {
-                        let _ = st.compact_ivf();
-                        let _ = self.sync_namespace_to_bucket(&k.0, &k.1, &mut st);
-                    }
-                    self.evictions.fetch_add(1, Ordering::Relaxed);
-                }
-            } else {
-                break;
-            }
-        }
-
-        let ns_dir = self.namespace_dir(&t, &ns);
-        let store = if !ns_dir.join("namespace.byov").exists() {
-            if let Some(ref bucket) = self.bucket {
-                let (byov_key, tomb_key) = Self::bucket_keys(&t, &ns);
-                if let Ok(byov_bytes) = bucket.get(&byov_key) {
-                    let tombstones = bucket
-                        .get(&tomb_key)
-                        .ok()
-                        .and_then(|tb| TombstoneIndex::deserialize(&tb).ok())
-                        .unwrap_or_default();
-                    let _ = fs::create_dir_all(&ns_dir);
-                    let _ = fs::write(ns_dir.join("namespace.byov"), &byov_bytes);
-                    let _ = tombstones.save(&ns_dir.join("namespace.byov"));
-                    ByovNamespaceStore::decode_bytes(&ns_dir, &byov_bytes, tombstones)?
+        let handle = match cache.borrowed.remove(&key).and_then(|weak| weak.upgrade()) {
+            Some(handle) => handle,
+            None => {
+                let (tenant, name) = &key;
+                let dir = self.namespace_dir(tenant, name)?;
+                let store = if let Some(bucket) = &self.bucket {
+                    let path = format!("vectors/tenants/{tenant}/{name}/namespace.byov");
+                    ByovNamespaceStore::open_bucket(&dir, bucket, &path, create_dim)?
                 } else {
-                    ByovNamespaceStore::open_or_create(&ns_dir, default_dim.max(4))?
-                }
-            } else {
-                ByovNamespaceStore::open_or_create(&ns_dir, default_dim.max(4))?
+                    ByovNamespaceStore::open_existing(&dir)?.or_else(|| create_dim.map(|dim| ByovNamespaceStore::empty(&dir, dim)))
+                };
+                let Some(store) = store else { return Ok(None); };
+                Arc::new(Mutex::new(store))
             }
-        } else {
-            ByovNamespaceStore::open_or_create(&ns_dir, default_dim.max(4))?
         };
-        let arc = Arc::new(Mutex::new(store));
-        g.insert(
-            key,
-            ResidentNamespaceEntry {
-                store: arc.clone(),
-                last_access_tick: tick,
-            },
-        );
-        Ok(arc)
+        if cache.resident.len() >= self.max_resident_namespaces {
+            let oldest = cache.resident.iter().min_by_key(|(_, e)| e.last_access_tick).unwrap().0.clone();
+            let entry = cache.resident.remove(&oldest).unwrap();
+            // A caller can still hold this mutex. A later request must join it until the last handle drops.
+            cache.borrowed.retain(|_, weak| weak.strong_count() != 0);
+            if Arc::strong_count(&entry.store) > 1 {
+                cache.borrowed.insert(oldest, Arc::downgrade(&entry.store));
+            }
+            self.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+        cache.resident.insert(key, ResidentNamespaceEntry { store: handle.clone(), last_access_tick: tick });
+        Ok(Some(handle))
     }
 
     /// Upserts a batch of records into `namespace` under the default tenant (or `tenant.namespace` if qualified).
@@ -331,9 +286,7 @@ impl VectorStore {
             .unwrap_or(128);
         let ns_arc = self.get_or_create_tenant_namespace(&t, &ns_name, dim)?;
         let mut ns = ns_arc.lock().unwrap();
-        let res = ns.upsert_batch(records, self.embedder.as_deref())?;
-        self.sync_namespace_to_bucket(&t, &ns_name, &mut ns)?;
-        Ok(res)
+        ns.upsert_batch(records, self.embedder.as_deref())
     }
 
     /// Tombstones a slice of primary-key IDs in `namespace`. Returns number of newly tombstoned rows.
@@ -348,12 +301,8 @@ impl VectorStore {
         namespace: &str,
         ids: &[String],
     ) -> Result<usize, String> {
-        let (t, ns_name) = Self::resolve_tenant_and_namespace(tenant, namespace);
-        let ns_arc = self.get_or_create_tenant_namespace(&t, &ns_name, 128)?;
-        let mut ns = ns_arc.lock().unwrap();
-        let n = ns.delete_ids(ids)?;
-        self.sync_namespace_to_bucket(&t, &ns_name, &mut ns)?;
-        Ok(n)
+        let Some(handle) = self.find_tenant_namespace(tenant, namespace)? else { return Ok(0); };
+        handle.lock().unwrap().delete_ids(ids)
     }
 
     /// Runs a filtered IVF `int8` ANN search over `namespace`, skipping tombstoned rows.
@@ -400,11 +349,7 @@ impl VectorStore {
         top_k: usize,
         filter: Option<&VectorFilter>,
     ) -> Result<Vec<VectorSearchHit>, String> {
-        let default_dim = match rank {
-            VectorRank::Ann(v, _) => v.len(),
-            _ => 128,
-        };
-        let handle = self.get_or_create_tenant_namespace(tenant, namespace, default_dim)?;
+        let Some(handle) = self.find_tenant_namespace(tenant, namespace)? else { return Ok(Vec::new()); };
         handle.lock().unwrap().query_hits(rank, top_k, filter)
     }
 
@@ -414,21 +359,21 @@ impl VectorStore {
     }
 
     pub fn active_rows_for_tenant(&self, tenant: &str, namespace: &str) -> Result<usize, String> {
-        let ns_arc = self.get_or_create_tenant_namespace(tenant, namespace, 128)?;
-        let ns = ns_arc.lock().unwrap();
-        Ok(ns.active_rows())
+        let Some(handle) = self.find_tenant_namespace(tenant, namespace)? else { return Ok(0); };
+        Ok(handle.lock().unwrap().active_rows())
     }
 
     /// Compacts all resident or on-disk/object-store namespaces belonging to `tenant`.
     pub fn maintain_tenant(&self, tenant: &str) -> Result<usize, String> {
-        let namespaces = self.list_namespaces(tenant);
-        let mut compacted = 0usize;
-        for ns_name in namespaces {
-            let (t, ns_clean) = Self::resolve_tenant_and_namespace(tenant, &ns_name);
-            let ns_arc = self.get_or_create_tenant_namespace(&t, &ns_clean, 128)?;
+        self.maintain_namespaces(tenant, self.try_list_namespaces(tenant)?)
+    }
+
+    pub(crate) fn maintain_namespaces(&self, tenant: &str, names: Vec<String>) -> Result<usize, String> {
+        let mut compacted = 0;
+        for name in names {
+            let Some(ns_arc) = self.find_tenant_namespace(tenant, &name)? else { continue; };
             let mut ns = ns_arc.lock().unwrap();
             ns.compact_ivf()?;
-            self.sync_namespace_to_bucket(&t, &ns_clean, &mut ns)?;
             compacted += 1;
         }
         Ok(compacted)
@@ -437,18 +382,12 @@ impl VectorStore {
     /// True if this process has created or loaded any vector namespace for `tenant`.
     pub fn has_loaded_tenant(&self, tenant: &str) -> bool {
         let t = sanitize_ident(if tenant.is_empty() { DEFAULT_TENANT } else { tenant });
-        self.namespaces.lock().unwrap().keys().any(|(k, _)| k == &t)
+        self.namespaces.lock().unwrap().resident.keys().any(|(k, _)| k == &t)
     }
 
     /// Lists all known tenants with vector namespaces in `ObjectStore`, on disk, or in memory.
     pub fn list_tenants(&self) -> Vec<String> {
         let mut set = BTreeSet::new();
-        {
-            let g = self.namespaces.lock().unwrap();
-            for (t, _) in g.keys() {
-                set.insert(t.clone());
-            }
-        }
         if let Some(ref bucket) = self.bucket {
             if let Ok(objs) = bucket.list("vectors/tenants/") {
                 for obj in objs {
@@ -462,6 +401,7 @@ impl VectorStore {
                 }
             }
         }
+        if self.bucket.is_some() { return set.into_iter().collect(); }
         let tenants_root = self.root_dir.join("tenants");
         if let Ok(rd) = fs::read_dir(&tenants_root) {
             for ent in rd.flatten() {
@@ -483,72 +423,44 @@ impl VectorStore {
         set.into_iter().collect()
     }
 
-    /// Lists all namespaces belonging to `tenant` in `ObjectStore`, on disk, or in memory.
+    /// Best-effort catalog lookup for library callers. Use `try_list_namespaces` to report storage failures.
     pub fn list_namespaces(&self, tenant: &str) -> Vec<String> {
-        let t = sanitize_ident(if tenant.is_empty() {
-            DEFAULT_TENANT
-        } else {
-            tenant
-        });
-        let mut set = BTreeSet::new();
-        {
-            let g = self.namespaces.lock().unwrap();
-            for (kt, kns) in g.keys() {
-                if kt == &t {
-                    set.insert(kns.clone());
-                }
-            }
-        }
-        if let Some(ref bucket) = self.bucket {
-            let cached = self.bucket_namespaces.lock().unwrap().get(&t).cloned();
-            match cached {
-                Some(known) => set.extend(known),
-                None => {
-                    let prefix = format!("vectors/tenants/{}/", t);
-                    if let Ok(objs) = bucket.list(&prefix) {
-                        let mut found = BTreeSet::new();
-                        for obj in objs {
-                            if let Some(rest) = obj.key.strip_prefix(&prefix) {
-                                if let Some((ns, file)) = rest.split_once('/') {
-                                    if file == "namespace.byov" && !ns.is_empty() {
-                                        found.insert(ns.to_string());
-                                    }
-                                }
-                            }
-                        }
-                        set.extend(found.iter().cloned());
-                        self.bucket_namespaces.lock().unwrap().insert(t.clone(), found);
-                    }
-                }
-            }
-        }
-        let t_dir = self.root_dir.join("tenants").join(&t);
-        if let Ok(rd) = fs::read_dir(&t_dir) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.is_dir() && p.join("namespace.byov").exists() {
-                    if let Some(name) = ent.file_name().to_str() {
-                        set.insert(name.to_string());
-                    }
-                }
-            }
-        }
-        if t == DEFAULT_TENANT {
-            if let Ok(rd) = fs::read_dir(&self.root_dir) {
-                for ent in rd.flatten() {
-                    let p = ent.path();
-                    if p.is_dir() && p.join("namespace.byov").exists() {
-                        if let Some(name) = ent.file_name().to_str() {
-                            if name != "tenants" {
-                                set.insert(name.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        set.into_iter().collect()
+        self.try_list_namespaces(tenant).unwrap_or_default()
     }
+
+    /// Lists the namespace snapshots published for a tenant.
+    pub fn try_list_namespaces(&self, tenant: &str) -> Result<Vec<String>, String> {
+        let tenant = sanitize_ident(tenant);
+        let mut names = BTreeSet::new();
+        if let Some(bucket) = &self.bucket {
+            let prefix = format!("vectors/tenants/{tenant}/");
+            for object in bucket.list(&prefix)? {
+                if let Some(name) = object.key.strip_prefix(&prefix).and_then(|k| k.strip_suffix("/namespace.byov")) {
+                    if valid_namespace_component(name) { names.insert(name.to_owned()); }
+                }
+            }
+        } else {
+            let mut list_dir = |dir: &Path| -> Result<(), String> {
+                let entries = match fs::read_dir(dir) {
+                    Ok(entries) => entries,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => return Err(e.to_string()),
+                };
+                for entry in entries {
+                    let entry = entry.map_err(|e| e.to_string())?;
+                    if entry.file_type().map_err(|e| e.to_string())?.is_dir()
+                        && entry.path().join("namespace.byov").try_exists().map_err(|e| e.to_string())? {
+                        if let Some(name) = entry.file_name().to_str() { names.insert(name.to_owned()); }
+                    }
+                }
+                Ok(())
+            };
+            list_dir(&self.root_dir.join("tenants").join(&tenant))?;
+            if tenant == DEFAULT_TENANT { list_dir(&self.root_dir)?; }
+        }
+        Ok(names.into_iter().collect())
+    }
+
 }
 
 pub(crate) fn valid_namespace_component(name: &str) -> bool {
@@ -617,6 +529,127 @@ mod tests {
         assert_eq!(store.evictions_count(), 2, "oldest tenant reloaded");
         let (id, text, attrs) = handle.lock().unwrap().materialize_row_from_disk(0).unwrap();
         assert_eq!((id.as_str(), text.as_str(), attrs["owner"].as_str()), ("a", "runbook", "a"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn evicted_borrowed_handles_share_one_snapshot_and_failed_writes_can_retry() {
+        let dir = std::env::temp_dir().join(format!("pikatel-vector-handles-{}", std::process::id()));
+        let bucket = crate::storage::MemBucket::new();
+        let open = || VectorStore::open_with_bucket_and_capacity(&dir, Some(bucket.clone()), None, 1).unwrap();
+        let store = open();
+        let row = |text| record(text, text, Some(vec![1., 0.]));
+        let write = |store: &VectorStore, ns, id| store.upsert(ns, vec![row(id)]);
+        write(&store, "docs", "seed").unwrap();
+        let held = store.get_or_create_namespace("docs", 2).unwrap();
+        write(&store, "other", "x").unwrap();
+        write(&store, "docs", "second").unwrap();
+        held.lock().unwrap().upsert_batch(vec![row("first")], None).unwrap();
+        assert_eq!(open().active_rows("docs").unwrap(), 3);
+        assert_eq!(store.resident_namespaces_count(), 1);
+        assert_eq!(held.lock().unwrap().active_rows(), 3);
+
+        let other = open();
+        write(&other, "docs", "third").unwrap();
+        assert!(write(&store, "docs", "fourth").is_err(), "the snapshot has changed");
+        assert_eq!(held.lock().unwrap().active_rows(), 4);
+        write(&store, "docs", "fourth").unwrap();
+        assert_eq!(open().active_rows("docs").unwrap(), 5);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_namespace_reads_leave_no_state_and_storage_errors_propagate() {
+        let dir = std::env::temp_dir().join(format!("pikatel-vector-lookup-{}", std::process::id()));
+        let bucket_dir = dir.join("bucket");
+        let bucket = crate::storage::FsBucket::open(&bucket_dir).unwrap();
+        let store = VectorStore::open_with_bucket(dir.join("local"), bucket, None).unwrap();
+        assert_eq!(store.active_rows("docs").unwrap(), 0);
+        assert!(store.query_ann("docs", &[1.], 2, 2, None).unwrap().is_empty());
+        assert_eq!(store.delete_ids("docs", &["x".into()]).unwrap(), 0);
+        assert!(store.try_list_namespaces(DEFAULT_TENANT).unwrap().is_empty());
+        assert_eq!(store.resident_namespaces_count(), 0);
+
+        let path = bucket_dir.join("vectors/tenants/default/docs/namespace.byov");
+        fs::create_dir_all(&path).unwrap(); // A read error distinct from a missing object.
+        assert!(store.upsert("docs", vec![record("x", "", Some(vec![1.]))]).is_err());
+        assert!(store.query_ann("docs", &[1.], 1, 1, None).is_err());
+        assert_eq!(store.resident_namespaces_count(), 0);
+
+        fs::remove_dir(&path).unwrap();
+        store.upsert("docs", vec![record("x", "", Some(vec![1.]))]).unwrap();
+        let saved = path.with_extension("saved");
+        fs::rename(&path, &saved).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(store.delete_ids("docs", &["x".into()]).is_err());
+        assert!(store.active_rows("docs").is_err(), "failed publication and refresh require a fresh read");
+        fs::remove_dir(&path).unwrap();
+        fs::rename(saved, path).unwrap();
+        assert_eq!(store.active_rows("docs").unwrap(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejected_local_write_leaves_the_last_committed_rows_visible() {
+        let dir = std::env::temp_dir().join(format!("pikatel-vector-rollback-{}", std::process::id()));
+        let mut ns = ByovNamespaceStore::open_or_create(&dir, 2).unwrap();
+        let row = |text| record("a", text, Some(vec![1., 0.]));
+        ns.upsert_batch(vec![row("old")], None).unwrap();
+        let path = dir.join("namespace.byov");
+        let saved = dir.join("saved");
+        fs::rename(&path, &saved).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(ns.upsert_batch(vec![row("new")], None).is_err());
+        assert_eq!(ns.query_bm25("old", 1, None).len(), 1);
+        assert!(ns.query_bm25("new", 1, None).is_empty());
+        fs::remove_dir(&path).unwrap();
+        fs::rename(saved, path).unwrap();
+        ns.upsert_batch(vec![row("new")], None).unwrap();
+        let reopened = ByovNamespaceStore::open_or_create(&dir, 2).unwrap();
+        assert_eq!(reopened.active_rows(), 1);
+        assert_eq!(reopened.query_bm25("new", 1, None).len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_tombstones_are_required_and_migrate_with_the_rows() {
+        let dir = std::env::temp_dir().join(format!("pikatel-vector-legacy-{}", std::process::id()));
+        let path = dir.join("namespace.byov");
+        let mut local = ByovNamespaceStore::open_or_create(&dir, 2).unwrap();
+        local.upsert_batch(vec![record("a", "old", Some(vec![1., 0.])),
+            record("a", "new", Some(vec![0., 1.]))], None).unwrap();
+        let tomb = local.tombstones.serialize();
+        // An older writer could accept a differently sized replacement in an existing namespace.
+        local.vectors[1] = QuantizedVecEntry::from_f32_slice(&[0., 1., 0.]);
+        let mut legacy = local.encode_bytes();
+        legacy.truncate(legacy.len() - tomb.len());
+        legacy[..4].copy_from_slice(b"BYV2");
+        fs::write(&path, &legacy).unwrap();
+        let tomb_path = TombstoneIndex::tomb_path(&path);
+        assert!(ByovNamespaceStore::open_or_create(&dir, 2).is_err());
+        fs::write(&tomb_path, b"bad tombstones").unwrap();
+        assert!(ByovNamespaceStore::open_or_create(&dir, 2).is_err());
+        fs::write(&tomb_path, &tomb).unwrap();
+        let mut restored = ByovNamespaceStore::open_or_create(&dir, 2).unwrap();
+        assert_eq!(restored.query_bm25("new", 2, None).len(), 1);
+        assert!(restored.query_bm25("old", 2, None).is_empty());
+        let peers = (0..15).map(|i| record(&format!("p{i}"), "peer", Some(vec![1., 0.]))).collect();
+        restored.upsert_batch(peers, None).unwrap();
+        restored.compact_ivf().unwrap(); // 16 active rows exercise centroid refinement.
+        assert_eq!(restored.query_ann(&[0., 1.], 1, 16, None)[0].0, 1);
+        restored.delete_ids(&["a".into()]).unwrap();
+        fs::remove_file(&tomb_path).unwrap();
+        assert_eq!(ByovNamespaceStore::open_or_create(&dir, 2).unwrap().active_rows(), 15);
+
+        let bucket = crate::storage::MemBucket::new();
+        let key = "vectors/tenants/default/docs/namespace.byov";
+        bucket.put(key, &legacy).unwrap();
+        let store = VectorStore::open_with_bucket(dir.join("cache"), bucket.clone(), None).unwrap();
+        assert!(store.active_rows("docs").is_err());
+        bucket.put(&format!("{key}.tomb"), &tomb).unwrap();
+        assert_eq!(store.active_rows("docs").unwrap(), 1);
+        assert_eq!(store.delete_ids("docs", &["a".into()]).unwrap(), 1);
+        assert_eq!(&bucket.get(key).unwrap()[..4], b"BYV3");
         fs::remove_dir_all(dir).unwrap();
     }
 

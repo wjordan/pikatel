@@ -93,7 +93,14 @@ For example, supplying `'lang', 'rust'` returns the nearest Rust records. Filter
 `attributes['lang']` outside the function can return fewer rows.
 Use `ORDER BY score DESC` for ranked display after a join or other SQL operation.
 
-Log ranking scores messages and fields from eligible blocks and buffered rows.
+Log ranking scores messages and fields from eligible blocks and buffered rows. Its
+lexical scorer weights query terms equally and uses BM25 term saturation with fixed
+length normalization. Hybrid search combines lexical rank with similarity rank from
+hashed words and word pairs using reciprocal rank fusion. A hit matching every query
+word gets one extra point, so it sorts above partial and vector-only matches.
+Ranked results count each distinct combination of stream labels, timestamp, line and
+fields once. The service argument uses the stream label when present and falls back
+to the row field, matching the returned `service` column.
 Fleet SQL can search logs across owners. Vector search is available in standalone mode.
 Tenant and namespace names for vector search accept ASCII letters, digits, underscores and hyphens.
 

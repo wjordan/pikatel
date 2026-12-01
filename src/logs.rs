@@ -20,7 +20,7 @@ use crate::mem_gauges;
 
 const TSLOG_FOOTER_LEN: usize = store_view::FOOTER_LEN;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LogEntry {
     /// Nanoseconds since the Unix epoch; ingest paths convert through `normalize_ts_ns`.
     pub t: i64,
@@ -205,6 +205,7 @@ impl LogQuery {
             min_t: self.min_t,
             max_t: self.max_t,
             matchers: &self.matchers,
+            attribute: None,
             needles: &self.line_contains,
             any: &self.line_any,
             words: &self.line_words,
@@ -261,6 +262,20 @@ pub struct ScoredLogHit {
     pub score: f32,
     pub labels: Labels,
     pub entry: LogEntry,
+}
+
+pub(crate) fn log_attribute<'a>(labels: &'a Labels, fields: &'a Fields, key: &str) -> Option<&'a str> {
+    labels.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()).or_else(|| fields.get(key))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum LogRank { Bm25, Vector, Hybrid }
+
+pub(crate) struct RankedLogFilter<'a> {
+    pub time: (i64, i64),
+    pub matchers: &'a [LabelMatcher],
+    /// A stream label shadows a row field with the same name.
+    pub attribute: Option<(&'a str, &'a str)>,
 }
 
 /// Automatically extracts scalar fields from a JSON log line (including 1-level nested objects
@@ -353,55 +368,58 @@ fn json_scalar_text(v: &crate::text::JsonVal) -> Option<String> {
     }
 }
 
-/// Tokenizes text into lowercase ASCII alphanumeric words (>= 2 chars).
+fn log_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|word| word.len() >= 2)
+}
+
+/// Tokenizes text into lowercase ASCII words of at least two bytes.
 pub fn tokenize_terms(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || b == b'_' {
-            cur.push((b as char).to_ascii_lowercase());
-        } else if !cur.is_empty() {
-            if cur.len() >= 2 {
-                out.push(std::mem::take(&mut cur));
-            } else {
-                cur.clear();
+    log_words(text).map(str::to_ascii_lowercase).collect()
+}
+
+/// Count query terms and, when requested, hash the same tokens into the 64D embedding.
+/// The embedding qualifies field terms with their key. Lexical matches use the bare value.
+fn score_log_entry<const EMBED: bool>(entry: &LogEntry, terms: &[String], counts: &mut [usize]) -> (f32, [i8; 64]) {
+    counts.fill(0);
+    let mut length = 0;
+    let mut acc = [0.0; 64];
+    let (mut previous, mut current) = (String::new(), String::new());
+    let values = std::iter::once((None, entry.line.as_str())).chain(entry.fields.iter().map(|(k, v)| (Some(k), v)));
+    for (key, value) in values {
+        for word in log_words(value) {
+            length += 1usize;
+            for (term, count) in terms.iter().zip(counts.iter_mut()) {
+                *count += usize::from(word.eq_ignore_ascii_case(term));
+            }
+            if EMBED {
+                current.clear();
+                if let Some(k) = key {
+                    current.push_str(k);
+                    current.push('=');
+                }
+                current.extend(word.bytes().map(|b| b.to_ascii_lowercase() as char));
+                if !previous.is_empty() {
+                    let h = token_hash(&previous, &current);
+                    acc[h as usize & 63] += if (h >> 8) & 1 == 0 { 0.75 } else { -0.75 };
+                }
+                let h = token_hash("_tok", &current);
+                acc[h as usize & 63] += if (h >> 8) & 1 == 0 { 1.0 } else { -1.0 };
+                acc[(h >> 16) as usize & 63] += if (h >> 24) & 1 == 0 { 0.5 } else { -0.5 };
+                std::mem::swap(&mut previous, &mut current);
             }
         }
     }
-    if cur.len() >= 2 {
-        out.push(cur);
-    }
-    out
+    let norm = 1.2 * (0.25 + 0.75 * (length as f32 / 16.0));
+    let lexical = counts.iter().filter(|&&n| n > 0).map(|&n| {
+        let tf = n as f32;
+        tf * 2.2 / (tf + norm)
+    }).sum();
+    (lexical, if EMBED { quantize_vec64(&acc) } else { [0; 64] })
 }
 
-/// Computes a fast deterministic 64D unit-norm semantic vector from a log entry's text & fields
-/// using feature hashing over word unigrams and bigrams.
-pub fn embed_entry_vec64(e: &LogEntry) -> [i8; 64] {
-    let mut acc = [0.0f32; 64];
-    let mut words = tokenize_terms(&e.line);
-    for (k, v) in &e.fields {
-        for w in tokenize_terms(v) {
-            words.push(format!("{}={}", k, w));
-        }
-    }
-    for (i, w) in words.iter().enumerate() {
-        let h = token_hash("_tok", w);
-        let dim1 = (h as usize) & 63;
-        let sign1 = if (h >> 8) & 1 == 0 { 1.0f32 } else { -1.0f32 };
-        acc[dim1] += sign1;
-
-        let dim2 = ((h >> 16) as usize) & 63;
-        let sign2 = if (h >> 24) & 1 == 0 { 0.5f32 } else { -0.5f32 };
-        acc[dim2] += sign2;
-
-        if i + 1 < words.len() {
-            let bh = token_hash(w, &words[i + 1]);
-            let bdim = (bh as usize) & 63;
-            let bsign = if (bh >> 8) & 1 == 0 { 0.75f32 } else { -0.75f32 };
-            acc[bdim] += bsign;
-        }
-    }
-    quantize_vec64(&acc)
+/// Hashes log words and adjacent word pairs into a normalized, quantized vector.
+pub fn embed_entry_vec64(entry: &LogEntry) -> [i8; 64] {
+    score_log_entry::<true>(entry, &[], &mut []).1
 }
 
 pub fn embed_query_vec64(query: &str) -> [i8; 64] {
@@ -1157,6 +1175,7 @@ struct Scan<'a> {
     min_t: i64,
     max_t: i64,
     matchers: &'a [LabelMatcher],
+    attribute: Option<(&'a str, &'a str)>,
     needles: &'a [String],
     any: &'a [String],
     words: &'a [String],
@@ -1168,6 +1187,13 @@ struct Scan<'a> {
 }
 
 impl Scan<'_> {
+    fn keeps_labels(&self, labels: &Labels) -> bool {
+        self.matchers.iter().all(|m| m.matches_labels(labels))
+            && self.attribute.is_none_or(|(key, value)| {
+                labels.iter().find(|(k, _)| k == key).is_none_or(|(_, v)| v == value)
+            })
+    }
+
     /// Whether `line` holds every needle, one of `any` if there are some, and every word;
     /// a word folds ASCII case when it does not match as written.
     fn line_passes(&self, line: &str) -> bool {
@@ -2095,7 +2121,7 @@ impl LogsStore {
     /// view also records the rows its term index narrows blocks to.
     fn candidates(&self, om: &ObjMeta, opened: &mut NativeView, s: &Scan) -> Result<Vec<usize>, String> {
         let keeps = |labels: &Labels, min_t: i64, max_t: i64| {
-            max_t >= s.min_t && min_t <= s.max_t && s.matchers.iter().all(|m| m.matches_labels(labels))
+            max_t >= s.min_t && min_t <= s.max_t && s.keeps_labels(labels)
         };
         let view = opened;
         let mut keep: Vec<bool> = view.blocks.iter().map(|b| keeps(&b.labels, b.min_t, b.max_t)).collect();
@@ -3399,41 +3425,35 @@ impl LogsStore {
     }
 
     /// Scores rows in time- and label-pruned blocks and in the head.
-    fn scan_score(
+    fn scan_scores<const N: usize>(
         &self,
         tenant: &str,
-        min_t: i64,
-        max_t: i64,
-        matchers: &[LabelMatcher],
+        filter: &RankedLogFilter<'_>,
         top_k: usize,
-        score: impl Fn(&LogEntry) -> f32,
-    ) -> Result<Vec<ScoredLogHit>, StoreError> {
+        prefer_complete: [bool; N],
+        mut score: impl FnMut(&LogEntry) -> (bool, [f32; N]),
+    ) -> Result<[Vec<(bool, ScoredLogHit)>; N], StoreError> {
         use std::borrow::Cow;
-        if top_k == 0 { return Ok(Vec::new()); }
+        let RankedLogFilter { time: (min_t, max_t), matchers, attribute } = *filter;
+        let scan = Scan { min_t, max_t, matchers, attribute, needles: &[], any: &[], words: &[], literals: &[], field_eq: &[], field_num_cmp: &[], project: &[], lines_only: false };
 
-        let keep_best = |hits: &mut Vec<ScoredLogHit>| {
-            // Stable sorting retains earlier hits at a tied cutoff across objects and head rows.
-            hits.sort_by(|a, b| b.score.total_cmp(&a.score));
-            hits.truncate(top_k);
-        };
-        let cut_at = top_k.saturating_mul(2);
-        let consider = |hits: &mut Vec<ScoredLogHit>, floor: &mut f32, labels: &Labels, entry: Cow<'_, LogEntry>| {
+        let mut consider = |ranks: &mut [RankedLogHits; N], labels: &Labels, entry: Cow<'_, LogEntry>| {
             if entry.t < min_t || entry.t > max_t { return; }
-            let score = score(&entry);
-            if score > *floor {
-                hits.push(ScoredLogHit { score, labels: labels.clone(), entry: entry.into_owned() });
-                if hits.len() == cut_at {
-                    keep_best(hits);
-                    *floor = hits[top_k - 1].score;
-                }
+            if attribute.is_some_and(|(key, value)| log_attribute(labels, &entry.fields, key) != Some(value)) { return; }
+            let (complete, scores) = score(&entry);
+            // Move the decoded row into the last ranking. Earlier rankings copy only admitted rows.
+            let (last, earlier) = ranks.split_last_mut().unwrap();
+            for (rank, &s) in earlier.iter_mut().zip(&scores) {
+                rank.offer(complete, s, labels, Cow::Borrowed(&entry), top_k);
             }
+            last.offer(complete, scores[N - 1], labels, entry, top_k);
         };
 
         let eq = eq_matchers(matchers);
         let plan = || self.engine.plan_read_objects(tenant, min_t, max_t, &eq);
         let revision = self.engine.revision(tenant);
         let mut planned = plan()?;
-        let mut buffered = Vec::new();
+        let mut buffered = prefer_complete.map(RankedLogHits::new);
         {
             let head = self.head.lock().unwrap();
             // A flush publishes its object and removes its pending head under this lock.
@@ -3441,31 +3461,30 @@ impl LogsStore {
             if self.engine.revision(tenant) != revision { planned = plan()?; }
             let pending = self.pending.lock().unwrap();
             let heads = pending.get(tenant).into_iter().flatten().map(Arc::as_ref).chain(head.get(tenant));
-            let mut floor = 0.0;
             for sd in heads.flat_map(|h| h.streams.values()) {
-                if matchers.iter().all(|m| m.matches_labels(&sd.labels)) {
-                    for e in &sd.entries { consider(&mut buffered, &mut floor, &sd.labels, Cow::Borrowed(e)); }
+                if scan.keeps_labels(&sd.labels) {
+                    for e in &sd.entries { consider(&mut buffered, &sd.labels, Cow::Borrowed(e)); }
                 }
             }
         }
-        keep_best(&mut buffered);
-        let scan = Scan { min_t, max_t, matchers, needles: &[], any: &[], words: &[], literals: &[], field_eq: &[], field_num_cmp: &[], project: &[], lines_only: false };
+        for rank in &mut buffered { rank.cut(top_k); }
         let mut stats = ScanStats::default();
-        let mut hits = Vec::new();
-        let mut floor = 0.0;
+        let mut stored = prefer_complete.map(RankedLogHits::new);
         for om in planned {
             let opened = self.open_object(&om).map_err(|e| {
                 if e.contains("resource exhausted:") { StoreError::ResourceExhausted(e) }
                 else { StoreError::Corrupt(format!("{}: {e}", om.key)) }
             })?;
             self.scan_object(&om, opened, &scan, &mut stats, &mut |labels, block| {
-                for e in block { consider(&mut hits, &mut floor, labels, Cow::Owned(e)); }
+                for e in block { consider(&mut stored, labels, Cow::Owned(e)); }
                 true
             }).map_err(|e| StoreError::Corrupt(format!("{}: {e}", om.key)))?;
         }
-        hits.extend(buffered);
-        keep_best(&mut hits);
-        Ok(hits)
+        for (rank, head) in stored.iter_mut().zip(buffered) {
+            rank.hits.extend(head.hits);
+            rank.cut(top_k);
+        }
+        Ok(stored.map(|rank| rank.hits))
     }
 
     /// Scores messages and stored fields in time- and label-pruned blocks.
@@ -3478,9 +3497,8 @@ impl LogsStore {
         matchers: &[LabelMatcher],
         top_k: usize,
     ) -> Result<Vec<ScoredLogHit>, StoreError> {
-        let terms = tokenize_terms(query_text);
-        if terms.is_empty() { return Ok(Vec::new()); }
-        self.scan_score(tenant, min_t, max_t, matchers, top_k, |e| score_entry_bm25_on_the_fly(e, &terms))
+        let filter = RankedLogFilter { time: (min_t, max_t), matchers, attribute: None };
+        self.ranked_search(tenant, query_text, LogRank::Bm25, &filter, top_k)
     }
 
     /// Embeds time- and label-pruned rows on demand for semantic search.
@@ -3493,11 +3511,11 @@ impl LogsStore {
         matchers: &[LabelMatcher],
         top_k: usize,
     ) -> Result<Vec<ScoredLogHit>, StoreError> {
-        let qvec = embed_query_vec64(query_text);
-        self.scan_score(tenant, min_t, max_t, matchers, top_k, |e| dot_i8_64(&qvec, &embed_entry_vec64(e)))
+        let filter = RankedLogFilter { time: (min_t, max_t), matchers, attribute: None };
+        self.ranked_search(tenant, query_text, LogRank::Vector, &filter, top_k)
     }
 
-    /// Hybrid Reciprocal Rank Fusion (`RRF k=60`) combining `bm25_search` + `vector_search`.
+    /// Combines lexical and vector ranks with reciprocal rank fusion (k = 60).
     pub fn hybrid_search(
         &self,
         tenant: &str,
@@ -3507,58 +3525,96 @@ impl LogsStore {
         matchers: &[LabelMatcher],
         top_k: usize,
     ) -> Result<Vec<ScoredLogHit>, StoreError> {
-        let cand_k = top_k.saturating_mul(4).max(32);
-        let bm25_hits = self.bm25_search(tenant, query_text, min_t, max_t, matchers, cand_k)?;
-        let vec_hits = self.vector_search(tenant, query_text, min_t, max_t, matchers, cand_k)?;
+        let filter = RankedLogFilter { time: (min_t, max_t), matchers, attribute: None };
+        self.ranked_search(tenant, query_text, LogRank::Hybrid, &filter, top_k)
+    }
 
-        let rrf_k = 60.0f32;
-        let mut fused: BTreeMap<(String, i64, String), ScoredLogHit> = BTreeMap::new();
-
-        for (rank, h) in bm25_hits.into_iter().enumerate() {
-            let key = (labels_key(&h.labels), h.entry.t, h.entry.line.clone());
-            let rrf = 1.0 / (rrf_k + (rank as f32) + 1.0);
-            let ent = fused.entry(key).or_insert(ScoredLogHit {
-                score: 0.0,
-                labels: h.labels,
-                entry: h.entry,
-            });
-            ent.score += rrf;
+    pub(crate) fn ranked_search(
+        &self, tenant: &str, query: &str, rank: LogRank, filter: &RankedLogFilter<'_>, top_k: usize,
+    ) -> Result<Vec<ScoredLogHit>, StoreError> {
+        if top_k == 0 || filter.time.0 > filter.time.1 { return Ok(Vec::new()); }
+        let terms = tokenize_terms(query);
+        if terms.is_empty() { return Ok(Vec::new()); }
+        let mut counts = vec![0; terms.len()];
+        match rank {
+            LogRank::Bm25 => {
+                let [hits] = self.scan_scores(tenant, filter, top_k, [false], |e| {
+                    (false, [score_log_entry::<false>(e, &terms, &mut counts).0])
+                })?;
+                Ok(hits.into_iter().map(|(_, hit)| hit).collect())
+            }
+            LogRank::Vector => {
+                let vector = embed_query_vec64(query);
+                let [hits] = self.scan_scores(tenant, filter, top_k, [false], |e| {
+                    (false, [dot_i8_64(&vector, &embed_entry_vec64(e))])
+                })?;
+                Ok(hits.into_iter().map(|(_, hit)| hit).collect())
+            }
+            LogRank::Hybrid => {
+                let vector = embed_query_vec64(query);
+                let candidates = top_k.saturating_mul(4).max(32);
+                // Keep conjunctive matches in the lexical shortlist even when document length
+                // lowers their lexical score. Vector candidates still compete on similarity.
+                let ranks = self.scan_scores(tenant, filter, candidates, [true, false], |e| {
+                    let (lexical, embedding) = score_log_entry::<true>(e, &terms, &mut counts);
+                    (counts.iter().all(|&n| n > 0), [lexical, dot_i8_64(&vector, &embedding)])
+                })?;
+                let mut scores = HashMap::new();
+                for hits in ranks {
+                    for (i, (complete, h)) in hits.into_iter().enumerate() {
+                        // Two RRF votes sum to at most 2/61. One whole point makes every
+                        // complete lexical match sort above a partial or vector-only match.
+                        let fused = scores.entry((h.labels, h.entry)).or_insert((complete, 0.0f32));
+                        fused.1 += 1.0 / (60.0 + i as f32 + 1.0);
+                    }
+                }
+                let mut hits: Vec<_> = scores.into_iter().map(|((labels, entry), (complete, rrf))| {
+                    (labels_key(&labels), ScoredLogHit { labels, entry, score: f32::from(complete) + rrf })
+                }).collect();
+                hits.sort_by(|(ak, a), (bk, b)| b.score.total_cmp(&a.score)
+                    .then_with(|| ak.cmp(bk))
+                    .then_with(|| a.entry.t.cmp(&b.entry.t))
+                    .then_with(|| a.entry.line.cmp(&b.entry.line))
+                    .then_with(|| a.entry.fields.iter().cmp(b.entry.fields.iter()))
+                    .then_with(|| a.labels.cmp(&b.labels)));
+                Ok(hits.into_iter().take(top_k).map(|(_, hit)| hit).collect())
+            }
         }
-        for (rank, h) in vec_hits.into_iter().enumerate() {
-            let key = (labels_key(&h.labels), h.entry.t, h.entry.line.clone());
-            let rrf = 1.0 / (rrf_k + (rank as f32) + 1.0);
-            let ent = fused.entry(key).or_insert(ScoredLogHit {
-                score: 0.0,
-                labels: h.labels,
-                entry: h.entry,
-            });
-            ent.score += rrf;
-        }
-
-        let mut out: Vec<ScoredLogHit> = fused.into_values().collect();
-        out.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-        out.truncate(top_k);
-        Ok(out)
     }
 }
 
-fn score_entry_bm25_on_the_fly(e: &LogEntry, query_terms: &[String]) -> f32 {
-    let mut doc_terms = tokenize_terms(&e.line);
-    for v in e.fields.values() {
-        doc_terms.extend(tokenize_terms(v));
+struct RankedLogHits {
+    hits: Vec<(bool, ScoredLogHit)>,
+    floor: (bool, f32),
+    prefer_complete: bool,
+}
+
+impl RankedLogHits {
+    fn new(prefer_complete: bool) -> Self {
+        Self { hits: Vec::new(), floor: (false, 0.0), prefer_complete }
     }
-    if doc_terms.is_empty() {
-        return 0.0;
-    }
-    let dl = doc_terms.len() as f32;
-    let mut score = 0.0f32;
-    for qt in query_terms {
-        let tf = doc_terms.iter().filter(|&t| t == qt).count() as f32;
-        if tf > 0.0 {
-            score += (tf * 2.2) / (tf + 1.2 * (0.25 + 0.75 * (dl / 16.0)));
+
+    fn offer(&mut self, complete: bool, score: f32, labels: &Labels, entry: std::borrow::Cow<'_, LogEntry>, k: usize) {
+        if score > 0.0 && (self.prefer_complete && complete, score) > self.floor {
+            self.hits.push((complete, ScoredLogHit { score, labels: labels.clone(), entry: entry.into_owned() }));
+            if self.hits.len() == k.saturating_mul(2) { self.cut(k); }
         }
     }
-    score
+
+    fn cut(&mut self, k: usize) {
+        // Stable sorting retains earlier hits at a tied cutoff across objects and head rows.
+        self.hits.sort_by(|(ac, a), (bc, b)| (self.prefer_complete && *bc).cmp(&(self.prefer_complete && *ac))
+            .then_with(|| b.score.total_cmp(&a.score)));
+        // Duplicate writes may still span objects and the head until compaction.
+        let mut seen = HashSet::new();
+        let keep: Vec<_> = self.hits.iter().map(|(_, h)| seen.len() < k && seen.insert((&h.labels, &h.entry))).collect();
+        let mut keep = keep.into_iter();
+        self.hits.retain(|_| keep.next().unwrap());
+        if self.hits.len() == k {
+            let (complete, h) = &self.hits[k - 1];
+            self.floor = (self.prefer_complete && *complete, h.score);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3590,6 +3646,46 @@ mod tests {
         for k in [1, 2, 4, 5, 8] { assert_eq!(times(k), before[..k]); }
         store.persist("t", pending).unwrap();
         assert_eq!(times(usize::MAX), before);
+    }
+
+    #[test]
+    fn ranked_limits_count_distinct_rows_across_objects_and_head() {
+        let store = LogsStore::new(MemBucket::new(), EngineConfig::default(), 1 << 20);
+        let row = |worker: &str| LogEntry { t: 1, line: "connection timeout".into(), fields: [("worker", worker)].into() };
+        let append = |entries| store.append("t", &[StreamData { labels: vec![], entries }]);
+        append(vec![row("one"); 40]);
+        store.flush("t").unwrap();
+        append(vec![row("one"), row("two")]);
+        let filter = RankedLogFilter { time: (0, 2), matchers: &[], attribute: None };
+        for flush in [false, true] {
+            if flush { store.flush("t").unwrap(); }
+            for rank in [LogRank::Bm25, LogRank::Vector, LogRank::Hybrid] {
+                let hits = store.ranked_search("t", "connection timeout", rank, &filter, 2).unwrap();
+                let mut workers: Vec<_> = hits.iter().map(|h| h.entry.fields.get("worker").unwrap()).collect();
+                workers.sort_unstable();
+                assert_eq!(workers, ["one", "two"]);
+            }
+        }
+    }
+
+    #[test]
+    fn hybrid_prioritizes_complete_words_and_keeps_vector_only_hits() {
+        let store = LogsStore::new(MemBucket::new(), EngineConfig::default(), 1 << 20);
+        let entries = vec![
+            LogEntry { t: 1, line: "database".into(), fields: [("worker", "writer retry")].into() },
+            LogEntry { t: 2, line: "writer".into(), fields: Fields::default() },
+            LogEntry { t: 3, line: "network delay".into(), fields: Fields::default() },
+        ];
+        store.append("t", &[StreamData { labels: vec![], entries }]);
+        let query = "writer retry";
+        let lexical = store.bm25_search("t", query, 1, 3, &[], 3).unwrap();
+        assert_eq!(lexical.iter().map(|h| h.entry.t).collect::<Vec<_>>(), [1, 2]);
+        let vector = store.vector_search("t", query, 1, 3, &[], 3).unwrap();
+        assert_eq!(vector.iter().map(|h| h.entry.t).collect::<Vec<_>>(), [2, 3]);
+        let hybrid = store.hybrid_search("t", query, 1, 3, &[], 3).unwrap();
+        assert_eq!(hybrid.iter().map(|h| h.entry.t).collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(hybrid.windows(2).all(|pair| pair[0].score > pair[1].score));
+        assert_eq!(store.hybrid_search("t", query, 3, 3, &[], 1).unwrap()[0].entry.t, 3);
     }
 
     #[test]

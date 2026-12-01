@@ -1290,11 +1290,22 @@ mod tests {
                 entries: vec![LogEntry { t, line: line.into(), fields: Default::default() }],
             }]).unwrap();
         }
+        for (labels, field_service) in [(vec![], "field-only"), (vec![("service".into(), "api".into())], "shadowed")] {
+            db.append_logs_owned("t", vec![StreamData {
+                labels, entries: vec![LogEntry { t: 4, line: "timeout".into(), fields: [("service", field_service)].into() }],
+            }]).unwrap();
+        }
         for flush in [false, true] {
             if flush { db.flush_all("t").unwrap(); }
             let q = "SELECT line, attributes['zone'], score > 0 FROM search_logs('timeout', 1, 'bm25', 2, 3, 'api')";
             assert_eq!(rows(&db, q), vec![vec![Some("timeout in database".into()), Some("east".into()), Some("true".into())]]);
-            assert_eq!(rows(&db, "SELECT COUNT(*) FROM search_logs('timeout', 100)"), vec![vec![Some("3".into())]]);
+            assert_eq!(rows(&db, "SELECT COUNT(*) FROM search_logs('timeout', 100)"), vec![vec![Some("5".into())]]);
+            for mode in ["bm25", "hybrid"] {
+                let lookup = |service| rows(&db, &format!("SELECT service FROM search_logs('timeout', 1, '{mode}', 4, 4, '{service}')"));
+                assert_eq!(lookup("field-only"), vec![vec![Some("field-only".into())]]);
+                assert_eq!(lookup("api"), vec![vec![Some("api".into())]]);
+                assert!(lookup("shadowed").is_empty());
+            }
             assert!(rows(&db, "SELECT line FROM search_logs('timeout', 1, 'hybrid', 1, 1) WHERE service = 'worker'").is_empty());
         }
         assert_eq!(signal_mask("WITH hits AS (SELECT * FROM search_logs('timeout', 1)) SELECT * FROM hits JOIN metrics ON true"), Some(3));

@@ -58,7 +58,7 @@ impl MmapBytes {
         Self::from_file(&f)
     }
 
-    pub(super) fn from_file(f: &fs::File) -> Result<Self, String> {
+    pub fn from_file(f: &fs::File) -> Result<Self, String> {
         use std::os::unix::io::AsRawFd;
         let len = f.metadata().map_err(|e| e.to_string())?.len() as usize;
         if len == 0 {

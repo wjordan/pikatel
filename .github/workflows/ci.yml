@@ -28,6 +28,12 @@ jobs:
         run: |
           cargo check --workspace --all-targets
           cargo test --release --workspace
+      - name: SQL addon tests
+        working-directory: pikatel
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: cargo test --release --workspace --features sql-datafusion
       - name: Benchmark suite tests and claims
         working-directory: pikatel
         run: |

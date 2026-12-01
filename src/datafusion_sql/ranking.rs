@@ -2,7 +2,7 @@
 //! ordinary SQL filters, limits, and joins operate on the returned hits.
 use super::*;
 use crate::{
-    logs::ScoredLogHit,
+    logs::{LogRank, RankedLogFilter, ScoredLogHit, log_attribute},
     vectors::{CmpOp, VectorFilter, VectorRank, VectorSearchHit, VectorStore, valid_namespace_component},
 };
 use datafusion::{
@@ -126,9 +126,9 @@ impl TableFunctionImpl for SearchFunction {
                 let query = text(&args[0])?.to_owned();
                 let k = count(&args[1])?;
                 let mode = args.get(2).map(text).transpose()?.unwrap_or("bm25");
-                let hybrid = match mode {
-                    "bm25" => false,
-                    "hybrid" => true,
+                let rank = match mode {
+                    "bm25" => LogRank::Bm25,
+                    "hybrid" => LogRank::Hybrid,
                     _ => return Err(invalid("search_logs mode must be 'bm25' or 'hybrid'")),
                 };
                 let (start, end) = if args.len() >= 5 {
@@ -136,26 +136,14 @@ impl TableFunctionImpl for SearchFunction {
                 } else {
                     (i64::MIN, i64::MAX)
                 };
-                let labels = args
-                    .get(5)
-                    .map(text)
-                    .transpose()?
-                    .map(|s| LabelMatcher::eq("service", s))
-                    .into_iter()
-                    .collect::<Vec<_>>();
+                let service = args.get(5).map(text).transpose()?.map(str::to_owned);
                 let store = store.clone();
                 Arc::new(move || {
-                    let hits = if k == 0 || start > end {
-                        Vec::new()
-                    } else if hybrid {
-                        store
-                            .hybrid_search(&tenant, &query, start, end, &labels, k)
-                            .map_err(|e| DataFusionError::Execution(e.to_string()))?
-                    } else {
-                        store
-                            .bm25_search(&tenant, &query, start, end, &labels, k)
-                            .map_err(|e| DataFusionError::Execution(e.to_string()))?
+                    let filter = RankedLogFilter {
+                        time: (start, end), matchers: &[], attribute: service.as_deref().map(|s| ("service", s)),
                     };
+                    let hits = store.ranked_search(&tenant, &query, rank, &filter, k)
+                        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
                     Ok(Hits::Logs(hits.into_iter()))
                 })
             }
@@ -185,15 +173,13 @@ impl TableFunctionImpl for SearchFunction {
                 };
                 let store = store.clone();
                 Arc::new(move || {
-                    if !store.list_namespaces(&tenant).contains(&ns) {
-                        return Err(invalid("unknown vector namespace"));
-                    }
                     let rank = match &query {
                         VectorQuery::Text(q) => VectorRank::Bm25(q),
                         VectorQuery::Ann(v) => VectorRank::Ann(v, 8),
                     };
-                    let handle = store.get_or_create_tenant_namespace(&tenant, &ns, 0)
-                        .map_err(DataFusionError::Execution)?;
+                    let handle = store.find_tenant_namespace(&tenant, &ns)
+                        .map_err(DataFusionError::Execution)?
+                        .ok_or_else(|| invalid("unknown vector namespace"))?;
                     let hits = handle.lock().unwrap().query_hits(rank, k, filter.as_ref())
                         .map_err(DataFusionError::Plan)?;
                     Ok(Hits::Vectors(hits.into_iter()))
@@ -289,15 +275,8 @@ impl Hits {
                 for hit in iter.take(BATCH_ROWS) {
                     timestamps.push(hit.entry.t);
                     lines.append_value(&hit.entry.line);
-                    let lookup = |key| {
-                        hit.labels
-                            .iter()
-                            .find(|(k, _)| k == key)
-                            .map(|(_, v)| v.as_str())
-                            .or_else(|| hit.entry.fields.get(key))
-                    };
-                    services.append_option(lookup("service"));
-                    levels.append_option(lookup("level"));
+                    services.append_option(log_attribute(&hit.labels, &hit.entry.fields, "service"));
+                    levels.append_option(log_attribute(&hit.labels, &hit.entry.fields, "level"));
                     for (key, value) in &hit.labels {
                         maps.keys().append_value(key);
                         maps.values().append_value(value);

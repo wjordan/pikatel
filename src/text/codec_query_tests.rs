@@ -84,6 +84,11 @@ use super::super::*;
             .find(|word| term_index::word_blocks_in(side, word.as_bytes()).unwrap().unwrap().iter().any(|b| b.rows.is_some()))
             .expect("expected a fingerprint collision with a row-offset posting");
 
+        use store_view::{TermInspection, inspect_term};
+        assert!(matches!(inspect_term(&obj, absent.as_bytes()).unwrap(),
+            TermInspection::Hit { rows, blocks, .. } if rows > 0 && !blocks.is_empty()));
+        assert_eq!(inspect_term(&obj, b"123").unwrap(), TermInspection::IdentifierSkipped);
+
         let store = LogsStore::new(MemBucket::new(), EngineConfig::default(), 1 << 20);
         let newest = |tenant, word: &str| {
             let query = LogQuery { line_words: vec![word.to_string()], ..Default::default() };
@@ -97,6 +102,7 @@ use super::super::*;
         let dir_len = u32::from_le_bytes(obj[tail - 4..tail].try_into().unwrap()) as usize;
         let version = tail - 4 - dir_len + 3 + i * 21 + 2;
         obj[version..version + 2].copy_from_slice(&(term_index::SECTION_VERSION + 1).to_le_bytes());
+        assert_eq!(inspect_term(&obj, b"0_3").unwrap(), TermInspection::UnsupportedVersion(term_index::SECTION_VERSION + 1));
         store.engine().write_object("newer", "1d", &obj, 0, 239).unwrap();
         assert_eq!(newest("newer", "0_3"), Some(123));
     }
@@ -344,4 +350,26 @@ use super::super::*;
             fs::remove_file(super::super::sidecars::postings_sidecar_path(&obj.path)).unwrap();
             fs::remove_file(obj.path).unwrap();
         }
+    }
+
+    #[test]
+    fn offline_ranking_tracks_replaced_objects_and_plain_text() {
+        let root = std::env::temp_dir().join(format!("pikatel-search-replace-{}", std::process::id()));
+        let put = |messages: &[&str]| {
+            let rows = messages.iter().enumerate().map(|(i, msg)| Row {
+                ts_ns: i as i64, msg: msg.to_string(), labels: Vec::new(), fields: Vec::new(),
+            });
+            let obj = ingest_rows("t", rows, &Target::Dir(&root), IngestOpts::default()).unwrap().remove(0);
+            ObjMeta { path: root.join(&obj.key), key: obj.key, size: obj.size }
+        };
+        let original = put(&["connection timeout", "null timeout", r#"{"broken":timeout}"#, r#"{"message":"timeout"}"#]);
+        let query = |obj: &ObjMeta, term| run_bm25_query(std::slice::from_ref(obj), term, 10, None, None).unwrap().hits.len();
+        let postings = super::super::sidecars::postings_sidecar_path(&original.path);
+        fs::write(&postings, b"unbound legacy postings").unwrap();
+        assert_eq!(query(&original, "timeout"), 4);
+        let replacement = put(&["connection refusal", "null refusal", r#"{"broken":refusal}"#, r#"{"message":"refusal"}"#]);
+        assert_eq!(original.path, replacement.path);
+        assert_eq!(query(&replacement, "timeout"), 0);
+        assert_eq!(query(&replacement, "refusal"), 4);
+        fs::remove_dir_all(root).unwrap();
     }

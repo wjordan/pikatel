@@ -82,9 +82,9 @@ The word index (`--log-term-index`: per word a count, its blocks and row offsets
 give rows, and is off by default: 18% on an object and 25% on compaction CPU, measured
 2026-11-09. It also only answers word filters without letters, since `|=` is a substring
 test and the index keeps case-sensitive fingerprints, not words; and it leaves out
-identifier-like tokens, about half its bytes. An index built after the fact with the
-token bytes was tried and removed (commit 641a07a): as large as the data, and it only
-dropped blocks.
+identifier-like tokens, about half its bytes. An earlier on-demand substring index stored
+the token bytes and only skipped blocks. It was removed because it was as large as the
+data it indexed.
 
 **A needle that is not made of word bytes has no index at all.** cloudtrail `miss`
 11.6/7.2 r0.7 against Elasticsearch 2.4: the query reads the 0.8 MB message column to

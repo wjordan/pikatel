@@ -1,20 +1,25 @@
 //! Vocabulary postings belong to search, independently of the message encoding.
-use super::{catalog::ObjMeta, object::TslogObject, platform::{MmapBytes, BlockDecoder}, columns::decode_block_rows, json::{JsonVal, parse_json_val}};
+use super::{object::TslogObject, platform::{MmapBytes, BlockDecoder}, columns::decode_block_rows};
 use super::search_ext::{VEC_DIM, IVF_CENTROIDS, dot_i8_128, embed_text_128d, is_semantic_dict_entry};
-use super::sidecars::{load_sidecar, postings_sidecar_path, write_sidecar};
+use super::sidecars::{SearchObject, postings_sidecar_path};
+use super::rows::write_atomic;
 use super::wire::{read_bytes, read_uvarint};
 use super::ingest_raw::{append_bytes, append_uvarint};
-use std::{collections::{BTreeMap, HashMap}, path::Path, sync::{Arc, Mutex, OnceLock}};
+use std::{collections::{BTreeMap, HashMap}, path::Path, sync::{Arc, OnceLock}};
 
 pub(super) struct Value {
     pub text: Vec<u8>,
     pub weight: f32,
     pub rows: Vec<(usize, usize)>,
-    pub vector: Option<[i8; VEC_DIM]>,
 }
 pub(super) struct Index {
     pub counts: Vec<usize>,
     pub values: Vec<Value>,
+    semantic: OnceLock<SemanticIndex>,
+}
+
+pub(super) struct SemanticIndex {
+    pub entries: Box<[(usize, [i8; VEC_DIM])]>,
     pub centroids: Vec<[i8; VEC_DIM]>,
     pub clusters: Vec<Vec<usize>>,
 }
@@ -22,13 +27,30 @@ pub(super) struct Index {
 impl Index {
     pub fn rows(&self) -> u64 { self.counts.iter().sum::<usize>() as u64 }
 
-    fn prepare(counts: Vec<usize>, mut values: Vec<Value>) -> Self {
-        for value in &mut values {
-            value.vector = is_semantic_dict_entry(&value.text).then(|| embed_text_128d(&value.text));
-        }
-        let embedded: Vec<_> = values.iter().enumerate().filter_map(|(i, v)| v.vector.as_ref().map(|v| (i, v))).collect();
+    fn new(counts: Vec<usize>, values: Vec<Value>) -> Self {
+        Self { counts, values, semantic: OnceLock::new() }
+    }
+
+    fn cache_bytes(&self) -> usize {
+        // Reserve the maximum retained size including lazily prepared embeddings.
+        let per_value = std::mem::size_of::<Value>() + std::mem::size_of::<(usize, [i8; VEC_DIM])>() + 2 * std::mem::size_of::<usize>();
+        self.counts.capacity() * std::mem::size_of::<usize>() + self.values.capacity() * per_value
+            + IVF_CENTROIDS * (VEC_DIM + std::mem::size_of::<Vec<usize>>())
+            + self.values.iter().map(|v| v.text.capacity() + v.rows.capacity() * std::mem::size_of::<(usize, usize)>()).sum::<usize>()
+    }
+
+    pub fn semantic(&self) -> &SemanticIndex {
+        self.semantic.get_or_init(|| SemanticIndex::train(&self.values))
+    }
+}
+
+impl SemanticIndex {
+    fn train(values: &[Value]) -> Self {
+        let embedded: Box<[_]> = values.iter().enumerate()
+            .filter(|(_, v)| is_semantic_dict_entry(&v.text))
+            .map(|(i, v)| (i, embed_text_128d(&v.text))).collect();
         let n = IVF_CENTROIDS.min(embedded.len());
-        let mut centroids: Vec<_> = (0..n).map(|c| *embedded[c * embedded.len() / n].1).collect();
+        let mut centroids: Vec<_> = (0..n).map(|c| embedded[c * embedded.len() / n].1).collect();
         // Keep the sampled three-pass IVF training used by vocabulary search.
         for _ in 0..3 {
             let mut sums = vec![[0i32; VEC_DIM]; n];
@@ -44,14 +66,16 @@ impl Index {
             }
         }
         let mut clusters = vec![Vec::new(); n];
-        for (i, v) in embedded {
+        for (position, (_, v)) in embedded.iter().enumerate() {
             let best = centroids.iter().enumerate().max_by_key(|(_, c)| dot_i8_128(v, c)).unwrap().0;
-            clusters[best].push(i);
+            clusters[best].push(position);
         }
-        Self { counts, values, centroids, clusters }
+        Self { entries: embedded, centroids, clusters }
     }
+}
 
-    fn encode(&self) -> Result<Vec<u8>, String> {
+impl Index {
+    fn encode(&self, digest: &[u8; 32]) -> Result<Vec<u8>, String> {
         let mut raw = b"SVI1".to_vec();
         append_uvarint(&mut raw, self.counts.len() as u64);
         for &count in &self.counts { append_uvarint(&mut raw, count as u64); }
@@ -67,7 +91,7 @@ impl Index {
         }
         let len = u32::try_from(raw.len()).map_err(|_| "search index too large")?;
         let input = [len.to_le_bytes().as_slice(), &raw].concat();
-        let mut out = Vec::new();
+        let mut out = [b"SVI2".as_slice(), digest].concat();
         zform::pack(input.as_slice(), &mut out, &zform::PackOptions { framing: zform::FramingSpec::LengthU32Le, ..Default::default() }).map_err(|e| e.to_string())?;
         Ok(out)
     }
@@ -77,12 +101,15 @@ impl Index {
         zform::unpack(bytes, &mut raw).map_err(|e| e.to_string())?;
         if raw.len() < 8 || raw[4..8] != *b"SVI1" || u32::from_le_bytes(raw[..4].try_into().unwrap()) as usize != raw.len() - 4 { return Err("invalid search index".into()); }
         let mut p = 8;
+        let number = |p: &mut usize| -> Result<usize, String> {
+            usize::try_from(read_uvarint(&raw, p)?).map_err(|_| "search count overflow".into())
+        };
         let count = |p: &mut usize| -> Result<usize, String> {
-            let n = usize::try_from(read_uvarint(&raw, p)?).map_err(|_| "search count overflow")?;
+            let n = number(p)?;
             if n > raw.len() { return Err("invalid search count".into()); }
             Ok(n)
         };
-        let counts = (0..count(&mut p)?).map(|_| count(&mut p)).collect::<Result<Vec<_>, _>>()?;
+        let counts = (0..count(&mut p)?).map(|_| number(&mut p)).collect::<Result<Vec<_>, _>>()?;
         let mut values = Vec::new();
         for _ in 0..count(&mut p)? {
             let text = read_bytes(&raw, &mut p)?.to_vec();
@@ -90,14 +117,14 @@ impl Index {
             if !weight.is_finite() || weight <= 0.0 { return Err("invalid search weight".into()); }
             let mut rows = Vec::new();
             for _ in 0..count(&mut p)? {
-                let b = count(&mut p)?; let r = count(&mut p)?;
+                let b = number(&mut p)?; let r = number(&mut p)?;
                 if counts.get(b).is_none_or(|&n| r >= n) { return Err("search row outside block".into()); }
                 rows.push((b, r));
             }
-            values.push(Value { text, weight, rows, vector: None });
+            values.push(Value { text, weight, rows });
         }
         if p != raw.len() { return Err("trailing search index bytes".into()); }
-        Ok(Self::prepare(counts, values))
+        Ok(Self::new(counts, values))
     }
 }
 
@@ -107,25 +134,31 @@ fn field_weight(path: &str) -> f32 {
     else { 1.0 }
 }
 
-fn fields(value: &JsonVal, path: &str, f: &mut impl FnMut(&str, Vec<u8>)) {
+fn fields(value: &serde_json::Value, path: &str, f: &mut impl FnMut(&str, Vec<u8>)) {
+    use serde_json::Value;
     match value {
-        JsonVal::Obj(map) => {
-            // Stable traversal makes the index and tied search results reproducible.
-            let mut keys: Vec<_> = map.keys().collect(); keys.sort();
-            for key in keys { fields(&map[key], &format!("{path}.{key}"), f); }
+        Value::Object(map) => {
+            for (key, value) in map { fields(value, &format!("{path}.{key}"), f); }
         }
-        JsonVal::Arr(values) => for v in values { fields(v, &format!("{path}[]"), f); },
-        JsonVal::Str(text) => f(path, text.as_bytes().to_vec()),
-        JsonVal::Num(i, u, n) => f(path, if n.fract() != 0.0 { n.to_string() } else if *n >= 0.0 { u.to_string() } else { i.to_string() }.into_bytes()),
-        JsonVal::Bool(v) => f(path, v.to_string().into_bytes()),
-        JsonVal::Null => {}
+        Value::Array(values) => for value in values { fields(value, &format!("{path}[]"), f); },
+        Value::String(text) => f(path, text.as_bytes().to_vec()),
+        Value::Number(n) => f(path, n.to_string().into_bytes()),
+        Value::Bool(v) => f(path, v.to_string().into_bytes()),
+        Value::Null => {}
     }
 }
 
 pub(super) fn build(object: &Path, output: &Path) -> Result<(Index, u64), String> {
-    let data = MmapBytes::open(object)?;
+    let source = SearchObject::open(object)?;
+    let index = index_object(&source)?;
+    let bytes = index.encode(&source.digest)?;
+    write_atomic(output, &bytes).map_err(|e| e.to_string())?;
+    Ok((index, bytes.len() as u64))
+}
+
+fn index_object(source: &SearchObject) -> Result<Index, String> {
     let mut zdec = BlockDecoder::new();
-    let mut obj = TslogObject::open(&data, &mut zdec)?;
+    let mut obj = TslogObject::open(&source.data, &mut zdec)?;
     let counts: Vec<_> = obj.entries.iter().map(|e| e.count).collect();
     let mut ids = HashMap::<(String, Vec<u8>), usize>::new();
     let mut values: Vec<Value> = Vec::new();
@@ -137,30 +170,42 @@ pub(super) fn build(object: &Path, output: &Path) -> Result<(Index, u64), String
                 let key = (path.to_string(), text);
                 let id = *ids.entry(key.clone()).or_insert_with(|| {
                     let id = values.len();
-                    values.push(Value { weight: field_weight(path), text: key.1, rows: Vec::new(), vector: None }); id
+                    values.push(Value { weight: field_weight(path), text: key.1, rows: Vec::new() }); id
                 });
                 values[id].rows.push((b, r));
             };
-            if let Ok(json) = parse_json_val(message, &mut 0) { fields(&json, "$", &mut add); }
+            if let Ok(json) = serde_json::from_slice(message) { fields(&json, "$", &mut add); }
             else { add("$.message", message.clone()); }
         }
     }
-    let index = Index::prepare(counts, values);
-    let bytes = index.encode()?;
-    write_sidecar(output, &bytes)?;
-    Ok((index, bytes.len() as u64))
+    Ok(Index::new(counts, values))
 }
 
-type Cached = (Arc<MmapBytes>, Arc<Index>);
-static CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, Cached>>> = OnceLock::new();
-pub(super) fn load(meta: &ObjMeta) -> Result<Arc<Index>, String> {
-    let path = postings_sidecar_path(&meta.path);
-    if !path.exists() { build(&meta.path, &path)?; }
-    let mapping = load_sidecar(&path).ok_or("missing search index")?;
-    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
-    if let Some((old, index)) = cache.get(&path).filter(|(old, _)| Arc::ptr_eq(old, &mapping)) { let _ = old; return Ok(index.clone()); }
-    let index = Arc::new(Index::decode(&mapping)?);
-    cache.insert(path, (mapping, index.clone()));
+pub(super) fn load(path: &Path, source: &SearchObject) -> Result<crate::cache::CacheRef<Index>, String> {
+    static CACHE: OnceLock<Arc<crate::cache::ObjectCache>> = OnceLock::new();
+    let sidecar = postings_sidecar_path(path);
+    let cache = CACHE.get_or_init(|| crate::cache::ObjectCache::new(64 << 20));
+    let key = format!("{}:{}", crate::digest::sha256_hex(path.as_os_str().as_encoded_bytes()), crate::digest::hex_encode(&source.digest));
+    let (index, _) = cache.load_typed(&key, || {
+        // Legacy postings have no source identity. Rebuild them from the same mapping the
+        // query uses for filtering and returning rows.
+        let mapped = if sidecar.try_exists().map_err(|e| e.to_string())? { Some(MmapBytes::open(&sidecar)?) } else { None };
+        let index = match mapped {
+            Some(bytes) if bytes.starts_with(b"SVI2") && bytes.get(4..36) == Some(&source.digest) => Index::decode(&bytes[36..])?,
+            _ => {
+                let index = index_object(source)?;
+                // A read-only export can still answer from the freshly derived index.
+                match write_atomic(&sidecar, &index.encode(&source.digest)?) {
+                    Ok(()) => {}
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem) => {}
+                    Err(e) => return Err(e.to_string()),
+                }
+                index
+            }
+        };
+        let bytes = index.cache_bytes();
+        Ok((index, bytes))
+    })?;
     Ok(index)
 }
 
@@ -207,13 +252,22 @@ pub(super) fn rank(
 mod tests {
     use super::*;
     #[test]
+    fn a_block_with_mostly_unindexed_rows_round_trips() {
+        let index = Index::new(vec![1_000], vec![Value { text: b"word".to_vec(), weight: 1.0, rows: vec![(0, 999)] }]);
+        let packed = index.encode(&[0; 32]).unwrap();
+        let loaded = Index::decode(&packed[36..]).unwrap();
+        assert_eq!(loaded.values[0].rows, [(0, 999)]);
+        assert!(loaded.semantic.get().is_none());
+    }
+
+    #[test]
     fn block_bounds_match_exhaustive_scores_with_repeated_values_and_filters() {
         let values = vec![
-            Value { text: b"rare".to_vec(), weight: 1.0, rows: vec![(0,0),(0,0),(0,1)], vector: None },
-            Value { text: b"common".to_vec(), weight: 1.0, rows: (0..6).flat_map(|b| (0..3).map(move |r| (b,r))).collect(), vector: None },
-            Value { text: b"other".to_vec(), weight: 1.0, rows: vec![(0,1),(1,1),(2,2)], vector: None },
+            Value { text: b"rare".to_vec(), weight: 1.0, rows: vec![(0,0),(0,0),(0,1)] },
+            Value { text: b"common".to_vec(), weight: 1.0, rows: (0..6).flat_map(|b| (0..3).map(move |r| (b,r))).collect() },
+            Value { text: b"other".to_vec(), weight: 1.0, rows: vec![(0,1),(1,1),(2,2)] },
         ];
-        let index = Index::prepare(vec![3; 6], values);
+        let index = Index::new(vec![3; 6], values);
         let scores = [10.0f32, 1.0, 3.0];
         for filtered in [false, true] {
             let mut allowed = vec![Some(vec![true; 3]); 6];

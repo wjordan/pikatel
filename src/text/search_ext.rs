@@ -1,10 +1,10 @@
 use super::xxh64;
-use super::platform::{MmapBytes, BlockDecoder, cpu_seconds};
+use super::platform::{BlockDecoder, cpu_seconds};
 use super::catalog::{ObjMeta, load_store_objects};
 use super::object::TslogObject;
 use super::columns::{decode_any_column, match_column_term};
 use super::search_index;
-use super::sidecars::postings_sidecar_path;
+use super::sidecars::{SearchObject, postings_sidecar_path};
 use std::{cmp::Ordering, collections::{HashMap, HashSet}, path::{Path, PathBuf}, time::Instant, fs};
 
 #[derive(Clone, Debug)]
@@ -188,8 +188,8 @@ pub(super) fn score_text_bm25_terms(text: &[u8], terms: &[Vec<u8>], idfs: &[f32]
     total
 }
 
-pub(super) fn materialize_hits_batch(
-    objs: &[ObjMeta],
+fn materialize_hits_batch(
+    sources: &[SearchObject],
     winners: &[HeapCandidate],
     is_bm25: bool,
     zdec: &mut BlockDecoder,
@@ -213,12 +213,11 @@ pub(super) fn materialize_hits_batch(
         return Ok(hits);
     }
     let mut scratch = Vec::new();
-    for obj_idx in 0..objs.len() {
+    for (obj_idx, source) in sources.iter().enumerate() {
         if !winners.iter().any(|w| w.obj_idx == obj_idx) {
             continue;
         }
-        let data = MmapBytes::open(&objs[obj_idx].path)?;
-        let obj = TslogObject::open(&data, zdec)?;
+        let obj = TslogObject::open(&source.data, zdec)?;
         let mut blk_cache: HashMap<usize, (Vec<Vec<u8>>, Vec<Vec<u8>>)> = HashMap::new();
         for (idx, w) in winners.iter().enumerate() {
             if w.obj_idx != obj_idx {
@@ -295,15 +294,33 @@ fn keep_winners(all: &mut Vec<HeapCandidate>, top_k: usize) {
     all.truncate(top_k);
 }
 
+struct SearchObjects<'a> {
+    objects: &'a [ObjMeta],
+    sources: std::cell::OnceCell<Result<Vec<SearchObject>, String>>,
+}
+
+impl<'a> SearchObjects<'a> {
+    fn new(objects: &'a [ObjMeta]) -> Self { Self { objects, sources: Default::default() } }
+
+    fn open(&self) -> Result<&[SearchObject], String> {
+        self.sources.get_or_init(|| self.objects.iter().map(|meta| SearchObject::open(&meta.path)).collect())
+            .as_deref().map_err(Clone::clone)
+    }
+}
+
 pub fn run_bm25_query(objs: &[ObjMeta], query_str: &str, top_k: usize, type_filter: Option<&str>, repo_filter: Option<&str>) -> Result<Bm25QueryReport, String> {
+    bm25_query(&SearchObjects::new(objs), query_str, top_k, type_filter, repo_filter)
+}
+
+fn bm25_query(store: &SearchObjects<'_>, query_str: &str, top_k: usize, type_filter: Option<&str>, repo_filter: Option<&str>) -> Result<Bm25QueryReport, String> {
     let terms = tokenize_query_terms(query_str);
     let mut report = Bm25QueryReport { query: query_str.into(), total_blocks: 0, candidate_blocks: 0, evaluated_blocks: 0, wand_pruned_blocks: 0, hits: Vec::new() };
     if terms.is_empty() || top_k == 0 { return Ok(report); }
     let mut zdec = BlockDecoder::new(); let mut winners = Vec::new();
-    for (oi, meta) in objs.iter().enumerate() {
-        let index = search_index::load(meta)?;
-        let data = MmapBytes::open(&meta.path)?;
-        let mut obj = TslogObject::open(&data, &mut zdec)?;
+    let sources = store.open()?;
+    for (oi, (source, meta)) in sources.iter().zip(store.objects).enumerate() {
+        let index = search_index::load(&meta.path, source)?;
+        let mut obj = TslogObject::open(&source.data, &mut zdec)?;
         let allowed = allowed_rows(&mut obj, type_filter, repo_filter, &mut zdec)?;
         if index.counts != obj.entries.iter().map(|e| e.count).collect::<Vec<_>>() { return Err("search index does not match object".into()); }
         report.total_blocks += index.counts.len();
@@ -322,7 +339,7 @@ pub fn run_bm25_query(objs: &[ObjMeta], query_str: &str, top_k: usize, type_filt
         winners.extend(hits.into_iter().map(|(block_idx,row_idx,score)| HeapCandidate { score, obj_idx: oi, block_idx, row_idx }));
         keep_winners(&mut winners, top_k);
     }
-    report.hits = materialize_hits_batch(objs, &winners, true, &mut zdec)?;
+    report.hits = materialize_hits_batch(sources, &winners, true, &mut zdec)?;
     Ok(report)
 }
 
@@ -572,7 +589,7 @@ pub fn build_dict_vectors_sidecar(object: &Path, output: Option<&Path>) -> Resul
     let start = Instant::now(); let cpu = cpu_seconds();
     let path = output.map(Path::to_path_buf).unwrap_or_else(|| postings_sidecar_path(object));
     let (index, bytes) = search_index::build(object, &path)?;
-    let embedded = index.values.iter().filter(|v| v.vector.is_some()).count();
+    let embedded = index.values.iter().filter(|v| is_semantic_dict_entry(&v.text)).count();
     let rows = index.rows();
     Ok(VecBuildReport { obj_path: object.to_path_buf(), vec_path: path, total_rows: rows,
         total_dict_entries: index.values.len(), embedded_entries: embedded,
@@ -604,24 +621,30 @@ pub struct VectorQueryReport {
 }
 
 pub fn run_vector_search(objs: &[ObjMeta], query_str: &str, top_k: usize, n_probe: usize, type_filter: Option<&str>, repo_filter: Option<&str>) -> Result<VectorQueryReport, String> {
+    vector_search(&SearchObjects::new(objs), query_str, top_k, n_probe, type_filter, repo_filter)
+}
+
+fn vector_search(store: &SearchObjects<'_>, query_str: &str, top_k: usize, n_probe: usize, type_filter: Option<&str>, repo_filter: Option<&str>) -> Result<VectorQueryReport, String> {
     let query = embed_text_128d(query_str.as_bytes());
     let mut report = VectorQueryReport { query: query_str.into(), n_probe, vectors_scanned: 0, candidate_blocks: 0, evaluated_blocks: 0, hits: Vec::new() };
     if top_k == 0 || query.iter().all(|&v| v == 0) { return Ok(report); }
     let mut zdec = BlockDecoder::new(); let mut winners = Vec::new();
-    for (oi, meta) in objs.iter().enumerate() {
-        let index = search_index::load(meta)?;
-        let data = MmapBytes::open(&meta.path)?;
-        let mut obj = TslogObject::open(&data, &mut zdec)?;
+    let sources = store.open()?;
+    for (oi, (source, meta)) in sources.iter().zip(store.objects).enumerate() {
+        let index = search_index::load(&meta.path, source)?;
+        let mut obj = TslogObject::open(&source.data, &mut zdec)?;
         if index.counts != obj.entries.iter().map(|e| e.count).collect::<Vec<_>>() { return Err("search index does not match object".into()); }
         let allowed = allowed_rows(&mut obj, type_filter, repo_filter, &mut zdec)?;
-        let mut centroids: Vec<_> = index.centroids.iter().enumerate().map(|(c,v)| (c,dot_i8_128(&query, v))).collect();
+        let semantic = index.semantic();
+        let mut centroids: Vec<_> = semantic.centroids.iter().enumerate().map(|(c,v)| (c,dot_i8_128(&query, v))).collect();
         centroids.sort_by(|a,b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         let mut entries = Vec::new();
         for &(c, _) in centroids.iter().take(n_probe.max(1)) {
-            report.vectors_scanned += index.clusters[c].len();
-            for &i in &index.clusters[c] {
-                let sim = dot_i8_128(&query, index.values[i].vector.as_ref().unwrap()) as f32 / (127.0 * 127.0);
-                if sim > 0.15 { entries.push((i, sim)); }
+            report.vectors_scanned += semantic.clusters[c].len();
+            for &p in &semantic.clusters[c] {
+                let (i, vector) = &semantic.entries[p];
+                let sim = dot_i8_128(&query, vector) as f32 / (127.0 * 127.0);
+                if sim > 0.15 { entries.push((*i, sim)); }
             }
         }
         entries.sort_by(|a,b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0))); entries.truncate(48);
@@ -632,7 +655,7 @@ pub fn run_vector_search(objs: &[ObjMeta], query_str: &str, top_k: usize, n_prob
         winners.extend(hits.into_iter().map(|(block_idx,row_idx,score)| HeapCandidate { score, obj_idx: oi, block_idx, row_idx }));
         keep_winners(&mut winners, top_k);
     }
-    report.hits = materialize_hits_batch(objs, &winners, false, &mut zdec)?;
+    report.hits = materialize_hits_batch(sources, &winners, false, &mut zdec)?;
     Ok(report)
 }
 
@@ -652,9 +675,10 @@ pub fn run_hybrid_search(
     type_filter: Option<&str>,
     repo_filter: Option<&str>,
 ) -> Result<HybridQueryReport, String> {
-    let cand_k = (top_k * 2).max(16);
-    let bm25_rep = run_bm25_query(objs, query_str, cand_k, type_filter, repo_filter)?;
-    let vec_rep = run_vector_search(objs, query_str, cand_k, n_probe, type_filter, repo_filter)?;
+    let store = SearchObjects::new(objs);
+    let cand_k = if top_k == 0 { 0 } else { top_k.saturating_mul(2).max(16) };
+    let bm25_rep = bm25_query(&store, query_str, cand_k, type_filter, repo_filter)?;
+    let vec_rep = vector_search(&store, query_str, cand_k, n_probe, type_filter, repo_filter)?;
 
     let rrf_k = 60.0f32;
     let mut fused: HashMap<(usize, usize, usize), SearchHit> = HashMap::new();
@@ -685,7 +709,8 @@ pub fn run_hybrid_search(
     }
 
     let mut hits: Vec<SearchHit> = fused.into_values().collect();
-    hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(Ordering::Equal));
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(||
+        (a.obj_idx, a.block_idx, a.row_idx).cmp(&(b.obj_idx, b.block_idx, b.row_idx))));
     hits.truncate(top_k);
 
     Ok(HybridQueryReport {

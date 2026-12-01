@@ -803,7 +803,7 @@ fn route_request(
             if !crate::vectors::valid_namespace_component(tenant) {
                 return Err("invalid vector tenant".into());
             }
-            let ns_list = db.vectors.list_namespaces(tenant);
+            let ns_list = db.vectors.try_list_namespaces(tenant)?;
             let items: Vec<String> = ns_list.iter().map(|n| format!("{:?}", n)).collect();
             Ok(format!(
                 "{{\"tenant\":{:?},\"namespaces\":[{}]}}",
@@ -1010,18 +1010,27 @@ fn route_request(
             let obj = val.as_obj().ok_or("expected JSON object")?;
             let min_t = obj.get("min_t").and_then(crate::logs::json_ts_ns).unwrap_or(i64::MIN);
             let max_t = obj.get("max_t").and_then(crate::logs::json_ts_ns).unwrap_or(i64::MAX);
-            let limit = obj.get("limit").and_then(|v| v.as_i64()).unwrap_or(100) as usize;
-            if let Some(bm25_q) = obj.get("bm25").and_then(|v| v.as_str()) {
-                let hits = db
-                    .logs
-                    .bm25_search(tenant, bm25_q, min_t, max_t, &[], limit)?;
-                let mut rows = Vec::new();
-                for h in hits {
-                    rows.push(format!(
-                        "{{\"t\":{},\"score\":{:.4},\"line\":{:?}}}",
-                        h.entry.t, h.score, h.entry.line
-                    ));
+            let limit = match obj.get("limit") {
+                None => 100,
+                Some(JsonVal::Num(_, n, f)) if *f >= 0.0 && f.fract() == 0.0 => {
+                    usize::try_from(*n).map_err(|_| "limit exceeds addressable rows")?
                 }
+                Some(_) => return Err("limit must be a nonnegative integer".into()),
+            };
+            let log_row = |entry: LogEntry, score: Option<f32>| {
+                let mut row = format!("{{\"t\":{}", entry.t);
+                if let Some(score) = score {
+                    use std::fmt::Write;
+                    write!(&mut row, ",\"score\":{score:.4}").unwrap();
+                }
+                row.push_str(",\"line\":");
+                crate::api_loki::json_str(&mut row, &entry.line);
+                row.push('}');
+                row
+            };
+            if let Some(bm25_q) = obj.get("bm25").and_then(|v| v.as_str()) {
+                let hits = db.logs.bm25_search(tenant, bm25_q, min_t, max_t, &[], limit)?;
+                let rows: Vec<_> = hits.into_iter().map(|h| log_row(h.entry, Some(h.score))).collect();
                 return Ok(format!("{{\"hits\":[{}]}}", rows.join(",")));
             }
             let mut lq = LogQuery {
@@ -1037,7 +1046,7 @@ fn route_request(
             let mut rows = Vec::new();
             for sd in streams {
                 for e in sd.entries {
-                    rows.push(format!("{{\"t\":{},\"line\":{:?}}}", e.t, e.line));
+                    rows.push(log_row(e, None));
                 }
             }
             Ok(format!("{{\"entries\":[{}]}}", rows.join(",")))
@@ -2116,8 +2125,15 @@ mod tests {
         let db = UnifiedDb::new(MemBucket::new(), &dir, "w", 1 << 20).unwrap();
         let post = |url, body| request_json(&db, "POST", url, body);
 
-        post("/v1/logs/ingest", r#"{"labels":{"service":"api"},"entries":[{"t":1000,"line":"slow query"}],"flush":true}"#);
-        assert_eq!(post("/v1/logs/query", r#"{"bm25":"slow"}"#)["hits"][0]["line"], "slow query");
+        let line = "slow query\0: \"a\"\n\u{1b}";
+        let batch = json!({"labels":{"service":"api"},"entries":[{"t":1000,"line":line}],"flush":true}).to_string();
+        post("/v1/logs/ingest", &batch);
+        assert_eq!(post("/v1/logs/query", r#"{"bm25":"slow"}"#)["hits"][0]["line"], line);
+        assert_eq!(post("/v1/logs/query", r#"{"contains":"slow"}"#)["entries"][0]["line"], line);
+        for limit in ["-1", "-0.5", "0.5", r#""two""#] {
+            let body = format!(r#"{{"bm25":"slow","limit":{limit}}}"#);
+            assert_eq!(dispatch(&db, "POST", "/v1/logs/query", "", "default", "", body.as_bytes()).status, 400);
+        }
         post("/v1/traces/ingest", r#"{"spans":[{"trace_id":"trace1","span_id":"s1","name":"pay","service":"api","start_ns":1000,"end_ns":50000}],"flush":true}"#);
         assert_eq!(request_json(&db, "GET", "/v1/traces/trace1", "")["span_count"], 1);
 

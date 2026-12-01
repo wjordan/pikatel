@@ -1363,6 +1363,42 @@ fn mode_name(mode: u8) -> &'static str {
     }
 }
 
+/// The embedded index's answer for one case-sensitive word. A hit refers to a fingerprint,
+/// so verifying the word in the actual rows is necessary for an exact count.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TermInspection {
+    NoIndex,
+    UnsupportedVersion(u16),
+    IdentifierSkipped,
+    Miss,
+    Hit { rows: u64, blocks: Vec<u32>, merged: bool },
+}
+
+pub fn inspect_term(data: &[u8], word: &[u8]) -> Result<TermInspection, String> {
+    if word.is_empty() || !word.iter().copied().all(super::text_search::is_word_byte) {
+        return Err("expected one word of ASCII letters, digits or underscores".into());
+    }
+    if !has_native_footer(data) { return Err("bad object footer".into()); }
+    let sections = parse_section_directory(&data[..data.len() - FOOTER_LEN], data.len())?;
+    let Some(section) = sections.iter().find(|s| s.kind == term_index::SECTION) else {
+        return Ok(TermInspection::NoIndex);
+    };
+    if section.version > term_index::SECTION_VERSION {
+        return Ok(TermInspection::UnsupportedVersion(section.version));
+    }
+    let bytes = &data[section.off..section.off + section.len];
+    let header = term_index::read_header(bytes)?;
+    if header.skips_identifiers && term_index::is_identifier(word) {
+        return Ok(TermInspection::IdentifierSkipped);
+    }
+    let Some(hit) = term_index::lookup(bytes, &header, word)? else { return Ok(TermInspection::Miss) };
+    let (blocks, counts, _) = term_index::load_blocks(bytes, &header, &hit, &mut BlockDecoder::new())?;
+    if counts.iter().map(|&n| u64::from(n)).sum::<u64>() != hit.df {
+        return Err("term-index block counts disagree with the fingerprint row count".into());
+    }
+    Ok(TermInspection::Hit { rows: hit.df, blocks, merged: hit.merged })
+}
+
 pub fn inspect(data: &[u8]) -> Result<Inspection, String> {
     let mut zdec = BlockDecoder::new();
     let obj = TslogObject::open(data, &mut zdec)?;
@@ -1379,6 +1415,10 @@ pub fn inspect(data: &[u8]) -> Result<Inspection, String> {
             super::SEC_FIELDS => "fields",
             SEC_NUMRANGE => "numranges",
             term_index::SECTION => "terms",
+            super::ident_index::SECTION => "identifiers",
+            super::SEC_ZLINES => "line data",
+            super::SEC_ZINDEX => "line index",
+            super::SEC_ZROOT => "index root",
             _ => "other",
         };
         out.sections.push((name, s.len));
@@ -1446,6 +1486,7 @@ mod tests {
         // A short tail stops before the directory.
         assert_eq!(blocks_end(&data[data.len() - 16..], data.len()).unwrap(), None);
 
+        assert_eq!(inspect_term(&data, b"gamma").unwrap(), TermInspection::NoIndex);
         let ins = inspect(&data).unwrap();
         assert_eq!((ins.blocks, ins.rows), (2, 3));
         assert!(ins.columns.iter().any(|c| c.0 == "_msg"));

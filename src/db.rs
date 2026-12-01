@@ -603,33 +603,25 @@ impl UnifiedDb {
     pub fn maintain_all_ns(&self, tenant: &str, now_ns: i64) -> Result<(), StoreError> {
         let _gauge = crate::mem_gauges::Active::new(&crate::mem_gauges::MAINTAINING);
         let signals = self.active_signals(tenant);
-        self.preload_maintain_tenant(tenant, signals)?;
+        let namespaces = self.preload_maintain_tenant(tenant, signals)?;
         self.maintain_signals_ns(tenant, now_ns, signals)?;
-        if signals.3 {
-            let _ = self.vectors.maintain_tenant(tenant);
-        }
+        self.vectors.maintain_namespaces(tenant, namespaces).map_err(StoreError::Io)?;
         Ok(())
     }
 
     /// Loads any unloaded active signal manifests and vector namespace listings for `tenant` side
     /// by side so signals share one store round instead of probing one after another.
-    fn preload_maintain_tenant(&self, tenant: &str, (do_m, do_l, do_t, do_v): (bool, bool, bool, bool)) -> Result<(), StoreError> {
-        let (r_m, r_l, r_t) = std::thread::scope(|s| {
+    fn preload_maintain_tenant(&self, tenant: &str, (do_m, do_l, do_t, do_v): (bool, bool, bool, bool)) -> Result<Vec<String>, StoreError> {
+        std::thread::scope(|s| {
             let m = do_m.then(|| s.spawn(|| self.metrics.engine().ensure_loaded_for_maintain(tenant)));
             let l = do_l.then(|| s.spawn(|| self.logs.engine().ensure_loaded_for_maintain(tenant)));
             let t = do_t.then(|| s.spawn(|| self.traces.logs_store().engine().ensure_loaded_for_maintain(tenant)));
-            if do_v {
-                let _ = self.vectors.list_namespaces(tenant);
-            }
-            (
-                m.map_or(Ok(()), |h| h.join().unwrap()),
-                l.map_or(Ok(()), |h| h.join().unwrap()),
-                t.map_or(Ok(()), |h| h.join().unwrap()),
-            )
-        });
-        r_m?;
-        r_l?;
-        r_t
+            let names = if do_v { self.vectors.try_list_namespaces(tenant).map_err(StoreError::Io)? } else { Vec::new() };
+            if let Some(h) = m { h.join().unwrap()?; }
+            if let Some(h) = l { h.join().unwrap()?; }
+            if let Some(h) = t { h.join().unwrap()?; }
+            Ok(names)
+        })
     }
 
     fn maintain_signals_ns(&self, tenant: &str, now_ns: i64, (do_m, do_l, do_t, _): (bool, bool, bool, bool)) -> Result<(), StoreError> {
@@ -646,16 +638,14 @@ impl UnifiedDb {
             self.traces.logs_store().engine().revision(tenant)];
         let _gauge = crate::mem_gauges::Active::new(&crate::mem_gauges::MAINTAINING);
         let signals = self.active_signals(tenant);
-        self.preload_maintain_tenant(tenant, signals)?;
+        let namespaces = self.preload_maintain_tenant(tenant, signals)?;
         // Vector namespaces are not in the revisions, so they compact once, not every pass.
         for _ in 0..1024 {
             let before = revisions();
             self.maintain_signals_ns(tenant, now_ns, signals)?;
             if revisions() == before { break; }
         }
-        if signals.3 {
-            let _ = self.vectors.maintain_tenant(tenant);
-        }
+        self.vectors.maintain_namespaces(tenant, namespaces).map_err(StoreError::Io)?;
         Ok(())
     }
 

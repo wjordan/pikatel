@@ -106,7 +106,8 @@ fn print_help() {
     println!("                          --log-whole-open reads a log object's dictionaries whole at open: more bytes, fewer round trips");
     println!("  sql \"<query>\"           Execute SQL (requires --features sql-datafusion)");
     println!("                          Flags: --dir=/tmp/pikatel-data --tenant=default --json --s3-bucket=... [--s3-endpoint=...]");
-    println!("  inspect <path>          Inspect column codecs and compression ratios of a .tslog/.tspan file or directory");
+    println!("  inspect <path> [--term WORD]  Inspect native object sections and columns in a file or directory");
+    println!("                          --term looks up a case-sensitive word in the embedded fingerprint index");
     println!("  help, --help, -h        Print this help message");
 }
 
@@ -354,6 +355,38 @@ fn collect_tslog_files(path: &Path, out: &mut Vec<PathBuf>) {
                     out.push(p);
                 }
             }
+        }
+    }
+}
+
+fn inspect_args(args: &[String]) -> Result<(PathBuf, Option<&str>), String> {
+    let (mut path, mut term) = (None, None);
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if arg == "--term" || arg.starts_with("--term=") {
+            let word = arg.strip_prefix("--term=").or_else(|| args.next()).ok_or("--term requires a word")?;
+            if word.is_empty() || !word.bytes().all(pikatel::text::is_word_byte) {
+                return Err("--term requires one word of ASCII letters, digits or underscores".into());
+            }
+            if term.replace(word).is_some() { return Err("supply --term only once".into()); }
+        } else if arg.starts_with('-') || path.replace(PathBuf::from(arg)).is_some() {
+            return Err("usage: pikatel inspect <path> [--term WORD]".into());
+        }
+    }
+    Ok((path.unwrap_or_else(|| PathBuf::from("/tmp/pikatel-data")), term))
+}
+
+fn print_term_inspection(word: &str, result: pikatel::text::store_view::TermInspection) {
+    use pikatel::text::store_view::TermInspection;
+    print!("  term {word:?} ");
+    match result {
+        TermInspection::NoIndex => println!("index=absent"),
+        TermInspection::UnsupportedVersion(v) => println!("index=present unsupported_version={v}"),
+        TermInspection::IdentifierSkipped => println!("index=present fingerprint=unavailable (identifier excluded by this index)"),
+        TermInspection::Miss => println!("index=present fingerprint=miss rows=0 blocks=0"),
+        TermInspection::Hit { rows, blocks, merged } => {
+            let caveat = if merged { "merged fingerprint; counts include multiple terms" } else { "fingerprint collisions are possible" };
+            println!("index=present fingerprint=hit rows={rows} blocks={} block_ids={blocks:?} ({caveat})", blocks.len());
         }
     }
 }
@@ -615,29 +648,43 @@ fn main() {
             return;
         }
         "inspect" => {
-            let target = args
-                .get(2)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("/tmp/pikatel-data"));
+            let (target, term) = inspect_args(&args[2..]).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(2);
+            });
             let mut files = Vec::new();
             collect_tslog_files(&target, &mut files);
             if files.is_empty() {
                 eprintln!("No .tslog or .tspan files found under {}", target.display());
                 std::process::exit(1);
             }
+            let mut failed = false;
             for f in files {
                 let bytes = match fs::read(&f) {
                     Ok(b) => b,
                     Err(e) => {
                         eprintln!("Failed to read {}: {}", f.display(), e);
+                        failed = true;
                         continue;
                     }
                 };
                 match pikatel::text::store_view::inspect(&bytes) {
-                    Ok(ins) => print_native_inspection(&f, bytes.len(), &ins),
-                    Err(e) => eprintln!("Failed to inspect {}: {}", f.display(), e),
+                    Ok(ins) => {
+                        print_native_inspection(&f, bytes.len(), &ins);
+                        if let Some(word) = term {
+                            match pikatel::text::store_view::inspect_term(&bytes, word.as_bytes()) {
+                                Ok(result) => print_term_inspection(word, result),
+                                Err(e) => { eprintln!("Failed to inspect term in {}: {e}", f.display()); failed = true; }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to inspect {}: {}", f.display(), e);
+                        failed = true;
+                    }
                 }
             }
+            if failed { std::process::exit(1); }
             return;
         }
         _ => {}
@@ -659,6 +706,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspect_accepts_one_word_and_a_path_in_either_order() {
+        for args in [vec!["--term", "Error_1", "file.tslog"], vec!["file.tslog", "--term=Error_1"]] {
+            let args: Vec<String> = args.into_iter().map(String::from).collect();
+            assert_eq!(inspect_args(&args).unwrap(), (PathBuf::from("file.tslog"), Some("Error_1")));
+        }
+        for args in [vec!["file.tslog", "--term"], vec!["--term=a-b"], vec!["--term=a", "--term=b"]] {
+            assert!(inspect_args(&args.into_iter().map(String::from).collect::<Vec<_>>()).is_err());
+        }
+    }
 
     #[test]
     fn s3_bucket_uses_the_regional_aws_endpoint() {

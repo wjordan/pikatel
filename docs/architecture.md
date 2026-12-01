@@ -67,9 +67,18 @@ The binary dispatches database and profile commands. The library's
 `text::run_native_cli` in `src/text/cli.rs` also provides offline ingestion,
 compaction, index building and ranked search over object files.
 
-Ranking sidecars are database vocabulary/row indexes, compressed by zform. The engine
-retains mappings with `Arc` and publishes replacements by rename, so active readers
-keep their original bytes. Prepared ranking state is tied to the mapping identity.
+Offline ranking stores vocabulary and row postings in a compressed `.postings` sidecar
+bound to the object's SHA-256 digest. A missing, stale or pre-digest sidecar is rebuilt
+from the mapped object. A bounded cache holds decoded postings. Only semantic queries
+prepare embeddings and IVF clusters. The offline term-index adapter names its `.tix`
+files by object digest. Rebuild old basename-keyed files with its `ti-build` command.
+
+A vector namespace stores rows, IVF clusters and tombstones in one snapshot. Bucket
+writes check the previous object's version. Stores without atomic conditional writes
+need a single writer per namespace. A server can serve its cached snapshot until it
+reloads or encounters a write conflict. Local writes use an atomic rename. Older BYOV
+and BYV2 snapshots need their matching `.tomb` file and migrate on the next successful
+write. Each write still rewrites the namespace.
 
 Public format types support query adapters without shared module scope or private-interface
 suppression. Codec tests live in the codec crate; store/query integration tests live in the

@@ -669,7 +669,7 @@ pub struct Header {
     fp_bits: u32,
     offsets_k: u32,
     row_bits: u32,
-    skips_identifiers: bool,
+    pub(super) skips_identifiers: bool,
     bucket_bits: u32,
     n_rows: u64,
     n_blocks: u64,
@@ -995,18 +995,17 @@ fn run_workers(threads: usize, f: impl Fn() -> Result<(), String> + Sync) -> Res
 }
 
 // Spills every row's (hash, row) pairs on `threads` workers; returns the block starts.
-fn tokenize_object(path: &Path, threads: usize, spool: &Spool) -> Result<Vec<u32>, String> {
-    let data = MmapBytes::open(path)?;
+fn tokenize_object(data: &MmapBytes, threads: usize, spool: &Spool) -> Result<Vec<u32>, String> {
     let starts = {
         let mut z = BlockDecoder::new();
-        let obj = TslogObject::open(&data, &mut z)?;
+        let obj = TslogObject::open(data, &mut z)?;
         block_starts_of(&obj)
     };
     let cursor = AtomicUsize::new(0);
     let n_blocks = starts.len() - 1;
     run_workers(threads, || {
         let mut zdec = BlockDecoder::new();
-        let mut obj = TslogObject::open(&data, &mut zdec)?;
+        let mut obj = TslogObject::open(data, &mut zdec)?;
         // Clones share decoded pages, so the workers hold one copy of the dictionaries between them.
         let mut st = TokState::new(BUF_RECS);
         let mut scratch = Vec::new();
@@ -1212,18 +1211,36 @@ pub struct BuildReport {
 
 /// Build a sidecar for one object. Store discovery and publication policy belong to the caller.
 pub fn build_file(input: &Path, output: &Path, scratch: &Path, threads: usize, fp_bits: u32) -> Result<BuildReport, String> {
+    build_mapped(&MmapBytes::open(input)?, output, scratch, threads, fp_bits)
+}
+
+/// Builds the index from the same snapshot its caller used to identify the source.
+pub fn build_mapped(data: &MmapBytes, output: &Path, scratch: &Path, threads: usize, fp_bits: u32) -> Result<BuildReport, String> {
     if !(8..=63).contains(&fp_bits) { return Err("--fp-bits must be in 8..=63".into()); }
     let (t0, c0) = (Instant::now(), cpu_seconds());
     let spool = Spool::create(scratch)?;
-    let starts = tokenize_object(input, threads, &spool)?;
+    let starts = tokenize_object(data, threads, &spool)?;
     let (t1, rss1) = (t0.elapsed().as_secs_f64(), peak_rss_bytes());
     let st = sort_shards(&spool, threads, None)?;
     let t2 = t0.elapsed().as_secs_f64();
-    let tmp = output.with_extension("tix.tmp");
-    let mut f = std::io::BufWriter::new(fs::File::create(&tmp).map_err(|e| e.to_string())?);
-    let size = build_sidecar(&spool, &starts, st.keys, fp_bits, 0, None, &mut f)?;
-    f.flush().map_err(|e| e.to_string())?;
-    fs::rename(&tmp, output).map_err(|e| e.to_string())?;
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let (tmp, file) = loop {
+        let tmp = output.with_extension(format!("{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Relaxed)));
+        match fs::File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let mut f = std::io::BufWriter::new(file);
+    let result: Result<_, String> = (|| {
+        let size = build_sidecar(&spool, &starts, st.keys, fp_bits, 0, None, &mut f)?;
+        f.flush().map_err(|e| e.to_string())?;
+        fs::rename(&tmp, output).map_err(|e| e.to_string())?;
+        Ok(size)
+    })();
+    if result.is_err() { let _ = fs::remove_file(tmp); }
+    let size = result?;
     Ok(BuildReport { rows: *starts.last().unwrap_or(&0), blocks: starts.len()-1, terms: st.keys,
         pairs: st.pairs, spool_bytes: st.spool_bytes, max_shard: st.max_shard, size,
         tokenize_seconds: t1, sort_seconds: t2-t1, build_seconds: t0.elapsed().as_secs_f64()-t2,

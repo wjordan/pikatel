@@ -1,13 +1,15 @@
 use std::cmp::Ordering;
 use super::platform::MmapBytes;
 use super::text_search::{contains_subslice, contains_word_bytes, xxh64};
-use super::wire::{read_string, read_uvarint};
+use super::wire::{read_bytes, read_string, read_uvarint};
 use super::json::{JsonVal, parse_json_val};
 use super::search_ext::{HeapCandidate, VEC_DIM, embed_text_128d, project_hash_into_128f, score_text_bm25_terms, stem_ascii_word, tokenize_query_terms};
 use super::ingest_raw;
 use std::collections::{BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
 use std::fs;
+use std::sync::Arc;
+use crate::storage::{ObjectStore, StoreError};
 
 // ============================================================================
 // GAP 1A: Zero-Dependency `Model2Vec` `.safetensors` + `tokenizer.json` Loader
@@ -420,6 +422,18 @@ pub struct TombstoneIndex {
     pub total_tombstoned: usize,
 }
 
+fn count(bytes: &[u8], pos: &mut usize) -> Result<usize, String> {
+    let n = usize::try_from(read_uvarint(bytes, pos)?).map_err(|_| "namespace count overflow")?;
+    if n > bytes.len() - *pos { return Err("namespace count exceeds remaining bytes".into()); }
+    Ok(n)
+}
+
+fn fixed<const N: usize>(bytes: &[u8], pos: &mut usize) -> Result<[u8; N], String> {
+    let (value, _) = bytes[*pos..].split_first_chunk().ok_or("truncated namespace snapshot")?;
+    *pos += N;
+    Ok(*value)
+}
+
 impl TombstoneIndex {
     pub fn tomb_path(base_path: &Path) -> PathBuf {
         let mut s = base_path.as_os_str().to_os_string();
@@ -427,15 +441,14 @@ impl TombstoneIndex {
         PathBuf::from(s)
     }
 
+    /// Best-effort lookup for callers inspecting a legacy sidecar. Namespace recovery uses `load`.
     pub fn load_or_default(base_path: &Path) -> Self {
-        let p = Self::tomb_path(base_path);
-        if !p.exists() {
-            return Self::default();
-        }
-        let Ok(bytes) = fs::read(&p) else {
-            return Self::default();
-        };
-        Self::deserialize(&bytes).unwrap_or_default()
+        Self::load(base_path).unwrap_or_default()
+    }
+
+    pub fn load(base_path: &Path) -> Result<Self, String> {
+        let bytes = fs::read(Self::tomb_path(base_path)).map_err(|e| format!("read legacy namespace tombstones: {e}"))?;
+        Self::deserialize(&bytes)
     }
 
     pub fn save(&self, base_path: &Path) -> Result<(), String> {
@@ -523,6 +536,7 @@ impl TombstoneIndex {
         let mut pos = 4usize;
         let total_tombstoned = read_uvarint(bytes, &mut pos)? as usize;
         let n_ids = read_uvarint(bytes, &mut pos)? as usize;
+        if n_ids > (bytes.len() - pos) / 4 { return Err("invalid TSTB id count".into()); }
         let mut id_to_addr = HashMap::with_capacity(n_ids);
         for _ in 0..n_ids {
             let id = read_string(bytes, &mut pos)?;
@@ -539,11 +553,13 @@ impl TombstoneIndex {
             );
         }
         let n_masks = read_uvarint(bytes, &mut pos)? as usize;
+        if n_masks > (bytes.len() - pos) / 3 { return Err("invalid TSTB mask count".into()); }
         let mut deleted_masks = HashMap::with_capacity(n_masks);
         for _ in 0..n_masks {
             let seg = read_uvarint(bytes, &mut pos)? as u32;
             let blk = read_uvarint(bytes, &mut pos)? as u32;
             let nw = read_uvarint(bytes, &mut pos)? as usize;
+            if nw > (bytes.len() - pos) / 8 { return Err("truncated TSTB mask words".into()); }
             let mut words = Vec::with_capacity(nw);
             for _ in 0..nw {
                 if pos + 8 > bytes.len() {
@@ -554,6 +570,7 @@ impl TombstoneIndex {
             }
             deleted_masks.insert((seg, blk), words);
         }
+        if pos != bytes.len() { return Err("trailing TSTB bytes".into()); }
         Ok(Self {
             id_to_addr,
             deleted_masks,
@@ -710,7 +727,18 @@ impl QuantizedVecEntry {
 
 pub const BYOV_TAIL_COMPACT_THRESHOLD: usize = 512;
 
+#[derive(Clone)]
+struct BucketSnapshot {
+    bucket: Arc<dyn ObjectStore>,
+    key: String,
+    tag: Option<String>,
+}
+
+#[derive(Clone)]
 pub struct ByovNamespaceStore {
+    remote: Option<BucketSnapshot>,
+    committed: bool,
+    needs_reload: bool,
     pub dir: PathBuf,
     pub dim: usize,
     pub ids: Vec<String>,
@@ -728,27 +756,84 @@ pub struct ByovNamespaceStore {
 
 impl ByovNamespaceStore {
     pub fn open_or_create(dir: &Path, default_dim: usize) -> Result<Self, String> {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let byov_path = dir.join("namespace.byov");
-        let tombstones = TombstoneIndex::load_or_default(&byov_path);
-        if !byov_path.exists() {
-            return Ok(Self {
-                dir: dir.to_path_buf(),
-                dim: default_dim,
-                ids: Vec::new(),
-                texts: Vec::new(),
-                attrs: Vec::new(),
-                vectors: Vec::new(),
-                centroids: Vec::new(),
-                clusters: Vec::new(),
-                tail_rows: Vec::new(),
-                attr_index: HashMap::new(),
-                payload_offsets: Vec::new(),
-                payload_section_offset: 0,
-                tombstones,
-            });
+        Ok(Self::open_existing(dir)?.unwrap_or_else(|| Self::empty(dir, default_dim)))
+    }
+
+    pub(crate) fn empty(dir: &Path, dim: usize) -> Self {
+        Self {
+            dir: dir.to_owned(), dim, ids: Vec::new(), texts: Vec::new(), attrs: Vec::new(),
+            vectors: Vec::new(), centroids: Vec::new(), clusters: Vec::new(), tail_rows: Vec::new(),
+            attr_index: HashMap::new(), payload_offsets: Vec::new(), payload_section_offset: 0,
+            tombstones: TombstoneIndex::default(), remote: None, committed: false, needs_reload: false,
         }
-        Self::load_from_disk(dir, &byov_path, tombstones)
+    }
+
+    pub(crate) fn open_existing(dir: &Path) -> Result<Option<Self>, String> {
+        let path = dir.join("namespace.byov");
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        Self::read_snapshot(dir, &bytes, || TombstoneIndex::load(&path)).map(Some)
+    }
+
+    pub(crate) fn open_bucket(
+        dir: &Path, bucket: &Arc<dyn ObjectStore>, key: &str, create_dim: Option<usize>,
+    ) -> Result<Option<Self>, String> {
+        let (mut store, tag) = match bucket.get_tagged(key) {
+            Ok((bytes, tag)) => {
+                let store = Self::read_snapshot(dir, &bytes, || {
+                    TombstoneIndex::deserialize(&bucket.get(&format!("{key}.tomb"))?)
+                })?;
+                (store, Some(tag))
+            }
+            Err(StoreError::NotFound(_)) => match create_dim {
+                Some(dim) => (Self::empty(dir, dim), None),
+                None => return Ok(None),
+            },
+            Err(e) => return Err(e.to_string()),
+        };
+        store.remote = Some(BucketSnapshot { bucket: bucket.clone(), key: key.to_owned(), tag });
+        Ok(Some(store))
+    }
+
+    fn read_snapshot(dir: &Path, bytes: &[u8], legacy: impl FnOnce() -> Result<TombstoneIndex, String>) -> Result<Self, String> {
+        let tombstones = if bytes.starts_with(b"BYV2") || bytes.starts_with(b"BYOV") {
+            legacy()?
+        } else {
+            TombstoneIndex::default()
+        };
+        Self::decode_bytes(dir, bytes, tombstones)
+    }
+
+    pub(crate) fn is_committed(&self) -> bool { self.committed }
+
+    pub(crate) fn refresh_if_needed(&mut self) -> Result<(), String> {
+        if self.needs_reload {
+            let remote = self.remote.as_ref().expect("only bucket snapshots need reload");
+            *self = Self::open_bucket(&self.dir, &remote.bucket, &remote.key, Some(self.dim))?
+                .expect("a creation dimension guarantees a namespace handle");
+        }
+        Ok(())
+    }
+
+    // Only expose a mutation after its complete snapshot has been published.
+    fn commit(&mut self, mut next: Self) -> Result<(), String> {
+        if let Err(error) = next.persist() {
+            if self.remote.is_some() {
+                // A timeout may follow a committed PUT, or another writer may have won a CAS.
+                self.needs_reload = true;
+                if let Err(refresh) = self.refresh_if_needed() {
+                    return Err(format!("{error} (namespace reload failed: {refresh})"));
+                }
+            } else if let Ok(Some(current)) = Self::open_existing(&self.dir) {
+                *self = current;
+            }
+            return Err(error.to_string());
+        }
+        *self = next;
+        Ok(())
     }
 
     pub fn upsert_batch(
@@ -756,82 +841,93 @@ impl ByovNamespaceStore {
         records: Vec<ByovRecordInput>,
         m2v: Option<&Model2VecWeights>,
     ) -> Result<(usize, usize), String> {
+        self.refresh_if_needed()?;
         let dim = if self.ids.is_empty() {
             records.iter().find_map(|r| r.vector.as_ref().map(Vec::len)).unwrap_or(self.dim)
         } else {
             self.dim
         };
+        if self.ids.len().saturating_add(records.len()) > u32::MAX as usize {
+            return Err("namespace exceeds u32 row addresses".into());
+        }
         for v in records.iter().filter_map(|r| r.vector.as_ref()) {
+            if v.iter().any(|n| !n.is_finite()) { return Err("vector elements must be finite numbers".into()); }
             if v.is_empty() || v.len() != dim {
                 return Err(format!("upsert vector has {} dimensions, namespace expects {dim}", v.len()));
             }
         }
-        self.dim = dim;
+        if records.is_empty() { return Ok((0, 0)); }
+        let mut next = self.clone();
+        next.dim = dim;
         let mut inserted = 0usize;
         let mut updated = 0usize;
         for rec in records {
             let fvec: Vec<f32> = if let Some(v) = rec.vector {
                 v
             } else {
-                if self.dim == 0 {
-                    self.dim = VEC_DIM;
+                if next.dim == 0 {
+                    next.dim = VEC_DIM;
                 }
-                let mut v = vec![0.0f32; self.dim];
+                let mut v = vec![0.0f32; next.dim];
                 if let Some(weights) = m2v {
                     weights.embed_f32(rec.text.as_bytes(), &mut v);
                 } else {
                     let qv = embed_text_128d(rec.text.as_bytes());
-                    for d in 0..self.dim.min(VEC_DIM) {
+                    for d in 0..next.dim.min(VEC_DIM) {
                         v[d] = (qv[d] as f32) / 127.0;
                     }
                 }
                 v
             };
 
-            let row_idx = self.ids.len() as u32;
+            let row_idx = next.ids.len() as u32;
             let addr = RowAddr {
                 segment_id: 0,
                 block_idx: 0,
                 row_idx,
             };
-            if self.tombstones.upsert_id(rec.id.clone(), addr) {
+            if next.tombstones.upsert_id(rec.id.clone(), addr) {
                 updated += 1;
             } else {
                 inserted += 1;
             }
             for (k, v) in &rec.attributes {
-                self.attr_index
+                next.attr_index
                     .entry((k.clone(), v.clone()))
                     .or_default()
                     .push(row_idx);
             }
-            self.ids.push(rec.id);
-            self.texts.push(rec.text);
-            self.attrs.push(rec.attributes);
-            self.vectors.push(QuantizedVecEntry::from_f32_slice(&fvec));
-            self.tail_rows.push(row_idx);
+            next.ids.push(rec.id);
+            next.texts.push(rec.text);
+            next.attrs.push(rec.attributes);
+            next.vectors.push(QuantizedVecEntry::from_f32_slice(&fvec));
+            next.tail_rows.push(row_idx);
         }
         // Incremental tail buffer: only rebuild IVF when initial index is empty or tail exceeds threshold
-        if self.centroids.is_empty() || self.tail_rows.len() >= BYOV_TAIL_COMPACT_THRESHOLD {
-            self.rebuild_ivf_index();
+        if next.centroids.is_empty() || next.tail_rows.len() >= BYOV_TAIL_COMPACT_THRESHOLD {
+            next.rebuild_ivf_index();
         }
-        self.save_to_disk()?;
+        self.commit(next)?;
         Ok((inserted, updated))
     }
 
     /// Forces full compaction of any unindexed `tail_rows` into the IVF centroid clusters.
     pub fn compact_ivf(&mut self) -> Result<(), String> {
-        if !self.tail_rows.is_empty() || self.centroids.is_empty() {
-            self.rebuild_ivf_index();
-            self.save_to_disk()?;
+        self.refresh_if_needed()?;
+        if !self.tail_rows.is_empty() {
+            let mut next = self.clone();
+            next.rebuild_ivf_index();
+            self.commit(next)?;
         }
         Ok(())
     }
 
     pub fn delete_ids(&mut self, ids: &[String]) -> Result<usize, String> {
-        let n = self.tombstones.delete_ids(ids);
-        let byov_path = self.dir.join("namespace.byov");
-        self.tombstones.save(&byov_path)?;
+        self.refresh_if_needed()?;
+        if !ids.iter().any(|id| self.tombstones.id_to_addr.contains_key(id)) { return Ok(0); }
+        let mut next = self.clone();
+        let n = next.tombstones.delete_ids(ids);
+        self.commit(next)?;
         Ok(n)
     }
 
@@ -927,14 +1023,14 @@ impl ByovNamespaceStore {
         self.tail_rows.clear();
     }
 
-    /// Encodes the segmented `BYV2` layout into a byte vector:
+    /// Encodes the vectors, payloads and deletion state together as a `BYV3` snapshot.
     /// 1. Hot Vector & IVF Cluster Section (contiguous quantized vectors + IVF clusters + tail rows)
     /// 2. Cold Payload Section (`id`, `text`, `attrs` separated at the end with per-row byte offsets
     ///    so vector search can mmap/range-read hot clusters without touching cold payload bytes).
     pub fn encode_bytes(&mut self) -> Vec<u8> {
         let n_rows = self.ids.len();
         let mut out = Vec::with_capacity(256 + n_rows * (self.dim + 64));
-        out.extend_from_slice(b"BYV2");
+        out.extend_from_slice(b"BYV3");
         out.push(COL_VECTOR);
         ingest_raw::append_uvarint(&mut out, self.dim as u64);
         ingest_raw::append_uvarint(&mut out, n_rows as u64);
@@ -997,19 +1093,26 @@ impl ByovNamespaceStore {
         out.extend_from_slice(&actual_payload_start.to_le_bytes());
         out.extend_from_slice(&payload_sec_off.to_le_bytes());
 
+        out.extend_from_slice(&self.tombstones.serialize());
         self.payload_offsets = payload_offsets;
         self.payload_section_offset = actual_payload_start;
         out
     }
 
     pub fn save_to_disk(&mut self) -> Result<(), String> {
-        let byov_path = self.dir.join("namespace.byov");
-        let out = self.encode_bytes();
-        if let Some(parent) = byov_path.parent() {
-            let _ = fs::create_dir_all(parent);
+        self.persist().map_err(|e| e.to_string())
+    }
+
+    fn persist(&mut self) -> Result<(), StoreError> {
+        let bytes = self.encode_bytes();
+        if let Some(remote) = &mut self.remote {
+            remote.tag = Some(remote.bucket.put_if(&remote.key, &bytes, remote.tag.as_deref())?);
+        } else {
+            fs::create_dir_all(&self.dir).map_err(|e| StoreError::Io(e.to_string()))?;
+            let path = self.dir.join("namespace.byov");
+            super::rows::write_atomic_synced(&path, &bytes).map_err(|e| StoreError::Io(e.to_string()))?;
         }
-        fs::write(&byov_path, &out).map_err(|e| e.to_string())?;
-        self.tombstones.save(&byov_path)?;
+        self.committed = true;
         Ok(())
     }
 
@@ -1019,7 +1122,7 @@ impl ByovNamespaceStore {
         &self,
         row_idx: usize,
     ) -> Result<(String, String, HashMap<String, String>), String> {
-        if row_idx >= self.payload_offsets.len() || self.payload_section_offset == 0 {
+        if self.remote.is_some() || row_idx >= self.payload_offsets.len() || self.payload_section_offset == 0 {
             if row_idx < self.ids.len() {
                 return Ok((
                     self.ids[row_idx].clone(),
@@ -1057,186 +1160,102 @@ impl ByovNamespaceStore {
         Ok((id, text, map))
     }
 
-    pub(super) fn load_from_disk(dir: &Path, byov_path: &Path, tombstones: TombstoneIndex) -> Result<Self, String> {
-        let bytes = fs::read(byov_path).map_err(|e| e.to_string())?;
-        Self::decode_bytes(dir, &bytes, tombstones)
+    pub fn decode_bytes(dir: &Path, bytes: &[u8], tombstones: TombstoneIndex) -> Result<Self, String> {
+        let version = match bytes.get(..5) {
+            Some([b'B', b'Y', b'O', b'V', COL_VECTOR]) => 1,
+            Some([b'B', b'Y', b'V', b'2', COL_VECTOR]) => 2,
+            Some([b'B', b'Y', b'V', b'3', COL_VECTOR]) => 3,
+            _ => return Err("invalid BYOV file magic".into()),
+        };
+        let mut pos = 5;
+        let dim = read_uvarint(bytes, &mut pos)? as usize;
+        let rows = count(bytes, &mut pos)?;
+        let mut ns = Self::empty(dir, dim);
+
+        let read_vector = |pos: &mut usize| -> Result<QuantizedVecEntry, String> {
+            let min = f32::from_le_bytes(fixed(bytes, pos)?);
+            let scale = f32::from_le_bytes(fixed(bytes, pos)?);
+            let sum = if version >= 2 { Some(i32::from_le_bytes(fixed(bytes, pos)?)) } else { None };
+            let data = read_bytes(bytes, pos)?;
+            // Legacy writers accepted different dimensions per row. Keep their encoded lengths on migration.
+            if !min.is_finite() || !scale.is_finite() {
+                return Err("invalid BYOV vector".into());
+            }
+            let entry = QuantizedVecEntry::from_parts(min, scale, data.iter().map(|&b| b as i8).collect());
+            if sum.is_some_and(|sum| sum != entry.sum_x) { return Err("invalid BYOV vector sum".into()); }
+            Ok(entry)
+        };
+        let read_rows = |pos: &mut usize| -> Result<Vec<u32>, String> {
+            (0..count(bytes, pos)?).map(|_| {
+                let row = read_uvarint(bytes, pos)?;
+                if row >= rows as u64 { return Err("BYOV posting outside namespace".into()); }
+                u32::try_from(row).map_err(|_| "BYOV row exceeds u32".into())
+            }).collect()
+        };
+        if version == 1 {
+            for row in 0..rows {
+                ns.read_payload(bytes, &mut pos, row)?;
+                ns.vectors.push(read_vector(&mut pos)?);
+            }
+        } else {
+            for _ in 0..rows { ns.vectors.push(read_vector(&mut pos)?); }
+        }
+        for _ in 0..count(bytes, &mut pos)? {
+            ns.centroids.push(read_vector(&mut pos)?);
+            ns.clusters.push(read_rows(&mut pos)?);
+        }
+        if version >= 2 {
+            ns.tail_rows = read_rows(&mut pos)?;
+            let directory = pos as u64;
+            for _ in 0..rows { ns.payload_offsets.push(read_uvarint(bytes, &mut pos)?); }
+            ns.payload_section_offset = pos as u64;
+            for row in 0..rows {
+                if ns.payload_offsets[row] != pos as u64 - ns.payload_section_offset {
+                    return Err("invalid BYOV payload offset".into());
+                }
+                ns.read_payload(bytes, &mut pos, row)?;
+            }
+            if u64::from_le_bytes(fixed(bytes, &mut pos)?) != ns.payload_section_offset
+                || u64::from_le_bytes(fixed(bytes, &mut pos)?) != directory {
+                return Err("invalid BYOV payload footer".into());
+            }
+        }
+        ns.tombstones = if version == 3 {
+            TombstoneIndex::deserialize(&bytes[pos..])?
+        } else {
+            if pos != bytes.len() { return Err("trailing BYOV bytes".into()); }
+            tombstones
+        };
+        let active = ns.tombstones.id_to_addr.len();
+        if ns.tombstones.total_tombstoned.checked_add(active) != Some(rows) {
+            return Err("namespace tombstones do not match row count".into());
+        }
+        let mut deleted = 0;
+        for (row, id) in ns.ids.iter().enumerate() {
+            let addr = RowAddr { segment_id: 0, block_idx: 0, row_idx: row as u32 };
+            if ns.tombstones.is_tombstoned(0, 0, addr.row_idx) {
+                deleted += 1;
+            } else if ns.tombstones.id_to_addr.get(id) != Some(&addr) {
+                return Err("namespace tombstones do not match row IDs".into());
+            }
+        }
+        if deleted != ns.tombstones.total_tombstoned { return Err("namespace deletion mask disagrees with tombstone count".into()); }
+        ns.committed = true;
+        Ok(ns)
     }
 
-    pub fn decode_bytes(dir: &Path, bytes: &[u8], tombstones: TombstoneIndex) -> Result<Self, String> {
-        if bytes.len() < 5 || bytes[4] != COL_VECTOR {
-            return Err("invalid BYOV file magic".into());
+    fn read_payload(&mut self, bytes: &[u8], pos: &mut usize, row: usize) -> Result<(), String> {
+        self.ids.push(read_string(bytes, pos)?);
+        self.texts.push(read_string(bytes, pos)?);
+        let mut attrs = HashMap::new();
+        for _ in 0..count(bytes, pos)? {
+            let key = read_string(bytes, pos)?;
+            let value = read_string(bytes, pos)?;
+            self.attr_index.entry((key.clone(), value.clone())).or_default().push(row as u32);
+            attrs.insert(key, value);
         }
-        let is_v2 = &bytes[0..4] == b"BYV2";
-        if !is_v2 && &bytes[0..4] != b"BYOV" {
-            return Err("invalid BYOV file magic".into());
-        }
-
-        let mut pos = 5usize;
-        let dim = read_uvarint(&bytes, &mut pos)? as usize;
-        let n_rows = read_uvarint(&bytes, &mut pos)? as usize;
-        let mut ids = Vec::with_capacity(n_rows);
-        let mut texts = Vec::with_capacity(n_rows);
-        let mut attrs = Vec::with_capacity(n_rows);
-        let mut vectors = Vec::with_capacity(n_rows);
-        let mut attr_index: HashMap<(String, String), Vec<u32>> = HashMap::new();
-        let mut tail_rows = Vec::new();
-        let mut payload_offsets = Vec::with_capacity(n_rows);
-        let mut payload_section_offset = 0u64;
-
-        if is_v2 {
-            for _ in 0..n_rows {
-                let min_val = f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
-                let scale = f32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
-                let sum_x = i32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().unwrap());
-                pos += 12;
-                let vlen = read_uvarint(&bytes, &mut pos)? as usize;
-                let mut q_bytes = Vec::with_capacity(vlen);
-                for &b in &bytes[pos..pos + vlen] {
-                    q_bytes.push(b as i8);
-                }
-                pos += vlen;
-                vectors.push(QuantizedVecEntry {
-                    min_val,
-                    scale,
-                    sum_x,
-                    q_bytes,
-                });
-            }
-            let n_cent = read_uvarint(&bytes, &mut pos)? as usize;
-            let mut centroids = Vec::with_capacity(n_cent);
-            let mut clusters = Vec::with_capacity(n_cent);
-            for _ in 0..n_cent {
-                let min_val = f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
-                let scale = f32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
-                let sum_x = i32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().unwrap());
-                pos += 12;
-                let vlen = read_uvarint(&bytes, &mut pos)? as usize;
-                let mut q_bytes = Vec::with_capacity(vlen);
-                for &b in &bytes[pos..pos + vlen] {
-                    q_bytes.push(b as i8);
-                }
-                pos += vlen;
-                centroids.push(QuantizedVecEntry {
-                    min_val,
-                    scale,
-                    sum_x,
-                    q_bytes,
-                });
-                let clen = read_uvarint(&bytes, &mut pos)? as usize;
-                let mut cl = Vec::with_capacity(clen);
-                for _ in 0..clen {
-                    cl.push(read_uvarint(&bytes, &mut pos)? as u32);
-                }
-                clusters.push(cl);
-            }
-            let n_tail = read_uvarint(&bytes, &mut pos)? as usize;
-            tail_rows.reserve(n_tail);
-            for _ in 0..n_tail {
-                tail_rows.push(read_uvarint(&bytes, &mut pos)? as u32);
-            }
-            for _ in 0..n_rows {
-                payload_offsets.push(read_uvarint(&bytes, &mut pos)?);
-            }
-            payload_section_offset = pos as u64;
-            for r in 0..n_rows {
-                let id = read_string(&bytes, &mut pos)?;
-                let text = read_string(&bytes, &mut pos)?;
-                let na = read_uvarint(&bytes, &mut pos)? as usize;
-                let mut map = HashMap::with_capacity(na);
-                for _ in 0..na {
-                    let k = read_string(&bytes, &mut pos)?;
-                    let v = read_string(&bytes, &mut pos)?;
-                    attr_index
-                        .entry((k.clone(), v.clone()))
-                        .or_default()
-                        .push(r as u32);
-                    map.insert(k, v);
-                }
-                ids.push(id);
-                texts.push(text);
-                attrs.push(map);
-            }
-            return Ok(Self {
-                dir: dir.to_path_buf(),
-                dim,
-                ids,
-                texts,
-                attrs,
-                vectors,
-                centroids,
-                clusters,
-                tail_rows,
-                attr_index,
-                payload_offsets,
-                payload_section_offset,
-                tombstones,
-            });
-        }
-
-        // Legacy BYOV v1 format backwards compatibility
-        for r in 0..n_rows {
-            ids.push(read_string(&bytes, &mut pos)?);
-            texts.push(read_string(&bytes, &mut pos)?);
-            let na = read_uvarint(&bytes, &mut pos)? as usize;
-            let mut map = HashMap::with_capacity(na);
-            for _ in 0..na {
-                let k = read_string(&bytes, &mut pos)?;
-                let v = read_string(&bytes, &mut pos)?;
-                attr_index
-                    .entry((k.clone(), v.clone()))
-                    .or_default()
-                    .push(r as u32);
-                map.insert(k, v);
-            }
-            attrs.push(map);
-            let min_val = f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
-            let scale = f32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
-            pos += 8;
-            let vlen = read_uvarint(&bytes, &mut pos)? as usize;
-            let mut q_bytes = Vec::with_capacity(vlen);
-            for &b in &bytes[pos..pos + vlen] {
-                q_bytes.push(b as i8);
-            }
-            pos += vlen;
-            vectors.push(QuantizedVecEntry::from_parts(min_val, scale, q_bytes));
-        }
-        let n_cent = read_uvarint(&bytes, &mut pos)? as usize;
-        let mut centroids = Vec::with_capacity(n_cent);
-        let mut clusters = Vec::with_capacity(n_cent);
-        for _ in 0..n_cent {
-            let min_val = f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
-            let scale = f32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
-            pos += 8;
-            let vlen = read_uvarint(&bytes, &mut pos)? as usize;
-            let mut q_bytes = Vec::with_capacity(vlen);
-            for &b in &bytes[pos..pos + vlen] {
-                q_bytes.push(b as i8);
-            }
-            pos += vlen;
-            centroids.push(QuantizedVecEntry::from_parts(min_val, scale, q_bytes));
-            let clen = read_uvarint(&bytes, &mut pos)? as usize;
-            let mut cl = Vec::with_capacity(clen);
-            for _ in 0..clen {
-                cl.push(read_uvarint(&bytes, &mut pos)? as u32);
-            }
-            clusters.push(cl);
-        }
-
-        Ok(Self {
-            dir: dir.to_path_buf(),
-            dim,
-            ids,
-            texts,
-            attrs,
-            vectors,
-            centroids,
-            clusters,
-            tail_rows,
-            attr_index,
-            payload_offsets,
-            payload_section_offset,
-            tombstones,
-        })
+        self.attrs.push(attrs);
+        Ok(())
     }
 
     /// Resolves a `VectorFilter` predicate into a list of active (non-tombstoned) candidate `row_id`s,

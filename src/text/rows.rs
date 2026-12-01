@@ -129,6 +129,44 @@ impl TimeUnit {
     }
 }
 
+pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    publish_file(path, bytes, false)
+}
+
+pub(super) fn write_atomic_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    publish_file(path, bytes, true)
+}
+
+fn publish_file(path: &Path, bytes: &[u8], durable: bool) -> std::io::Result<()> {
+    use std::{io::Write, sync::atomic::{AtomicU64, Ordering}};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (tmp, mut file) = loop {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!(".{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let tmp = PathBuf::from(name);
+        match fs::File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = (|| {
+        file.write_all(bytes)?;
+        if durable { file.sync_all()?; }
+        // Existing readers may still hold a mapping of the old inode.
+        fs::rename(&tmp, path)?;
+        if durable {
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// Where objects are read and written: a local directory, keys as relative paths, or a bucket.
 #[derive(Clone, Copy)]
 pub enum Target<'a> {
@@ -188,7 +226,7 @@ impl Target<'_> {
                 if let Some(parent) = p.parent() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
-                fs::write(&p, data).map_err(|e| format!("write {key}: {e}"))
+                write_atomic(&p, data).map_err(|e| format!("write {key}: {e}"))
             }
             Target::Bucket(b) => b.put(key, data).map_err(|e| e.to_string()),
         }

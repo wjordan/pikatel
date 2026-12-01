@@ -58,7 +58,7 @@ Unstructured HDFS logs (400,000 lines) settle <!--claim hdfs-raw-ratio-->43x<!--
 | ingest logs | `POST /loki/api/v1/push`, `POST /v1/logs` (OTLP/JSON), `POST /insert/jsonline`, `POST /v1/logs/ingest` |
 | ingest metrics | `POST /api/v1/write` (remote-write protobuf v1/v2, text exposition, JSON), `POST /v1/metrics` (OTLP/JSON) |
 | ingest traces | `POST /v1/traces` (OTLP/HTTP JSON or protobuf), `POST /v1/traces/ingest` |
-| query | Prometheus `/api/v1/query`, `query_range`, `labels`, `series`; Loki `/loki/api/v1/query_range`, `labels`, `series`, `index/volume`; Tempo `/api/traces/{id}`, `/api/search`, `/api/v2/search/tags`; optional `POST /v1/sql` |
+| query | `POST /v1/logs/query` (BM25 or substring), Prometheus `/api/v1/query`, `query_range`, `labels`, `series`; Loki `/loki/api/v1/query_range`, `labels`, `series`, `index/volume`; Tempo `/api/traces/{id}`, `/api/search`, `/api/v2/search/tags`; optional `POST /v1/sql` |
 | batch query | [`POST /api/v1/query_batch`](docs/fleet.md#batch-promql-queries) evaluates up to 64 PromQL expressions at one instant or on one range grid |
 | vector namespaces | `GET /v1/namespaces`, `POST /v1/namespaces/:ns/upsert`, `POST /v1/namespaces/:ns/query` |
 | agent tools | `POST /mcp`: hybrid log search (BM25 and token-hash embeddings), trace lookup, PromQL, optional SQL |
@@ -95,9 +95,12 @@ pikatel serve <dir> [--listen=0.0.0.0] --port=8080 [--s3-bucket=B[/prefix]] [--s
 pikatel ingest <file.ndjson[.gz] | -> --dir=<dir> --tenant=default
 pikatel maintain <dir> --tenant=default
 pikatel sql "SELECT ..." --dir=<dir>          # requires --features sql-datafusion
-pikatel inspect <dir>
+pikatel inspect <file.tslog | file.tspan | dir> [--term WORD]
 pikatel profile <dir> <tenant> show|train|set <hash>
 ```
+
+`inspect --term` shows which blocks the embedded word index selects and how many
+rows share the word's fingerprint. It also reports when an object has no word index.
 
 With `--s3-bucket`, pikatel uses the AWS S3 endpoint for `--s3-region`, `TSDB_S3_REGION`, or `AWS_REGION` (default `us-east-1`). Supply credentials through `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Set `--s3-endpoint` for an S3-compatible store. A bucket path such as `--s3-bucket=telemetry/prod` confines all object keys and listings to `prod/`.
 
