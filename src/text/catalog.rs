@@ -8,12 +8,7 @@ use std::fs;
 pub struct ObjMeta {
     pub path: PathBuf,
     pub key: String,
-    pub level: String,
-    pub min_t: i64,
-    pub max_t: i64,
     pub size: u64,
-    pub bloom: Vec<u8>,
-    pub routing: Vec<u8>,
 }
 
 pub(super) fn load_store_objects(path: &Path, only_1d: bool) -> Result<Vec<ObjMeta>, String> {
@@ -22,12 +17,7 @@ pub(super) fn load_store_objects(path: &Path, only_1d: bool) -> Result<Vec<ObjMe
         return Ok(vec![ObjMeta {
             path: path.to_path_buf(),
             key: path.to_string_lossy().into_owned(),
-            level: "1d".into(),
-            min_t: 0,
-            max_t: i64::MAX / 2,
             size: meta.len(),
-            bloom: Vec::new(),
-            routing: Vec::new(),
         }]);
     }
     // Discover every tenant and owner manifest under the store.
@@ -45,12 +35,7 @@ pub(super) fn load_store_objects(path: &Path, only_1d: bool) -> Result<Vec<ObjMe
             out.push(ObjMeta {
                 path: path.join(&o.key),
                 key: o.key,
-                level: o.level,
-                min_t: o.min_t,
-                max_t: o.max_t,
                 size: o.size,
-                bloom: o.summary_bloom,
-                routing: o.routing_summary,
             });
         }
     }

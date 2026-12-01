@@ -15,7 +15,7 @@ use crate::metrics::{AggFunc, LabelMatcher, QueryAgg, Sample, SeriesData};
 use crate::text::{JsonVal, parse_json_val};
 use crate::db::UnifiedDb;
 use crate::traces::{SearchRequest, Span, SpanKind, StatusCode};
-use crate::vectors::{ByovRecordInput, CmpOp, VectorFilter};
+mod namespaces;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -800,6 +800,9 @@ fn route_request(
             Ok(format!("{{\"tenants\":[{}]}}", items.join(",")))
         }
         ("GET", "/v1/namespaces") => {
+            if !crate::vectors::valid_namespace_component(tenant) {
+                return Err("invalid vector tenant".into());
+            }
             let ns_list = db.vectors.list_namespaces(tenant);
             let items: Vec<String> = ns_list.iter().map(|n| format!("{:?}", n)).collect();
             Ok(format!(
@@ -1225,98 +1228,15 @@ fn route_request(
             }
             if method == "POST" {
                 if let Some(rest) = path.strip_prefix("/v1/namespaces/") {
-                    if let Some(ns) = rest.strip_suffix("/upsert") {
-                        let val = parse_body_json(body)?;
-                        let obj = val.as_obj().ok_or("expected JSON object")?;
-                        let mut records = Vec::new();
-                        if let Some(JsonVal::Arr(arr)) = obj.get("upserts") {
-                            for item in arr {
-                                if let Some(ro) = item.as_obj() {
-                                    let id = ro
-                                        .get("id")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string();
-                                    let vector =
-                                        if let Some(JsonVal::Arr(varr)) = ro.get("vector") {
-                                            Some(
-                                                varr.iter()
-                                                    .filter_map(|x| x.as_f64().map(|f| f as f32))
-                                                    .collect(),
-                                            )
-                                        } else {
-                                            None
-                                        };
-                                    let mut attributes = HashMap::new();
-                                    let mut text = String::new();
-                                    if let Some(ao) = ro.get("attributes").and_then(|v| v.as_obj())
-                                    {
-                                        for (ak, av) in ao {
-                                            if let Some(as_str) = av.as_str() {
-                                                if ak == "text" {
-                                                    text = as_str.to_string();
-                                                }
-                                                attributes.insert(ak.clone(), as_str.to_string());
-                                            }
-                                        }
-                                    }
-                                    records.push(ByovRecordInput {
-                                        id,
-                                        vector,
-                                        text,
-                                        attributes,
-                                    });
-                                }
-                            }
+                    if let Some((ns, action)) = rest.rsplit_once('/') {
+                        if !crate::vectors::valid_namespace_component(tenant) || !crate::vectors::valid_namespace_component(ns) {
+                            return Err("invalid vector tenant or namespace".into());
                         }
-                        let (ins, upd) = db.vectors.upsert_for_tenant(tenant, ns, records)?;
-                        let active = db.vectors.active_rows_for_tenant(tenant, ns)?;
-                        return Ok(format!(
-                            "{{\"status\":\"ok\",\"tenant\":{:?},\"inserted\":{},\"updated_tombstones\":{},\"active_rows\":{}}}",
-                            tenant, ins, upd, active
-                        ));
-                    } else if let Some(ns) = rest.strip_suffix("/query") {
-                        let val = parse_body_json(body)?;
-                        let obj = val.as_obj().ok_or("expected JSON object")?;
-                        let top_k = obj.get("top_k").and_then(|v| v.as_i64()).unwrap_or(10) as usize;
-                        let mut qvec = Vec::new();
-                        if let Some(JsonVal::Arr(rb)) = obj.get("rank_by") {
-                            if let Some(JsonVal::Arr(v_arr)) = rb.get(2) {
-                                for x in v_arr {
-                                    if let Some(f) = x.as_f64() {
-                                        qvec.push(f as f32);
-                                    }
-                                }
-                            }
+                        match action {
+                            "upsert" => return namespaces::upsert(&db.vectors, tenant, ns, body),
+                            "query" => return namespaces::query(&db.vectors, tenant, ns, body),
+                            _ => {}
                         }
-                        let filter = if let Some(JsonVal::Arr(farr)) = obj.get("filters") {
-                            if farr.len() == 3 {
-                                let col = farr[0].as_str().unwrap_or("").to_string();
-                                let val_s = farr[2].as_str().unwrap_or("").to_string();
-                                Some(VectorFilter::CmpStr {
-                                    col,
-                                    op: CmpOp::Eq,
-                                    val: val_s,
-                                })
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
-                        let hits = db
-                            .vectors
-                            .query_ann_for_tenant(tenant, ns, &qvec, top_k, 8, filter.as_ref())?;
-                        let items: Vec<String> = hits
-                            .iter()
-                            .map(|h| {
-                                format!(
-                                    "{{\"id\":{:?},\"dist_score\":{:.4},\"text\":{:?}}}",
-                                    h.id, h.score, h.text
-                                )
-                            })
-                            .collect();
-                        return Ok(format!("{{\"rows\":[{}]}}", items.join(",")));
                     }
                 }
             }
@@ -2112,6 +2032,75 @@ mod tests {
         times.sort();
         assert_eq!(times, [123456789, 987654321]);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn namespace_queries_rank_and_filter_active_rows_in_the_request_tenant() {
+        use serde_json::{Value, json};
+        let dir = std::env::temp_dir().join(format!("namespace-query-{}", std::process::id()));
+        let db = UnifiedDb::new(MemBucket::new(), &dir, "w1", 8 << 20).unwrap();
+        let post = |tenant, path, body: Value| {
+            dispatch(&db, "POST", path, "", tenant, "", &serde_json::to_vec(&body).unwrap())
+        };
+        let query = |body| {
+            let resp = post("a", "/v1/namespaces/runbooks/query", body);
+            assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+            let value: Value = serde_json::from_slice(&resp.body).unwrap();
+            value["rows"].as_array().unwrap().clone()
+        };
+        let write = "/v1/namespaces/runbooks/upsert";
+        let batch = json!({"upserts":[
+            {"id":"first","vector":[1,0,0,0],"text":"retry retry retry","attributes":{"lang":"go","priority":9,"reason":""}},
+            {"id":"run","vector":[0,1,0,0],"text":"obsolete match","attributes":{"lang":"rust","priority":2}},
+            {"id":"run","vector":[0,0,1,0],"text":"retry\nrunbook","attributes":{"lang":"rust","priority":1.5}},
+            {"id":"last","vector":[0,1,0,0],"attributes":{"text":"separate","lang":"rust","priority":1.25}}
+        ]});
+        assert_eq!(post("a", write, batch).status, 200);
+        assert_eq!(post("b", write, json!({"rows":[{"id":"other","text":"retry","attributes":{"lang":"rust","priority":2}}]})).status, 200);
+        let filters = json!(["And", [
+            ["lang","In",["rust"]],
+            ["Or",["priority",">",1.4],["text","Glob","never*"]],
+            ["Not",["id","Regex","^skip"]]
+        ]]);
+        for rank in [json!(["text","BM25","retry"]), json!(["vector","ANN",[1,0,0,0]])] {
+            let rows = query(json!({"rank_by":rank, "filters":filters, "top_k":1}));
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["id"], "run");
+            assert_eq!(rows[0]["text"], "retry\nrunbook");
+            assert!(rows[0]["dist_score"].is_number());
+        }
+        let rows = query(json!({"filters":filters}));
+        assert_eq!(rows, [json!({"id":"run","dist_score":1.0,"text":"retry\nrunbook","attributes":{"lang":"rust","priority":"1.5"}})]);
+        for predicate in [json!(["reason","Eq",""]), json!(["reason","In",[""]])] {
+            for mut body in [json!({}), json!({"query":"retry"}), json!({"vector":[0,1,0,0]})] {
+                let ranked_by_text = body.get("query").is_some();
+                body["filters"] = predicate.clone();
+                let mut ids: Vec<_> = query(body).into_iter().map(|row| row["id"].as_str().unwrap().to_owned()).collect();
+                ids.sort();
+                if ranked_by_text { assert_eq!(ids, ["first", "run"]); }
+                else { assert_eq!(ids, ["first", "last", "run"]); }
+            }
+        }
+        assert_eq!(query(json!({"filters":["text","Regex","^RETRY.+retry$"], "top_k":usize::MAX})).len(), 1);
+        assert_eq!(query(json!({"query":"retry", "top_k":usize::MAX})).len(), 2);
+        assert!(query(json!({"query":"obsolete"})).is_empty());
+        assert!(query(json!({"top_k":0})).is_empty());
+        let invalid_batch = json!({"upserts":[{"id":"partial","vector":[0,1,0,0]},{"id":"wrong","vector":[1]}]});
+        assert_eq!(post("a", write, invalid_batch).status, 400);
+        assert!(query(json!({"filters":["id","Eq","partial"]})).is_empty());
+        let malformed = [
+            json!({"filters":["And",[["lang","Eq","go"],["broken"]]]}),
+            json!({"filters":["id","Unknown","run"]}),
+            json!({"rank_by":["vector","ANN",[1,"bad",0,0]]}),
+            json!({"rank_by":["vector","ANN",[1]]}),
+            json!({"rank_by":["id","BM25","retry"]}),
+            json!({"top_k":-1}),
+        ];
+        for body in malformed {
+            assert_eq!(post("a", "/v1/namespaces/runbooks/query", body).status, 400);
+        }
+        assert_eq!(post("a", "/v1/namespaces/b.runbooks/query", json!({})).status, 400);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

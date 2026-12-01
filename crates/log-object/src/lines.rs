@@ -9,7 +9,7 @@ pub use zform::file::RowSet;
 use zform::file::{ByteRange, File, RangeCache, Region, Session, Source, Step, Writer, directories_offset, drive};
 use zform::{DecodeBudget, Dictionary, DictionaryBuilder, PackOptions, Predicate, Profile, logical};
 
-use super::access::{MADV_WILLNEED, advise_range};
+use super::access::prefetch;
 use super::columns::COL_RAW;
 use super::ingest_raw::{append_bytes, append_uvarint};
 use super::spool::Spool;
@@ -464,7 +464,7 @@ impl Source for Asked<'_> {
 impl Asked<'_> {
     fn ask(&self, r: ByteRange) -> Result<(), String> {
         let part = self.bytes.get(r).ok_or("lines: a range past its section")?;
-        advise_range(part, 0, part.len(), MADV_WILLNEED);
+        prefetch(part);
         let asked = &mut self.asked.borrow_mut()[r.region as usize];
         let (mut lo, mut hi) = (r.off, r.end());
         let from = asked.partition_point(|a| a.1 < lo);
@@ -604,12 +604,6 @@ impl<'a> Lines<'a> {
 
     pub fn zrows(&self, zb: usize) -> RowSet {
         RowSet::range(self.zstarts[zb], self.zstarts[zb + 1])
-    }
-
-    /// The object's blocks that share rows with zform block `zb`.
-    pub fn blocks_of(&self, zb: usize) -> std::ops::Range<usize> {
-        let (lo, hi) = (self.zstarts[zb], self.zstarts[zb + 1]);
-        self.starts.partition_point(|&s| s <= lo).saturating_sub(1)..self.starts.partition_point(|&s| s < hi).min(self.starts.len() - 1)
     }
 
     /// Searches candidate rows together so missing ranges across codec blocks share a fetch round.

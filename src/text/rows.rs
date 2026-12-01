@@ -703,12 +703,9 @@ mod tests {
         let keys: Vec<String> = objs.iter().map(|o| o.key.clone()).collect();
         assert_eq!(sorted(read_rows(&src, &keys, unit).unwrap()), want);
 
-        // The CLI readers find the tenant's manifest and every row.
+        // Offline readers discover the same objects through the tenant manifest.
         let metas = super::super::catalog::load_store_objects(&raw, false).unwrap();
         assert_eq!(metas.iter().map(|m| m.key.clone()).collect::<Vec<_>>(), keys);
-        let msg_bytes: u64 = want.iter().map(|r| r.msg.len() as u64).sum();
-        let (n, bytes, _, _) = super::super::run_full_decode(&metas).unwrap();
-        assert_eq!((n, bytes), (want.len() as u64, msg_bytes));
 
         let dst = Target::Dir(&out);
         let opts = CompactOpts { unit, spool_dir: dir.clone(), zstd_level: 1, ..CompactOpts::default() };

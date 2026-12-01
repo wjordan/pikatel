@@ -1,7 +1,6 @@
 use super::super::catalog::ObjMeta;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs;
-use std::sync::atomic::Ordering::Relaxed;
 use log_object::{object::TslogObject, lines::LineOpts, object_write::*, spool::*, ingest_raw::*};
 use super::super::*;
 
@@ -49,136 +48,6 @@ use super::super::*;
     }
 
 
-    #[test]
-    fn parallel_block_queries_match_serial() {
-        let _block_bytes = super::super::ingest_raw::test_block_bytes(64 << 10);
-        let pad = "x".repeat(4096);
-        let rows: Vec<RawEntry> = (0..70)
-            .map(|i| {
-                let mut r = row(i, if i % 7 == 0 { "target" } else { "other" });
-                r.msg.extend_from_slice(pad.as_bytes());
-                r
-            })
-            .collect();
-        let want = rows.iter().filter(|r| r.repo == b"target").count() as u64;
-        let want_bytes: u64 =
-            rows.iter().filter(|r| r.repo == b"target").map(|r| r.msg.len() as u64).sum();
-        let mut streams = BTreeMap::from([("T".to_string(), rows)]);
-        let (obj, _, min_t, max_t, bloom, routing) =
-            encode_tslog_object(&mut streams, "", true, RowOrder::Time, 1)
-                .unwrap();
-        let path = std::env::temp_dir().join(format!("tslog-par-{}.tslog", std::process::id()));
-        fs::write(&path, &obj).unwrap();
-        let objs = [ObjMeta {
-            path: path.clone(),
-            key: String::new(),
-            level: "1d".into(),
-            min_t,
-            max_t,
-            size: obj.len() as u64,
-            bloom,
-            routing,
-        }];
-        let blocks = TslogObject::open(&obj, &mut BlockDecoder::new()).unwrap().entries.len();
-        assert!(blocks > 1, "needs several blocks, got {blocks}");
-        for threads in [1, 4] {
-            QUERY_THREADS.store(threads, Relaxed);
-            assert_eq!(run_q6_repo_fetch(&objs, b"target").unwrap(), (want, want_bytes));
-            assert_eq!(run_q1_term(&objs, "repo", b"target").unwrap(), want);
-            assert_eq!(run_q4_q5_scan(&objs, b"target", true, true).unwrap().0, want);
-        }
-        QUERY_THREADS.store(8, Relaxed);
-        fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn shared_objects_prepare_once_and_report_open_errors_to_every_worker() {
-        use super::super::{map_slots, SharedObjects};
-        use std::sync::atomic::AtomicUsize;
-        let meta = |path: std::path::PathBuf| ObjMeta {
-            path,
-            key: String::new(),
-            level: "1d".into(),
-            min_t: 0,
-            max_t: 0,
-            size: 0,
-            bloom: Vec::new(),
-            routing: Vec::new(),
-        };
-        let mut streams = BTreeMap::from([("T".to_string(), vec![row(1, "a"), row(2, "b")])]);
-        let (obj, ..) =
-            encode_tslog_object(&mut streams, "", true, RowOrder::Time, 1)
-                .unwrap();
-        let path = std::env::temp_dir().join(format!("tslog-shared-{}.tslog", std::process::id()));
-        fs::write(&path, &obj).unwrap();
-        let objs = [meta(path.clone()), meta(path.with_extension("missing"))];
-
-        let maps = map_slots(&objs);
-        let shared = SharedObjects::new(&maps);
-        let prepares = AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            for _ in 0..4 {
-                s.spawn(|| {
-                    let mut zdec = BlockDecoder::new();
-                    let (o, marker) = shared
-                        .get(0, &objs[0], &mut zdec, |_, _| {
-                            Ok(prepares.fetch_add(1, Relaxed) + 7)
-                        })
-                        .unwrap();
-                    assert_eq!((o.entries.len(), *marker), (1, 7));
-                    assert!(shared.get(1, &objs[1], &mut zdec, |_, _| Ok(0)).is_err());
-                });
-            }
-        });
-        assert_eq!(prepares.load(Relaxed), 1);
-        fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn parallel_aggregates_merge_across_workers() {
-        let _block_bytes = super::super::ingest_raw::test_block_bytes(64 << 10);
-        let pad = "x".repeat(4096);
-        let rows = |n: i64| -> Vec<RawEntry> {
-            (0..n)
-                .map(|i| {
-                    let repo = if i % 7 == 0 { "rare" } else { "common" };
-                    let mut r = row(i, repo);
-                    r.msg = format!("{{\"lang\":\"{repo}\",\"pad\":\"{pad}\"}}").into_bytes();
-                    r
-                })
-                .collect()
-        };
-        let mut streams = BTreeMap::from([
-            ("WatchEvent".to_string(), rows(70)),
-            ("PullRequestEvent".to_string(), rows(70)),
-        ]);
-        let (obj, _, min_t, max_t, bloom, routing) =
-            encode_tslog_object(&mut streams, "", true, RowOrder::Time, 1)
-                .unwrap();
-        let path = std::env::temp_dir().join(format!("tslog-agg-{}.tslog", std::process::id()));
-        fs::write(&path, &obj).unwrap();
-        let meta = || ObjMeta {
-            path: path.clone(),
-            key: String::new(),
-            level: "1d".into(),
-            min_t,
-            max_t,
-            size: obj.len() as u64,
-            bloom: bloom.clone(),
-            routing: routing.clone(),
-        };
-        let objs = [meta(), meta()];
-        let want = |m: u64| vec![("common".to_string(), 60 * m), ("rare".to_string(), 10 * m)];
-        for threads in [1, 4] {
-            QUERY_THREADS.store(threads, Relaxed);
-            assert_eq!(run_q3_watch_repos(&objs[..1]).unwrap(), (70, 1, want(1)));
-            assert_eq!(run_q3_watch_repos(&objs).unwrap(), (140, 2, want(2)));
-            assert_eq!(run_q7_pr_languages(&objs, "$.lang").unwrap(), (140, 2, want(2)));
-        }
-        QUERY_THREADS.store(8, Relaxed);
-        fs::remove_file(path).unwrap();
-    }
-
     fn id_num_row(ts: i64, id: &str, n: i64) -> RawEntry {
         RawEntry {
             ts,
@@ -190,107 +59,46 @@ use super::super::*;
     }
 
     #[test]
-    fn term_index_counts_and_newest_rows_match_a_scan() {
-        use super::super::{run_q4n_newest, term_index};
-        let words = ["clickhouse", "kubernetes fix", "the clickhouse", "fix", "ab12cd34ef56ab78cd90"];
-        // Small blocks list every hit; large ones hold more than OFFSETS_K of the common words.
-        for (block_bytes, n) in [(64, 60usize), (1536, 400)] {
-            let _blocks = super::super::ingest_raw::test_block_bytes(block_bytes);
-            // Both streams repeat each timestamp, so the newest rows tie across blocks.
-            let streams: BTreeMap<String, Vec<RawEntry>> = (0..2usize)
-                .map(|k| {
-                    let rows = (0..n).map(|i| RawEntry {
-                        ts: i as i64 / 3,
-                        msg: format!("{{\"id\":\"{}\",\"n\":{}}}", if i % 37 == 5 { "zebra" } else { words[(i + k) % words.len()] }, i + 1000 * k).into_bytes(),
-                        actor: b"a".to_vec(),
-                        repo: b"r".to_vec(),
-                        org: Vec::new(),
-                    });
-                    (format!("T{k}"), rows.collect())
-                })
-                .collect();
-            let ts_of: HashMap<Vec<u8>, i64> = streams.values().flatten().map(|r| (r.msg.clone(), r.ts)).collect();
-            let dir = std::env::temp_dir();
-            for k in [None, Some(0), Some(term_index::OFFSETS_K)] {
-                let indexed = k.is_some();
-                let (obj, ..) = encode_spooled_object(spool_rows(&mut streams.clone()), Vec::new(), "", true,
-                    k.map(|k| (dir.as_path(), None, None, k)), RowOrder::Time, &FieldHints::default(), 1, &LineOpts::default()).unwrap();
-                let path = dir.join(format!("tslog-terms-{}-{block_bytes}-{k:?}.tslog", std::process::id()));
-                fs::write(&path, &obj).unwrap();
-                let blocks = TslogObject::open(&obj, &mut BlockDecoder::new()).unwrap().entries.len();
-                assert!(blocks > 4, "{blocks} blocks");
-                // Readers that skip routing skip the term index too.
-                let meta = crate::text::store_view::meta_bounds(&obj, obj.len()).unwrap().unwrap().1;
-                let secs = super::super::parse_section_directory(&obj[..obj.len() - 12], obj.len()).unwrap();
-                let terms = secs.iter().find(|s| s.kind == term_index::SECTION);
-                assert_eq!(indexed, terms.is_some_and(|t| t.off + t.len == meta));
-                assert_eq!(indexed, term_index::open_section(&path).unwrap().is_some());
-                if k > Some(0) {
-                    let listed = |w: &[u8]| term_index::word_blocks(&path, w).unwrap().unwrap().iter().map(|h| h.rows.is_some()).collect::<Vec<_>>();
-                    assert!(listed(b"zebra").iter().all(|&l| l));
-                    assert_eq!(listed(b"fix").iter().any(|&l| !l), block_bytes > 64);
-                }
-                let objs = [ObjMeta { path: path.clone(), key: String::new(), level: "1d".into(), min_t: 0, max_t: n as i64 / 3,
-                    size: obj.len() as u64, bloom: Vec::new(), routing: Vec::new() }];
-                for needle in [&b"clickhouse"[..], b"fix", b"the", b"kubernetes", b"zebra", b"absent", b"ab12cd34ef56ab78cd90", b"1001", b"click-house"] {
-                    let mut hits: Vec<i64> = ts_of.iter().filter(|(m, _)| super::super::contains_word_bytes(m, needle)).map(|p| *p.1).collect();
-                    hits.sort_unstable_by(|a, b| b.cmp(a));
-                    let name = String::from_utf8_lossy(needle);
-                    assert_eq!(run_q4_q5_scan(&objs, needle, true, true).unwrap().0, hits.len() as u64, "{name}");
-                    let counted = term_index::count_word([path.as_path()], needle).unwrap().map(|c| c.0);
-                    let answers = indexed && term_index::answers(needle);
-                    assert_eq!(counted, answers.then_some(hits.len() as u64), "{name} indexed={indexed}");
-                    for limit in [0, 1, 4, 7, 20] {
-                        let (rows, ..) = run_q4n_newest(&objs, needle, limit, false).unwrap();
-                        assert_eq!(rows, run_q4n_newest(&objs, needle, limit, true).unwrap().0, "{name} {limit}");
-                        let ts: Vec<i64> = rows.iter().map(|r| ts_of[r]).collect();
-                        assert_eq!(ts, hits[..limit.min(hits.len())], "{name} {limit}");
-                    }
-                }
-                fs::remove_file(path).unwrap();
-            }
-        }
-    }
+    fn ordered_word_search_checks_index_hits_and_scans_unknown_sections() {
+        use crate::logs::{Direction, LogQuery, LogsStore};
+        use crate::storage::{EngineConfig, MemBucket};
 
-    #[test]
-    fn q4n_survives_a_colliding_absent_word_and_a_newer_section() {
-        use super::super::{contains_word_bytes, run_q4n_newest, term_index};
+        // Digits with an underscore take the term-index path for a case-insensitive word.
         let _blocks = super::super::ingest_raw::test_block_bytes(64);
-        term_index::TEST_FP_BITS.with(|c| c.set(10));
-        let words: Vec<String> = (0..120).map(|i| format!("word{}", "abcdefghij".chars().nth(i % 10).unwrap().to_string().repeat(i / 10 + 1))).collect();
-        let mut streams: BTreeMap<String, Vec<RawEntry>> = BTreeMap::new();
-        streams.insert("T".into(), (0..240).map(|i| RawEntry {
-            ts: i as i64,
-            msg: format!("{{\"id\":\"{}\",\"n\":{}}}", words[i % words.len()], i).into_bytes(),
-            actor: b"a".to_vec(),
-            repo: b"r".to_vec(),
-            org: Vec::new(),
-        }).collect());
+        let entries = (0..240).map(|i| id_num_row(i, &format!("0_{}", i % 120), i)).collect();
+        let mut streams = BTreeMap::from([("T".into(), entries)]);
         let dir = std::env::temp_dir();
-        let (obj, ..) = encode_spooled_object(spool_rows(&mut streams), Vec::new(), "", true,
-            Some((dir.as_path(), None, None, term_index::OFFSETS_K)), RowOrder::Time, &FieldHints::default(), 1, &LineOpts::default()).unwrap();
-        term_index::TEST_FP_BITS.with(|c| c.set(term_index::DEFAULT_FP_BITS));
-        let path = dir.join(format!("tslog-collide-{}.tslog", std::process::id()));
-        fs::write(&path, &obj).unwrap();
-        let absent = (0..100_000).map(|i| format!("ghost{}", "klmnopqrst".chars().cycle().skip(i % 10).take(i / 10 % 7 + 1).collect::<String>() + &"u".repeat(i / 70)))
-            .find(|w| !streams["T"].iter().any(|r| contains_word_bytes(&r.msg, w.as_bytes()))
-                && term_index::word_blocks(&path, w.as_bytes()).unwrap().is_some_and(|b| b.iter().any(|h| h.rows.is_some())))
-            .expect("a colliding absent word");
-        let objs = [ObjMeta { path: path.clone(), key: String::new(), level: "1d".into(), min_t: 0, max_t: 240,
-            size: obj.len() as u64, bloom: Vec::new(), routing: Vec::new() }];
-        assert!(run_q4n_newest(&objs, absent.as_bytes(), 5, false).unwrap().0.is_empty(), "{absent}");
-        // A section version this reader doesn't know reads as no section: both queries scan.
-        let mut newer = obj.clone();
-        let tail = newer.len() - 12;
-        let dir_len = u32::from_le_bytes(newer[tail - 4..tail].try_into().unwrap()) as usize;
-        let d0 = tail - 4 - dir_len;
-        let i = (0..(dir_len - 3) / 21).find(|i| newer[d0 + 3 + i * 21..][..2] == term_index::SECTION.to_le_bytes()).unwrap();
-        newer[d0 + 3 + i * 21 + 2..][..2].copy_from_slice(&99u16.to_le_bytes());
-        fs::write(&path, &newer).unwrap();
-        assert!(term_index::open_section(&path).unwrap().is_none());
-        assert_eq!(term_index::count_word([path.as_path()], words[3].as_bytes()).unwrap(), None);
-        assert_eq!(run_q4n_newest(&objs, words[3].as_bytes(), 1, false).unwrap().0, run_q4n_newest(&objs, words[3].as_bytes(), 1, true).unwrap().0);
-        fs::remove_file(path).unwrap();
+        let mut obj = term_index::TEST_FP_BITS.with(|bits| {
+            let saved = bits.replace(10);
+            let result = encode_spooled_object(spool_rows(&mut streams), Vec::new(), "", true,
+                Some((dir.as_path(), None, None, term_index::OFFSETS_K)), RowOrder::Time,
+                &FieldHints::default(), 1, &LineOpts::default());
+            bits.set(saved);
+            result.unwrap().0
+        });
+        let tail = obj.len() - 12;
+        let sections = parse_section_directory(&obj[..tail], obj.len()).unwrap();
+        let (i, section) = sections.iter().enumerate().find(|(_, s)| s.kind == term_index::SECTION).unwrap();
+        let side = &obj[section.off..section.off + section.len];
+        let absent = (0..10_000).map(|i| format!("9_{i}"))
+            .find(|word| term_index::word_blocks_in(side, word.as_bytes()).unwrap().unwrap().iter().any(|b| b.rows.is_some()))
+            .expect("expected a fingerprint collision with a row-offset posting");
+
+        let store = LogsStore::new(MemBucket::new(), EngineConfig::default(), 1 << 20);
+        let newest = |tenant, word: &str| {
+            let query = LogQuery { line_words: vec![word.to_string()], ..Default::default() };
+            let (rows, _) = store.query_ordered(tenant, &query, Direction::Backward, 1, &mut |_, _| true).unwrap();
+            rows.first().map(|(_, e)| e.t)
+        };
+        store.engine().write_object("indexed", "1d", &obj, 0, 239).unwrap();
+        assert_eq!(newest("indexed", &absent), None);
+        assert_eq!(newest("indexed", "0_3"), Some(123));
+
+        let dir_len = u32::from_le_bytes(obj[tail - 4..tail].try_into().unwrap()) as usize;
+        let version = tail - 4 - dir_len + 3 + i * 21 + 2;
+        obj[version..version + 2].copy_from_slice(&(term_index::SECTION_VERSION + 1).to_le_bytes());
+        store.engine().write_object("newer", "1d", &obj, 0, 239).unwrap();
+        assert_eq!(newest("newer", "0_3"), Some(123));
     }
 
     #[test]
@@ -319,24 +127,11 @@ use super::super::*;
         let mut streams: BTreeMap<String, Vec<RawEntry>> =
             (0..6).map(|k| (format!("T{k}"), stream(k))).collect();
         let msgs: Vec<Vec<u8>> = streams.values().flatten().map(|r| r.msg.clone()).collect();
-        let (obj, _, min_t, max_t, bloom, routing) =
-            encode_tslog_object(&mut streams, "", false, RowOrder::Time, 1)
-                .unwrap();
-        let tslog = TslogObject::open(&obj, &mut BlockDecoder::new()).unwrap();
+        let (obj, ..) = encode_tslog_object(&mut streams, "", false, RowOrder::Time, 1).unwrap();
+        let mut zdec = BlockDecoder::new();
+        let tslog = TslogObject::open(&obj, &mut zdec).unwrap();
         assert_eq!(tslog.entries[0].col_ranges["_msg"].mode, COL_ZLINE);
         assert!(tslog.entries.len() >= 2);
-        let path = std::env::temp_dir().join(format!("tslog-leaf-{}.tslog", std::process::id()));
-        fs::write(&path, &obj).unwrap();
-        let objs = [ObjMeta {
-            path: path.clone(),
-            key: String::new(),
-            level: "1d".into(),
-            min_t,
-            max_t,
-            size: obj.len() as u64,
-            bloom,
-            routing,
-        }];
         let needles: &[&[u8]] = &[
             b"ab12", b"cd34", b"ab1", b"12ab", b"AB12", b"0000", b"1396", b"22677329", b"139",
             b"-", b"-5", b"8", b":\"4d", b"d\":\"4dff", b"226\",\"n\":1396", b"\",\"n\":", b"\",\"",
@@ -355,14 +150,13 @@ use super::super::*;
                         }
                     })
                     .count() as u64;
-                let name = String::from_utf8_lossy(needle);
-                let full = run_q4_q5_scan(&objs, needle, word_mode, false).unwrap().0;
-                assert_eq!(full, want, "full {name} word={word_mode}");
-                let leaf = run_q4_q5_scan(&objs, needle, word_mode, true).unwrap().0;
-                assert_eq!(leaf, want, "leaf {name} word={word_mode}");
+                let mut scratch = Vec::new();
+                let found: u64 = (0..tslog.entries.len()).map(|b| {
+                    block_needle_rows(&tslog, b, needle, word_mode, false, &mut zdec, &mut scratch).unwrap().len() as u64
+                }).sum();
+                assert_eq!(found, want, "needle={needle:?} word={word_mode}");
             }
         }
-        fs::remove_file(path).unwrap();
     }
 
     fn multi_block_rows() -> Vec<RawEntry> {
@@ -376,81 +170,37 @@ use super::super::*;
             .collect()
     }
 
-    fn encode_multi_block(order: RowOrder) -> (Vec<(i64, i64, Vec<i64>)>, ObjMeta, Vec<u8>) {
+    #[test]
+    fn time_range_reads_respect_block_bounds_in_each_row_order() {
+        use crate::logs::{LogQuery, LogsStore};
+        use crate::storage::{EngineConfig, MemBucket};
+
         let _block_bytes = super::super::ingest_raw::test_block_bytes(64 << 10);
-        let mut streams = BTreeMap::from([("T".to_string(), multi_block_rows())]);
-        let (obj, _, min_t, max_t, bloom, routing) =
-            encode_tslog_object(&mut streams, "", true, order, 1).unwrap();
-        let mut zdec = BlockDecoder::new();
-        let tslog = TslogObject::open(&obj, &mut zdec).unwrap();
-        let mut scratch = Vec::new();
-        let blocks = tslog
-            .entries
-            .iter()
-            .map(|e| {
+        let rows = multi_block_rows();
+        let mut expected: Vec<_> = rows.iter().filter(|r| (100..=160).contains(&r.ts))
+            .map(|r| (r.ts, r.msg.clone())).collect();
+        expected.sort();
+        for order in [RowOrder::Time, RowOrder::Field("repo".into()), RowOrder::BucketField("repo".into(), 100)] {
+            let mut streams = BTreeMap::from([("T".to_string(), rows.clone())]);
+            let (obj, _, min_t, max_t, ..) = encode_tslog_object(&mut streams, "", true, order, 1).unwrap();
+            let mut zdec = BlockDecoder::new();
+            let tslog = TslogObject::open(&obj, &mut zdec).unwrap();
+            assert!(tslog.entries.len() > 1);
+            for e in &tslog.entries {
+                let mut scratch = Vec::new();
                 let raw = tslog.read_range(e.ts_range.0, e.ts_range.1, &mut scratch);
-                (e.min_t, e.max_t, decode_timestamps(raw, e.count, &mut zdec).unwrap())
-            })
-            .collect();
-        let meta = ObjMeta {
-            path: std::path::PathBuf::new(),
-            key: String::new(),
-            level: "1d".into(),
-            min_t,
-            max_t,
-            size: obj.len() as u64,
-            bloom,
-            routing,
-        };
-        (blocks, meta, obj)
-    }
+                let ts = decode_timestamps(raw, e.count, &mut zdec).unwrap();
+                assert_eq!((e.min_t, e.max_t), (*ts.iter().min().unwrap(), *ts.iter().max().unwrap()));
+            }
 
-    fn assert_true_bounds(blocks: &[(i64, i64, Vec<i64>)]) {
-        for (min_t, max_t, ts) in blocks {
-            assert_eq!((*min_t, *max_t), (*ts.iter().min().unwrap(), *ts.iter().max().unwrap()));
+            let store = LogsStore::new(MemBucket::new(), EngineConfig::default(), 1 << 20);
+            store.engine().write_object("t", "1d", &obj, min_t, max_t).unwrap();
+            let query = LogQuery { min_t: 100, max_t: 160, ..Default::default() };
+            let mut found: Vec<_> = store.query("t", &query).unwrap().into_iter().flat_map(|s| s.entries)
+                .map(|e| (e.t, e.line.into_bytes())).collect();
+            found.sort();
+            assert_eq!(found, expected);
         }
-    }
-
-    fn check_time_range(order: RowOrder) {
-        let (lo, hi) = (95, 165); // ts 100..=160 of 0, 10, .. 190: 7 rows
-        let want_bytes: u64 = multi_block_rows()
-            .iter()
-            .filter(|r| r.ts >= lo && r.ts < hi)
-            .map(|r| r.msg.len() as u64)
-            .sum();
-        let (blocks, mut meta, obj) = encode_multi_block(order.clone());
-        assert_true_bounds(&blocks);
-        let path =
-            std::env::temp_dir().join(format!("tslog-q8-{}-{:?}.tslog", std::process::id(), order));
-        fs::write(&path, &obj).unwrap();
-        meta.path = path.clone();
-        let objs = [meta];
-        let r = run_q8_time_range(&objs, lo, hi, true).unwrap();
-        assert_eq!((r.rows, r.bytes), (7, want_bytes), "{order:?}");
-        let r = run_q8_time_range(&objs, lo, hi, false).unwrap();
-        assert_eq!((r.rows, r.bytes), (7, 0), "{order:?}");
-        // Wholly inside: the index alone gives the count, no timestamps read.
-        let r = run_q8_time_range(&objs, 0, 1000, false).unwrap();
-        assert_eq!((r.rows, r.ts_blocks), (20, 0), "{order:?}");
-        // Past the data: nothing touched.
-        let r = run_q8_time_range(&objs, 1000, 2000, true).unwrap();
-        assert_eq!((r.rows, r.ts_blocks, r.inside_blocks), (0, 0, 0), "{order:?}");
-        fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn time_range_query_on_time_order() {
-        check_time_range(RowOrder::Time);
-    }
-
-    #[test]
-    fn time_range_query_on_repo_order() {
-        check_time_range(RowOrder::Field("repo".into()));
-    }
-
-    #[test]
-    fn time_range_query_on_bucket_repo_order() {
-        check_time_range(RowOrder::BucketField("repo".into(), 100));
     }
 
     /// Rows of several shapes over two streams: fields the line holds at a path, fields it does
@@ -492,24 +242,12 @@ use super::super::*;
 
     #[test]
     fn lines_in_zform_answer_as_stored_columns_do() {
-        use super::super::{columns::{COL_LINE_REF, COL_ZLINE, decode_block_rows}, lines::LineOpts, run_q4n_newest, term_index};
+        use super::super::columns::{COL_LINE_REF, COL_ZLINE, decode_block_rows};
+
         let _blocks = super::super::ingest_raw::test_block_bytes(24 << 10);
-        let dir = std::env::temp_dir();
-        let encode = |raw: bool, name: &str| {
-            let mut rows = spool_rows(&mut line_rows());
-            let obj = if raw {
-                encode_raw_object(&mut rows, &mut BlockEncoder::new(1), true, true).unwrap().unwrap().data
-            } else {
-                encode_spooled_object(rows, Vec::new(), "", true,
-                    Some((dir.as_path(), None, None, term_index::OFFSETS_K)), RowOrder::Time, &FieldHints::default(), 1, &LineOpts::default()).unwrap().0
-            };
-            let path = dir.join(format!("tslog-lines-{}-{name}.tslog", std::process::id()));
-            fs::write(&path, &obj).unwrap();
-            let meta = ObjMeta { path, key: String::new(), level: "1d".into(), min_t: 0, max_t: 80, size: obj.len() as u64, bloom: Vec::new(), routing: Vec::new() };
-            (obj, [meta])
-        };
-        let (stored, stored_objs) = encode(true, "raw");
-        let (lined, lined_objs) = encode(false, "zform");
+        let mut rows = spool_rows(&mut line_rows());
+        let stored = encode_raw_object(&mut rows, &mut BlockEncoder::new(1), true, true).unwrap().unwrap().data;
+        let (lined, ..) = encode_tslog_object(&mut line_rows(), "", true, RowOrder::Time, 1).unwrap();
 
         let mut zdec = BlockDecoder::new();
         let mut a = TslogObject::open(&stored, &mut zdec).unwrap();
@@ -529,37 +267,6 @@ use super::super::*;
                     "block {blk}"
                 );
             }
-        }
-
-        let both = |name: &str, q: &dyn Fn(&[ObjMeta]) -> String| assert_eq!(q(&stored_objs), q(&lined_objs), "{name}");
-        for threads in [1, 4] {
-            QUERY_THREADS.store(threads, Relaxed);
-            for repo in [&b"org1/repo1"[..], "caf\u{e9}/\"q\"".as_bytes(), b"absent"] {
-                both("q6", &|o| format!("{:?}", run_q6_repo_fetch(o, repo).unwrap()));
-                both("q1", &|o| format!("{:?}", run_q1_term(o, "repo", repo).unwrap()));
-            }
-            both("q1 actor", &|o| format!("{:?}", run_q1_term(o, "actor", b"someone-else").unwrap()));
-            for needle in [&b"clickhouse"[..], b"fix", b"plain", b"user3", b"absent", b"1017"] {
-                for (word, leaf) in [(true, true), (false, true), (false, false)] {
-                    both("q4/q5", &|o| format!("{:?}", run_q4_q5_scan(o, needle, word, leaf).unwrap().0));
-                }
-                for limit in [1, 7, 20] {
-                    for brute in [false, true] {
-                        both("q4n", &|o| format!("{:?}", run_q4n_newest(o, needle, limit, brute).unwrap().0));
-                    }
-                }
-            }
-            both("q7", &|o| format!("{:?}", run_q7_pr_languages(o, "$.payload.pull_request.base.repo.language").unwrap()));
-            both("q8", &|o| {
-                let r = run_q8_time_range(o, 10, 40, true).unwrap();
-                format!("{:?}", (r.rows, r.bytes))
-            });
-            both("hourly bytes", &|o| format!("{:?}", run_q1_hourly_bytes(o).unwrap()));
-            both("full decode", &|o| format!("{:?}", run_full_decode(o).unwrap()));
-        }
-        QUERY_THREADS.store(8, Relaxed);
-        for o in [stored_objs, lined_objs] {
-            fs::remove_file(&o[0].path).unwrap();
         }
     }
 
@@ -619,7 +326,7 @@ use super::super::*;
         let objects: Vec<_> = [raw, compressed].into_iter().enumerate().map(|(i, data)| {
             let path = std::env::temp_dir().join(format!("tsdb-ranking-{}-{i}.tslog", std::process::id()));
             fs::write(&path, &data).unwrap();
-            ObjMeta { path, key: String::new(), level: "1d".into(), min_t: 0, max_t: 24, size: data.len() as u64, bloom: Vec::new(), routing: Vec::new() }
+            ObjMeta { path, key: String::new(), size: data.len() as u64 }
         }).collect();
         let answers = |object: &ObjMeta| {
             let objs = std::slice::from_ref(object);

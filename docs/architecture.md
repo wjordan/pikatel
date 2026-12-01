@@ -26,7 +26,7 @@ Compression belongs to zform.
 | `crates/resource-budget` | hierarchical reservations, tracked buffers, spill files, bounded cache and concurrent miss coordination | default database limits, CLI flags, per-query policy |
 | `crates/telemetry-digest` | streaming SHA-256, HMAC-SHA256 and hexadecimal encoding | object-store clients and signing policy |
 | `src/resources.rs`, `resource_runtime.rs` | database budget tree and query lifetime accounting | generic allocation and cache implementation |
-| `src/text` | ingestion adapters, tenant-profile lifecycle, compaction publication, offline queries and legacy search/serving adapters | codec implementation |
+| `src/text` | ingestion adapters, tenant profiles, compaction, offline search and vector namespaces | codec implementation |
 | `src/metrics/encoder.rs`, `index.rs` | TSM2 object assembly, histogram families, shared clocks, descriptors and postings | scalar payload codec implementation |
 | `src/storage.rs` | bucket adapters, [object lifecycle](storage.md), manifests, maintenance and WAL | text training or metric payload selection |
 
@@ -54,8 +54,8 @@ Logs and traces share bounded WAL row batches; recovery does not use database ob
 The crate separates object framing (`format`, `wire`, `object`), object assembly
 (`ingest_raw`, `object_write`), indexes, and selective reads (`lines`, `projection`, `scan`).
 Stored fields, timestamps, message payloads and peer-column references use zform.
-The core crate’s `access` owns decoding concurrency and read-ahead helpers. `training_policy` owns drift
-evidence; the default remains 32 tried rows and a residual share above 5%.
+`access` handles read-ahead for memory-mapped line data. `training_policy` tracks drift
+evidence using a default of 32 tried rows and a residual share above 5%.
 
 Engine adapters supply storage and policy. `src/text/rows.rs` owns store targets and row
 publication; `profile_store.rs` owns tenant profiles; `compaction.rs` owns publication of
@@ -63,9 +63,9 @@ compacted objects. Database CLI dispatch and multi-object query orchestration re
 The term-index library builds one index file; its engine adapter discovers stores and
 handles command-line output.
 
-The normal binary dispatches database and profile commands. The library's
-`text::run_native_cli` in `src/text/cli.rs` dispatches fixture queries, offline
-search/index commands, and vector benchmarks.
+The binary dispatches database and profile commands. The library's
+`text::run_native_cli` in `src/text/cli.rs` also provides offline ingestion,
+compaction, index building and ranked search over object files.
 
 Ranking sidecars are database vocabulary/row indexes, compressed by zform. The engine
 retains mappings with `Arc` and publishes replacements by rename, so active readers

@@ -1,7 +1,5 @@
 use super::platform::{memmem};
 use super::wire::{read_uvarint};
-use std::path::{Path};
-use std::fs;
 
 // ---- Fast Byte Search & Word Matching ---------------------------------------
 
@@ -320,13 +318,6 @@ pub(super) fn bloom_may_contain_max(blob: &[u8], h: u64, max_bits: u64) -> bool 
     true
 }
 
-pub fn bloom_has(blob: &[u8], name: &[u8], value: &[u8]) -> bool {
-    if blob.is_empty() {
-        return true;
-    }
-    bloom_may_contain_max(blob, token_hash(name, value), 1 << 23)
-}
-
 pub fn bloom_may_contain(blob: &[u8], h: u64) -> bool {
     if blob.is_empty() {
         return true;
@@ -396,62 +387,4 @@ pub(super) fn routing_mix(mut h: u64) -> u64 {
 
 pub(super) fn field_routing_hash(name: &[u8], value: &[u8]) -> u64 {
     routing_mix(token_hash(name, value) ^ 0x6669_656c_6476_3100)
-}
-
-pub fn routing_may_contain_file(
-    path: &Path,
-    hint: &[u8],
-    name: &[u8],
-    value: &[u8],
-) -> Result<bool, String> {
-    if value.is_empty() || name == b"_msg" || hint.len() != 40 || &hint[0..8] != b"TSLFR001" {
-        return Ok(true);
-    }
-    let hashes = u32::from_le_bytes(hint[32..36].try_into().unwrap());
-    let crc = u32::from_le_bytes(hint[36..40].try_into().unwrap());
-    if hashes != 7 || crc32_ieee(&hint[0..36]) != crc {
-        return Ok(true);
-    }
-    let off = u64::from_le_bytes(hint[8..16].try_into().unwrap());
-    let pages = u32::from_le_bytes(hint[16..20].try_into().unwrap()) as usize;
-    let page_bytes = u32::from_le_bytes(hint[20..24].try_into().unwrap()) as usize;
-    let total = u64::from_le_bytes(hint[24..32].try_into().unwrap()) as usize;
-    if pages == 0
-        || pages > 256
-        || (pages & (pages - 1)) != 0
-        || page_bytes < 64
-        || page_bytes > 8192
-        || (page_bytes & (page_bytes - 1)) != 0
-    {
-        return Ok(true);
-    }
-    let expected = pages * (page_bytes + 4) + 40;
-    if total != expected {
-        return Ok(true);
-    }
-    let h = field_routing_hash(name, value);
-    let page_idx = (h as usize) & (pages - 1);
-    let page_size = page_bytes + 4;
-    let page_off = off + (page_idx * page_size) as u64;
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut page = vec![0u8; page_size];
-    if f.seek(SeekFrom::Start(page_off)).is_err() || f.read_exact(&mut page).is_err() {
-        return Ok(true);
-    }
-    let page_crc = u32::from_le_bytes(page[page_bytes..page_size].try_into().unwrap());
-    if crc32_ieee(&page[..page_bytes]) != page_crc {
-        return Ok(true);
-    }
-    let mut position = routing_mix(h ^ 0x7061_6765_6269_7473);
-    let step = routing_mix(h ^ 0x626c_6f6f_6d73_7465) | 1;
-    let mask = (page_bytes * 8 - 1) as u64;
-    for _ in 0..7 {
-        let bit = (position & mask) as usize;
-        if (page[bit >> 3] & (1 << (bit & 7))) == 0 {
-            return Ok(false);
-        }
-        position = position.wrapping_add(step);
-    }
-    Ok(true)
 }

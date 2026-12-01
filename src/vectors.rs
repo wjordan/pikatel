@@ -17,12 +17,56 @@ use std::sync::{Arc, Mutex};
 pub const DEFAULT_TENANT: &str = "default";
 pub const DEFAULT_MAX_RESIDENT_NAMESPACES: usize = 256;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct VectorSearchHit {
     pub id: String,
+    #[serde(rename = "dist_score")]
     pub score: f32,
     pub text: String,
     pub attributes: HashMap<String, String>,
+}
+
+pub(crate) enum VectorRank<'a> {
+    Ann(&'a [f32], usize),
+    Bm25(&'a str),
+    FilterOnly,
+}
+
+impl ByovNamespaceStore {
+    pub(crate) fn query_hits(
+        &self,
+        rank: VectorRank<'_>,
+        top_k: usize,
+        filter: Option<&VectorFilter>,
+    ) -> Result<Vec<VectorSearchHit>, String> {
+        let rows = match rank {
+            VectorRank::Ann(v, probes) => {
+                if !self.ids.is_empty() && v.len() != self.dim {
+                    return Err(format!(
+                        "search vector has {} dimensions, namespace expects {}", v.len(), self.dim
+                    ));
+                }
+                self.query_ann(v, top_k, probes.max(1), filter)
+            }
+            VectorRank::Bm25(q) => self.query_bm25(q, top_k, filter),
+            VectorRank::FilterOnly => (0..self.ids.len())
+                .filter(|&i| {
+                    !self.tombstones.is_tombstoned(0, 0, i as u32)
+                        && filter.is_none_or(|p| {
+                            crate::text::eval_pred_on_byov_row(p, &self.ids[i], &self.texts[i], &self.attrs[i])
+                        })
+                })
+                .take(top_k)
+                .map(|i| (i, 1.0))
+                .collect(),
+        };
+        Ok(rows.into_iter().map(|(i, score)| VectorSearchHit {
+            id: self.ids[i].clone(),
+            text: self.texts[i].clone(),
+            attributes: self.attrs[i].clone(),
+            score,
+        }).collect())
+    }
 }
 
 struct ResidentNamespaceEntry {
@@ -334,20 +378,7 @@ impl VectorStore {
         nprobe: usize,
         filter: Option<&VectorFilter>,
     ) -> Result<Vec<VectorSearchHit>, String> {
-        let ns_arc =
-            self.get_or_create_tenant_namespace(tenant, namespace, query_vec.len().max(4))?;
-        let ns = ns_arc.lock().unwrap();
-        let raw_hits = ns.query_ann(query_vec, top_k, nprobe.max(1), filter);
-        let mut out = Vec::with_capacity(raw_hits.len());
-        for (row_idx, score) in raw_hits {
-            out.push(VectorSearchHit {
-                id: ns.ids[row_idx].clone(),
-                score,
-                text: ns.texts[row_idx].clone(),
-                attributes: ns.attrs[row_idx].clone(),
-            });
-        }
-        Ok(out)
+        self.query_for_tenant(tenant, namespace, VectorRank::Ann(query_vec, nprobe), top_k, filter)
     }
 
     pub fn query_bm25_for_tenant(
@@ -358,19 +389,23 @@ impl VectorStore {
         top_k: usize,
         filter: Option<&VectorFilter>,
     ) -> Result<Vec<VectorSearchHit>, String> {
-        let ns_arc = self.get_or_create_tenant_namespace(tenant, namespace, 128)?;
-        let ns = ns_arc.lock().unwrap();
-        let raw_hits = ns.query_bm25(query_str, top_k, filter);
-        let mut out = Vec::with_capacity(raw_hits.len());
-        for (row_idx, score) in raw_hits {
-            out.push(VectorSearchHit {
-                id: ns.ids[row_idx].clone(),
-                score,
-                text: ns.texts[row_idx].clone(),
-                attributes: ns.attrs[row_idx].clone(),
-            });
-        }
-        Ok(out)
+        self.query_for_tenant(tenant, namespace, VectorRank::Bm25(query_str), top_k, filter)
+    }
+
+    pub(crate) fn query_for_tenant(
+        &self,
+        tenant: &str,
+        namespace: &str,
+        rank: VectorRank<'_>,
+        top_k: usize,
+        filter: Option<&VectorFilter>,
+    ) -> Result<Vec<VectorSearchHit>, String> {
+        let default_dim = match rank {
+            VectorRank::Ann(v, _) => v.len(),
+            _ => 128,
+        };
+        let handle = self.get_or_create_tenant_namespace(tenant, namespace, default_dim)?;
+        handle.lock().unwrap().query_hits(rank, top_k, filter)
     }
 
     pub fn active_rows(&self, namespace: &str) -> Result<usize, String> {
@@ -514,6 +549,10 @@ impl VectorStore {
         }
         set.into_iter().collect()
     }
+}
+
+pub(crate) fn valid_namespace_component(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 fn sanitize_ident(s: &str) -> String {

@@ -60,10 +60,32 @@ Unstructured HDFS logs (400,000 lines) settle <!--claim hdfs-raw-ratio-->43x<!--
 | ingest traces | `POST /v1/traces` (OTLP/HTTP JSON or protobuf), `POST /v1/traces/ingest` |
 | query | Prometheus `/api/v1/query`, `query_range`, `labels`, `series`; Loki `/loki/api/v1/query_range`, `labels`, `series`, `index/volume`; Tempo `/api/traces/{id}`, `/api/search`, `/api/v2/search/tags`; optional `POST /v1/sql` |
 | batch query | [`POST /api/v1/query_batch`](docs/fleet.md#batch-promql-queries) evaluates up to 64 PromQL expressions at one instant or on one range grid |
-| agent tools | `POST /mcp`: hybrid BM25 + Model2Vec search, trace lookup, PromQL, optional SQL |
+| vector namespaces | `GET /v1/namespaces`, `POST /v1/namespaces/:ns/upsert`, `POST /v1/namespaces/:ns/query` |
+| agent tools | `POST /mcp`: hybrid log search (BM25 and token-hash embeddings), trace lookup, PromQL, optional SQL |
 | operate | `POST /v1/maintain`, `GET /v1/stats`, `GET /api/v1/status/cache`, `GET /healthz` |
 
 Tenant is selected via `X-Scope-OrgID` (default `default`). Set `--auth-token=TOKEN` or `PIKATEL_TOKEN` to require `Authorization: Bearer TOKEN` on every route except `/healthz`.
+
+<details>
+<summary>vector namespace queries</summary>
+
+```sh
+curl -sS localhost:8080/v1/namespaces/runbooks/upsert --json '{
+  "upserts":[{"id":"wal","text":"recover a stuck writer","vector":[0.9,0.1],"attributes":{"service":"logs","priority":2}}]}'
+curl -sS localhost:8080/v1/namespaces/runbooks/query --json '{
+  "rank_by":["text","BM25","stuck writer"],"top_k":5,
+  "filters":["And",[["service","In",["logs","traces"]],["priority","Gte",2]]]}'
+```
+
+Use `["vector","ANN",[0.9,0.1]]` for nearest neighbors. Omit `rank_by` for matching rows in insertion order.
+Each query filters active records before applying `top_k` (default 10) and returns `rows` with `id`, `text`, `attributes` and `dist_score`.
+Higher scores rank first. Filter-only rows score 1. Upserting an existing ID replaces its previous record.
+
+Filters accept `And`, `Or`, `Not`, comparisons (`Eq`, `NotEq`, `Lt`, `Lte`, `Gt`, `Gte`), string membership (`In`), and case-insensitive `Like` / `Glob` patterns (`%` or `*` for any sequence, `_` for one byte).
+`Regex` accepts anchors, `.`, `.*`, `.+` and simple alternatives. Use a JSON number for numeric comparisons.
+Tenant and namespace names accept ASCII letters, digits, underscores and hyphens.
+
+</details>
 
 <details>
 <summary>CLI and optional DataFusion SQL</summary>

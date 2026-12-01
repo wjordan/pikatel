@@ -2,7 +2,7 @@
 // --term-index`): per term a truncated hash fingerprint, the exact row df, a block list and rows per
 // block. No term bytes and no verify step: a fingerprint hit is the answer. So a count for a word
 // absent from the object is wrong, reporting an indexed term's df, with odds of about keys / 2^48
-// per object (1 in 28M at 10M keys); q4n re-tests the rows it returns and is never wrong.
+// per object (1 in 28M at 10M keys). Log queries verify candidate rows against the word.
 //
 // Tokens are maximal runs of WORD_BYTES on the row `emit_row` reconstructs, deduped per row, which
 // is exactly what `contains_word_bytes` matches for an all-word-byte needle. Identifier-like tokens
@@ -18,7 +18,6 @@
 use super::platform::{MmapBytes, BlockDecoder, cpu_seconds, peak_rss_bytes};
 use super::text_search::{is_word_byte, xxh64};
 use super::wire::{read_uvarint};
-use super::format::{parse_section_directory};
 use super::object::{TslogObject};
 use super::columns::{decode_any_column};
 use std::{fs, path::Path, time::Instant};
@@ -635,8 +634,7 @@ impl Ranged for [u8] {
 // behaviour a bucket-backed reader with range GETs would have.
 pub struct FileSrc {
     f: fs::File,
-    base: u64, // where the index starts: 0 for a sidecar, the section offset inside an object
-    len: u64,  // and its length; reads past it are errors
+    len: u64,
     pub ios: AtomicUsize,
     pub bytes: AtomicUsize,
 }
@@ -649,7 +647,7 @@ impl FileSrc {
             posix_fadvise(f.as_raw_fd(), 0, 0, 1);
         }
         let len = f.metadata().map_err(|e| e.to_string())?.len();
-        Ok(Self { f, base: 0, len, ios: AtomicUsize::new(0), bytes: AtomicUsize::new(0) })
+        Ok(Self { f, len, ios: AtomicUsize::new(0), bytes: AtomicUsize::new(0) })
     }
 }
 
@@ -659,7 +657,7 @@ impl Ranged for FileSrc {
             return Err("term index read past its end".into());
         }
         let mut v = vec![0u8; len];
-        self.f.read_exact_at(&mut v, self.base + off).map_err(|e| e.to_string())?;
+        self.f.read_exact_at(&mut v, off).map_err(|e| e.to_string())?;
         self.ios.fetch_add(1, Relaxed);
         self.bytes.fetch_add(len, Relaxed);
         Ok(v)
@@ -1169,87 +1167,28 @@ pub const SECTION_VERSION: u16 = 2;
 // Archive fixture K=2 covers 79% of block entries for +71% index bytes, K=8 93% for +114%.
 pub const OFFSETS_K: u32 = 8;
 
-/// The term-index section of the object at `path` as a ranged source, found with two small reads
-/// of the object's tail; None when the object has none.
-pub fn open_section(path: &Path) -> Result<Option<FileSrc>, String> {
-    let mut src = FileSrc::open(path)?;
-    let size = src.f.metadata().map_err(|e| e.to_string())?.len() as usize;
-    if size < 16 {
-        return Err("object too small".into());
-    }
-    let t = src.read((size - 16) as u64, 16)?;
-    if &t[12..] != b"TSL3" {
-        return Err("bad magic (expected TSL3)".into());
-    }
-    let dir_len = u32::from_le_bytes(t[..4].try_into().unwrap()) as usize;
-    let mut dir = src.read(size.checked_sub(16 + dir_len).ok_or("corrupt section dir")? as u64, dir_len)?;
-    dir.extend_from_slice(&t[..4]);
-    let Some(s) = parse_section_directory(&dir, size)?.into_iter().find(|s| s.kind == SECTION) else {
-        return Ok(None);
-    };
-    // The section is optional, so one this reader doesn't know is as good as none.
-    if s.version > SECTION_VERSION {
-        return Ok(None);
-    }
-    (src.base, src.len) = (s.off as u64, s.len as u64);
-    Ok(Some(src))
-}
-
 /// Whether a term index can answer `word`: one token of word bytes, not an identifier.
 pub fn answers(word: &[u8]) -> bool {
     !word.is_empty() && word.iter().all(|&b| is_word_byte(b)) && !is_identifier(word)
 }
 
-/// Rows and blocks holding `word` across the objects at `paths`, from their term-index sections;
-/// None unless every object has one and none merged the word's fingerprint with another term's.
-pub fn count_word<'p>(paths: impl IntoIterator<Item = &'p Path>, word: &[u8]) -> Result<Option<(u64, u64)>, String> {
-    if !answers(word) {
-        return Ok(None);
-    }
-    let (mut rows, mut blocks) = (0u64, 0u64);
-    for p in paths {
-        let Some(src) = open_section(p)? else { return Ok(None) };
-        match lookup(&src, &read_header(&src)?, word)? {
-            Some(hit) if hit.merged => return Ok(None),
-            Some(hit) => (rows, blocks) = (rows + hit.df, blocks + hit.n_blocks as u64),
-            None => {}
-        }
-    }
-    Ok(Some((rows, blocks)))
-}
-
-/// A block holding a word: its row count and, for sparse blocks, the rows within it.
+/// A candidate block and the matching row offsets when its posting is sparse.
 pub struct BlockHits {
     pub block: usize,
-    pub count: Option<u32>,
     pub rows: Option<Vec<u32>>,
 }
 
-/// The blocks of the object at `path` holding `word` from the object's term index; None when it
-/// has none or can't answer `word`. A merged fingerprint makes the blocks a superset and the counts
-/// upper bounds, so then neither counts nor rows are given.
-pub fn word_blocks(path: &Path, word: &[u8]) -> Result<Option<Vec<BlockHits>>, String> {
-    if !answers(word) {
-        return Ok(None);
-    }
-    match open_section(path)? {
-        Some(src) => word_blocks_in(&src, word),
-        None => Ok(None),
-    }
-}
-
-/// `word_blocks` from a term index read through `src`.
+/// Candidate blocks for a whole word. Merged fingerprints yield a superset of blocks with no row offsets.
 pub fn word_blocks_in<R: Ranged + ?Sized>(src: &R, word: &[u8]) -> Result<Option<Vec<BlockHits>>, String> {
     if !answers(word) {
         return Ok(None);
     }
     let h = read_header(src)?;
     let Some(hit) = lookup(src, &h, word)? else { return Ok(Some(Vec::new())) };
-    let (blocks, counts, rows) = load_blocks(src, &h, &hit, &mut BlockDecoder::new())?;
+    let (blocks, _, rows) = load_blocks(src, &h, &hit, &mut BlockDecoder::new())?;
     let rows = rows.into_iter().chain(std::iter::repeat(None));
-    let hits = blocks.into_iter().zip(counts).zip(rows).map(|((b, c), r)| {
-        let exact = !hit.merged;
-        BlockHits { block: b as usize, count: exact.then_some(c), rows: r.filter(|_| exact) }
+    let hits = blocks.into_iter().zip(rows).map(|(b, r)| {
+        BlockHits { block: b as usize, rows: r.filter(|_| !hit.merged) }
     });
     Ok(Some(hits.collect()))
 }

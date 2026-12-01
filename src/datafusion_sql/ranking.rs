@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     logs::ScoredLogHit,
-    vectors::{CmpOp, VectorFilter, VectorSearchHit, VectorStore},
+    vectors::{CmpOp, VectorFilter, VectorRank, VectorSearchHit, VectorStore, valid_namespace_component},
 };
 use datafusion::{
     arrow::{
@@ -112,13 +112,6 @@ fn vector_query(expr: &Expr) -> DfResult<VectorQuery> {
     Ok(VectorQuery::Ann(floats.values().to_vec()))
 }
 
-fn canonical(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
 impl TableFunctionImpl for SearchFunction {
     fn call_with_args(&self, args: TableFunctionArgs) -> DfResult<Arc<dyn TableProvider>> {
         let args = args.exprs();
@@ -173,8 +166,8 @@ impl TableFunctionImpl for SearchFunction {
                     ));
                 }
                 let ns = text(&args[0])?.to_owned();
-                // The native API also accepts tenant-qualified names and normalizes punctuation.
-                if !canonical(&tenant) || !canonical(&ns) {
+                // A qualified name in the storage API can select a different tenant.
+                if !valid_namespace_component(&tenant) || !valid_namespace_component(&ns) {
                     return Err(invalid(
                         "vector tenant and namespace must use ASCII letters, digits, underscores or hyphens",
                     ));
@@ -195,32 +188,14 @@ impl TableFunctionImpl for SearchFunction {
                     if !store.list_namespaces(&tenant).contains(&ns) {
                         return Err(invalid("unknown vector namespace"));
                     }
-                    let handle = store
-                        .get_or_create_tenant_namespace(&tenant, &ns, 0)
-                        .map_err(DataFusionError::Execution)?;
-                    let ns = handle.lock().unwrap();
-                    let scores = match &query {
-                        VectorQuery::Text(q) => ns.query_bm25(q, k, filter.as_ref()),
-                        VectorQuery::Ann(v) => {
-                            if v.len() != ns.dim {
-                                return Err(invalid(&format!(
-                                    "search vector has {} dimensions, namespace expects {}",
-                                    v.len(),
-                                    ns.dim
-                                )));
-                            }
-                            ns.query_ann(v, k, 8, filter.as_ref())
-                        }
+                    let rank = match &query {
+                        VectorQuery::Text(q) => VectorRank::Bm25(q),
+                        VectorQuery::Ann(v) => VectorRank::Ann(v, 8),
                     };
-                    let hits = scores
-                        .into_iter()
-                        .map(|(i, score)| VectorSearchHit {
-                            id: ns.ids[i].clone(),
-                            text: ns.texts[i].clone(),
-                            attributes: ns.attrs[i].clone(),
-                            score,
-                        })
-                        .collect::<Vec<_>>();
+                    let handle = store.get_or_create_tenant_namespace(&tenant, &ns, 0)
+                        .map_err(DataFusionError::Execution)?;
+                    let hits = handle.lock().unwrap().query_hits(rank, k, filter.as_ref())
+                        .map_err(DataFusionError::Plan)?;
                     Ok(Hits::Vectors(hits.into_iter()))
                 })
             }
