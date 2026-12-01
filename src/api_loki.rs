@@ -1548,6 +1548,8 @@ mod tests {
             ),
             "",
         );
+        // Loki stores these streams in MemBucket. Only the empty vector directory reached disk.
+        std::fs::remove_dir(dir).unwrap();
         db
     }
 

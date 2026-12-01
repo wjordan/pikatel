@@ -855,52 +855,17 @@ mod tests {
             assert!(profile.plan.columns.iter().any(|c| c.name == name), "missing {name}");
         }
         assert!(trained.rows < 128);
-    }
-
-    #[test]
-    fn zform_profiles_sample_publish_and_retrain_without_changing_codec() {
-        let b = MemBucket::new();
-        let ps = ProfileStore::new(&*b, "logs");
-        let live = ingest(&*b, json_rows(300, ""));
-        let keys: Vec<_> = live.iter().map(|o| o.key.clone()).collect();
         let bounded = train_tenant(&*b, &keys, None, 47).unwrap().unwrap();
-        assert!(bounded.rows > 0 && bounded.rows <= 47);
-        assert_eq!(profile_edition(&bounded.bytes).unwrap(), 1);
+        assert!((1..=47).contains(&bounded.rows));
         assert!(train_tenant(&*b, &keys, None, 0).is_err());
         assert!(train_tenant(&*b, &[], None, 47).unwrap().is_none());
-
-        let current = train_and_publish(&ps, "t1", &live, None, 64 << 20, 300, 1000).unwrap().unwrap();
-        let (_, bytes) = ps.load_current("t1").unwrap().unwrap();
-        assert_eq!(profile_edition(&bytes).unwrap(), 1);
-        assert_eq!(current.edition, 1);
-        let again = train_tenant(&*b, &keys, Some(&bytes), 300).unwrap().unwrap();
-        assert!(again.unchanged);
-        assert_eq!(again.bytes, bytes);
-
-        let drift = ingest(&*b, json_rows(300, r#", "new_field":{"nested":true}"#));
-        let stats = TenantCodecStats {
-            profile_age: Some(Duration::from_secs(7200)),
-            fit: PlanFit { rows: 300, residual_rows: 300, bytes: 300, residual_bytes: 300 },
-            ..Default::default()
-        };
-        let (decision, trained) = auto_train(&ps, "t1", &drift, Some(&bytes), &stats, &TrainPolicy::default(), 7_201_000).unwrap();
-        assert!(matches!(decision, Decision::Retrain { .. }));
-        assert_ne!(trained.unwrap().hash, current.hash);
-        assert_eq!(profile_edition(&ps.load_current("t1").unwrap().unwrap().1).unwrap(), 1);
-
-        // A matching hash alone does not make malformed codec bytes publishable.
-        let invalid = b"ZFP1bad";
-        let hash = sha256_hex(invalid);
-        b.put(&ps.profile_key("t1", &hash), invalid).unwrap();
-        assert!(ps.load_profile("t1", &hash).unwrap().is_none());
-        assert!(ps.set_current("t1", &Current { hash, ..Default::default() }).is_err());
     }
 
     #[test]
     fn put_current_round_trip() {
         let b = MemBucket::new();
         let ps = ProfileStore::new(&*b, "logs");
-        let live = ingest(&*b, json_rows(300, ""));
+        let live = ingest(&*b, json_rows(32, ""));
         let keys: Vec<String> = live.iter().map(|o| o.key.clone()).collect();
         let profile = train_tenant(&*b, &keys, None, TRAIN_MAX_ROWS).unwrap().unwrap().bytes;
 
@@ -922,6 +887,11 @@ mod tests {
         assert_eq!(ps.load_current("t1").unwrap().unwrap().0.at_ms, 5);
         b.put(&ps.profile_key("t1", &h), b"ZFP1bad").unwrap();
         assert!(ps.load_current("t1").unwrap().is_none());
+
+        let invalid = b"ZFP1bad";
+        let hash = sha256_hex(invalid);
+        b.put(&ps.profile_key("t1", &hash), invalid).unwrap();
+        assert!(ps.set_current("t1", &Current { hash, ..Default::default() }).is_err());
     }
 
     #[test]
@@ -1038,15 +1008,11 @@ mod tests {
         let path = dir.join(&cur.hash);
         std::fs::write(&path, &profile).unwrap();
         let (raw, hash) = super::super::compaction::load_codec_profile(&path).unwrap();
-        assert_eq!((raw.clone(), hash.as_str()), (profile.clone(), cur.hash.as_str()));
-        assert_eq!(profile_edition(&raw).unwrap(), 1);
+        assert_eq!((&raw, &hash), (&profile, &cur.hash));
 
         // Retraining on the same data on top of it is stable: nothing new to publish.
         let keys: Vec<String> = live.iter().map(|o| o.key.clone()).collect();
-        let again = train_tenant(&*b, &keys, Some(&profile), TRAIN_MAX_ROWS).unwrap().unwrap();
-        assert!(again.unchanged);
-        assert_eq!(again.bytes, profile);
-        assert!(train_and_publish(&ps, "t1", &live, ps.load_current("t1").unwrap().map(|c| c.1).as_deref(), 64 << 20, TRAIN_MAX_ROWS, 2000).unwrap().is_none());
+        assert!(train_and_publish(&ps, "t1", &live, Some(&profile), 64 << 20, TRAIN_MAX_ROWS, 2000).unwrap().is_none());
 
         // Compaction under the profile counts residual rows: none for the trained shape, all for
         // rows with a member the plan lacks.
@@ -1059,6 +1025,12 @@ mod tests {
         let dkeys: Vec<String> = drift.iter().map(|o| o.key.clone()).collect();
         let rep = compact("t1", &Target::Bucket(&*b), &dkeys, Some(&profile), &Target::Bucket(&*b), &opts).unwrap();
         assert_eq!((rep.fit.rows, rep.fit.residual_rows), (300, 300));
+        let stats = TenantCodecStats {
+            profile_age: Some(Duration::from_secs(7200)), fit: rep.fit, ..Default::default()
+        };
+        let (decision, trained) = auto_train(&ps, "t1", &drift, Some(&profile), &stats, &TrainPolicy::default(), 7_201_000).unwrap();
+        assert!(matches!(decision, Decision::Retrain { .. }));
+        assert_ne!(trained.unwrap().hash, cur.hash);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

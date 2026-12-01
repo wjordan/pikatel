@@ -1,4 +1,5 @@
 use super::*;
+use super::tests::assert_bits;
 
 fn fixture(clocks: usize, copies: usize) -> Vec<SeriesData> {
     (0..clocks * copies).map(|i| SeriesData {
@@ -17,16 +18,6 @@ fn index(data: &[u8]) -> TsmIndex {
 
 fn entry(idx: &TsmIndex, ord: usize) -> TsmSeriesEntry { idx.reader().entry(ord).unwrap() }
 
-fn assert_bits(actual: &[SeriesData], expected: &[SeriesData]) {
-    assert_eq!(actual.len(), expected.len());
-    for (a,b) in actual.iter().zip(expected) {
-        assert_eq!(a.labels, b.labels);
-        assert_eq!(a.samples.len(), b.samples.len());
-        for (a,b) in a.samples.iter().zip(&b.samples) {
-            assert_eq!((a.t, a.v.to_bits()), (b.t, b.v.to_bits()));
-        }
-    }
-}
 
 #[test]
 fn object_roundtrip_preserves_wide_timestamp_bounds() {

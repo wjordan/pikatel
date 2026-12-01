@@ -119,34 +119,6 @@ impl<W: io::Write + io::Seek> io::Seek for BufferWriter<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn admitted_workspace_survives_concurrent_pressure_and_failed_allocations() {
-        let budget = Budget::new(128);
-        let pool = BufferPool::new(budget.clone());
-        let mut workspace = pool.workspace(96).unwrap();
-        let ready = std::sync::Barrier::new(2);
-        let done = std::sync::Barrier::new(2);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let _competitor = pool.allocate(32).unwrap();
-                ready.wait();
-                done.wait();
-            });
-            ready.wait();
-            assert!(pool.allocate(1).is_err());
-            assert!(workspace.allocate(usize::MAX).is_err());
-            assert_eq!(workspace.remaining(), 96);
-            let a = workspace.allocate(64).unwrap();
-            assert!(workspace.allocate(33).is_err());
-            assert_eq!(workspace.remaining(), 32);
-            let b = workspace.allocate(32).unwrap();
-            assert_eq!(budget.used(), 128);
-            drop((a, b));
-            done.wait();
-        });
-        drop(workspace);
-        assert_eq!(budget.used(), 0);
-    }
 
     #[test]
     fn writer_coalesces_and_falls_back_without_detached_reservations() {

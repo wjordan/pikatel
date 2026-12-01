@@ -184,53 +184,28 @@ fn rejected_admission_never_allocates_requested_payload() {
 }
 
 #[test]
-fn workspace_allocates_after_competitors_fill_the_parent_pool() {
+fn workspace_allocations_keep_their_charge_under_pressure_and_after_drop() {
     let budget = Budget::new(12288);
     let pool = BufferPool::new(budget.clone());
     let mut workspace = pool.workspace(8192).unwrap();
     let competitor = pool.allocate(4096).unwrap();
-    assert_eq!(budget.used(), budget.limit());
-    let stats = measure(|| {
-        let mut input = workspace.allocate(4096).unwrap();
-        let mut output = workspace.allocate(4096).unwrap();
-        input.append(b"record").unwrap();
-        output.append(&input).unwrap();
-        assert_eq!(&*output, b"record");
-        assert_eq!(workspace.remaining(), 0);
-        drop(workspace);
-        assert_eq!(budget.used(), 12288);
-        drop(input);
-        assert_eq!(budget.used(), 8192);
-        drop(output);
-    });
-    assert_eq!(stats.allocations, 2);
-    assert_eq!(stats.peak, 8192);
-    assert_eq!(stats.live, 0);
-    assert_eq!(budget.used(), 4096);
-    drop(competitor);
-    assert_eq!(budget.used(), 0);
-}
-
-#[test]
-fn dropping_workspace_releases_unused_capacity_without_detaching_buffers() {
-    let budget = Budget::new(8192);
-    let pool = BufferPool::new(budget.clone());
+    assert!(pool.allocate(1).is_err());
+    assert!(workspace.allocate(usize::MAX).is_err());
+    assert_eq!(workspace.remaining(), 8192);
     let mut survivor = None;
     let stats = measure(|| {
-        let mut workspace = pool.workspace(8192).unwrap();
-        let a = workspace.allocate(2048).unwrap();
+        let input = workspace.allocate(2048).unwrap();
         survivor = Some(workspace.allocate(4096).unwrap());
         assert_eq!(workspace.remaining(), 2048);
-        assert_eq!(budget.used(), 8192);
         drop(workspace);
-        assert_eq!(budget.used(), 6144);
-        drop(a);
+        assert_eq!(budget.used(), 10240);
+        drop(input);
     });
     assert_eq!(stats.allocations, 2);
     assert_eq!(stats.peak, 6144);
     assert_eq!(stats.live, 4096);
-    assert_eq!(budget.used(), 4096);
-    drop(survivor);
+    assert_eq!(budget.used(), 8192);
+    drop((survivor, competitor));
     assert_eq!(budget.used(), 0);
 }
 

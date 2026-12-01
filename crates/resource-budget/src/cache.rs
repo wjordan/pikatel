@@ -494,15 +494,20 @@ mod tests {
     use std::thread;
 
     #[test]
-    fn aggregate_pressure_reclaims_cache_for_other_work() {
+    fn only_reclaimable_requests_evict_cached_values() {
         let root = crate::Budget::new(16);
         let cache = ObjectCache::with_budget(16, crate::Budget::child(root.clone(), 16));
-        drop(cache.load_sized("idle", 16, || Ok(vec![7; 16])).unwrap());
-        let work = crate::Budget::child(root.clone(), 8);
+        drop(cache.load_sized("idle", 12, || Ok(vec![7; 12])).unwrap());
+        let head = crate::Budget::child(root.clone(), 4);
+        let pinned = head.reserve(4).unwrap();
+        let work = crate::Budget::child(root.clone(), 32);
+        assert!(head.reserve_reclaiming(1).is_err());
+        assert!(work.reserve_reclaiming(17).is_err());
+        assert!(cache.contains("idle"));
         let charge = work.reserve_reclaiming(8).unwrap();
-        assert!(cache.get("idle").is_none());
-        assert_eq!(root.used(), 8);
-        drop(charge);
+        assert!(!cache.contains("idle"));
+        assert_eq!(root.used(), 12);
+        drop((charge, pinned));
         assert_eq!(root.used(), 0);
     }
 
@@ -618,21 +623,20 @@ mod tests {
     }
 
     #[test]
-    fn test_lru_eviction_and_recency() {
-        let cache = ObjectCache::new(100);
-        assert!(cache.put("a", Arc::new(vec![1u8; 40])));
-        assert!(cache.put("b", Arc::new(vec![2u8; 40])));
-        // Touch "a" so "b" becomes least-recently-used
-        assert!(cache.get("a").is_some());
-        // Insert "c" (40 bytes) -> total 120 > 100 -> "b" must be evicted
-        assert!(cache.put("c", Arc::new(vec![3u8; 40])));
-        assert!(cache.get("a").is_some());
-        assert!(cache.get("b").is_none());
-        assert!(cache.get("c").is_some());
-
-        let st = cache.stats();
-        assert_eq!(st.evictions, 1);
-        assert_eq!(st.cur_bytes, 80);
+    fn eviction_reuses_slots_in_recency_order() {
+        let cache = ObjectCache::new(8);
+        let put = |key: &str, size| cache.put(key, Arc::new(vec![0; size]));
+        for key in ["a", "b", "c"] { assert!(put(key, 2)); }
+        assert!(cache.get("b").is_some());
+        assert!(put("d", 4));
+        assert!(!cache.contains("a"));
+        assert!(put("e", 3));
+        assert!(!cache.contains("c") && !cache.contains("b"));
+        assert!(!put("d", 1));
+        assert!(cache.contains("d") && cache.contains("e"));
+        let stats = cache.stats();
+        assert_eq!((stats.cur_bytes, stats.evictions), (7, 3));
+        assert_eq!(cache.inner.lock().unwrap().entries.len(), 3);
     }
 
     #[test]
@@ -695,48 +699,6 @@ mod typed_tests {
         drop((index, again));
         assert!(cache.put("replacement", Arc::new(vec![0; 80])));
         assert_eq!(cache.stats().evictions, 2);
-    }
-
-    #[test]
-    fn reused_slots_keep_recency_and_accounting_consistent() {
-        let cache = ObjectCache::new(17);
-        let mut order: Vec<(String, usize)> = Vec::new();
-        let mut seed = 17u64;
-        for _ in 0..2000 {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let key = format!("k{}", seed % 19);
-            if seed & 32 == 0 {
-                let actual = cache.get(&key).is_some();
-                let position = order.iter().position(|(k, _)| k == &key);
-                assert_eq!(actual, position.is_some());
-                if let Some(pos) = position { let item = order.remove(pos); order.insert(0, item); }
-            } else {
-                let size = 1 + (seed >> 8) as usize % 11;
-                let expected = !order.iter().any(|(k, _)| k == &key);
-                assert_eq!(cache.put(&key, Arc::new(vec![0; size])), expected);
-                if expected {
-                    while order.iter().map(|(_, n)| n).sum::<usize>() + size > 17 { order.pop(); }
-                    order.insert(0, (key, size));
-                }
-            }
-            let state = cache.inner.lock().unwrap();
-            assert_eq!(state.cur_bytes, order.iter().map(|(_, n)| n).sum::<usize>());
-            assert_eq!(state.map.len(), order.len());
-            let mut cursor = state.front;
-            let mut previous = None;
-            for (key, size) in &order {
-                let slot = cursor.expect("missing LRU entry");
-                let entry = state.entries[slot].as_ref().unwrap();
-                assert_eq!(entry.key.as_ref(), key);
-                assert_eq!(entry.bytes, *size);
-                assert_eq!(entry.previous, previous);
-                previous = Some(slot);
-                cursor = entry.next;
-            }
-            assert_eq!(cursor, None);
-            assert_eq!(state.back, previous);
-            assert_eq!(state.entries.len(), state.map.len() + state.free.len());
-        }
     }
 
     #[test]

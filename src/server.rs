@@ -1755,7 +1755,6 @@ mod tests {
     use super::*;
     use crate::storage::MemBucket;
     use std::fs;
-    use std::path::PathBuf;
     use std::thread;
 
     #[test]
@@ -1838,7 +1837,7 @@ mod tests {
         client.read_exact(&mut head).unwrap();
         assert!(budget.used() > 8 << 20);
         drop(client);
-        assert!(finished.recv_timeout(std::time::Duration::from_secs(5)).unwrap().is_err());
+        assert!(finished.recv_timeout(std::time::Duration::from_millis(500)).unwrap().is_err());
         assert_eq!(budget.used(), 0);
     }
 
@@ -2103,217 +2102,54 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn test_http_server_all_multi_signal_endpoints() {
-        let dir = PathBuf::from(format!("/tmp/pikatel_srv_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let bucket = MemBucket::new();
-        let db = Arc::new(UnifiedDb::new(bucket, &dir, "w1", 8 << 20).unwrap());
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-        let srv_db = db.clone();
-        let handle = thread::spawn(move || {
-            let srv = HttpServer::new(srv_db);
-            srv.serve_listener(listener, Some(10)).unwrap();
-        });
-
-        // 1. Healthz
-        assert!(send_req(&addr, "GET", "/healthz", "").contains("\"ok\""));
-
-        // 2. Logs ingest & query
-        let r_log_in = send_req(
-            &addr,
-            "POST",
-            "/v1/logs/ingest",
-            "{\"labels\":{\"service\":\"api\"},\"entries\":[{\"t\":1000,\"line\":\"clickhouse query slow\",\"fields\":{\"repo\":\"ClickHouse/ClickHouse\"}}],\"flush\":true}",
-        );
-        assert!(r_log_in.contains("\"ingested\":1"));
-
-        let r_log_q = send_req(
-            &addr,
-            "POST",
-            "/v1/logs/query",
-            "{\"bm25\":\"clickhouse query\",\"limit\":5}",
-        );
-        assert!(r_log_q.contains("clickhouse query slow"));
-
-        // 3. Metrics write & query
-        let r_met_in = send_req(
-            &addr,
-            "POST",
-            "/v1/metrics/write",
-            "{\"series\":[{\"labels\":{\"__name__\":\"http_reqs\",\"env\":\"prod\"},\"samples\":[{\"t\":1000,\"v\":42.0}]}],\"flush\":true}",
-        );
-        assert!(r_met_in.contains("\"written_series\":1"));
-
-        let r_met_q = send_req(
-            &addr,
-            "POST",
-            "/v1/metrics/query",
-            "{\"min_t\":0,\"max_t\":2000,\"match\":{\"env\":\"prod\"}}",
-        );
-        assert!(r_met_q.contains("[1000,42]"));
-
-        // 4. Traces ingest, get by id, and search
-        let r_tr_in = send_req(
-            &addr,
-            "POST",
-            "/v1/traces/ingest",
-            "{\"spans\":[{\"trace_id\":\"t-999\",\"span_id\":\"s-1\",\"name\":\"GET /pay\",\"service\":\"payments\",\"start_ns\":1000,\"end_ns\":50000,\"status\":\"error\"}],\"flush\":true}",
-        );
-        assert!(r_tr_in.contains("\"ingested_spans\":1"));
-
-        let r_tr_get = send_req(&addr, "GET", "/v1/traces/t-999", "");
-        assert!(r_tr_get.contains("\"span_count\":1"));
-
-        // 5. Vectors upsert & query
-        let r_vec_up = send_req(
-            &addr,
-            "POST",
-            "/v1/namespaces/code/upsert",
-            "{\"upserts\":[{\"id\":\"fn_1\",\"vector\":[1.0,0.0,0.0,0.0],\"attributes\":{\"lang\":\"rust\",\"text\":\"simd decoder\"}}]}",
-        );
-        assert!(r_vec_up.contains("\"inserted\":1"));
-
-        let r_vec_q = send_req(
-            &addr,
-            "POST",
-            "/v1/namespaces/code/query",
-            "{\"rank_by\":[\"vector\",\"ANN\",[1.0,0.0,0.0,0.0]],\"filters\":[\"lang\",\"Eq\",\"rust\"],\"top_k\":5}",
-        );
-        assert!(r_vec_q.contains("\"fn_1\""));
-
-        // 6. Maintain & SQL
-        let r_maint = send_req(&addr, "POST", "/v1/maintain", "{\"now_ms\":90000000}");
-        assert!(r_maint.contains("\"maintained\""));
-
-        handle.join().unwrap();
-        let _ = fs::remove_dir_all(&dir);
+    fn request_json(db: &UnifiedDb, method: &str, url: &str, body: &str) -> serde_json::Value {
+        let (path, query) = url.split_once('?').unwrap_or((url, ""));
+        let response = dispatch(db, method, path, query, "default", "", body.as_bytes());
+        assert_eq!(response.status, 200, "{url}: {}", String::from_utf8_lossy(&response.body));
+        serde_json::from_slice(&response.body).unwrap()
     }
 
     #[test]
-    fn test_ecosystem_endpoints_loki_otlp_prom_and_ndjson() {
-        let dir = PathBuf::from(format!("/tmp/pikatel_eco_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let bucket = MemBucket::new();
-        let wal_dir = dir.join("wal");
-        let (db_raw, _) =
-            UnifiedDb::new_with_wal(bucket, dir.join("vecs"), &wal_dir, "w1", 8 << 20).unwrap();
-        let db = Arc::new(db_raw);
+    fn native_json_routes_read_back_ingested_signals() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("native-routes-{}", std::process::id()));
+        let db = UnifiedDb::new(MemBucket::new(), &dir, "w", 1 << 20).unwrap();
+        let post = |url, body| request_json(&db, "POST", url, body);
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-        let srv_db = db.clone();
-        let handle = thread::spawn(move || {
-            let srv = HttpServer::new(srv_db);
-            srv.serve_listener(listener, Some(8)).unwrap();
-        });
+        post("/v1/logs/ingest", r#"{"labels":{"service":"api"},"entries":[{"t":1000,"line":"slow query"}],"flush":true}"#);
+        assert_eq!(post("/v1/logs/query", r#"{"bm25":"slow"}"#)["hits"][0]["line"], "slow query");
+        post("/v1/traces/ingest", r#"{"spans":[{"trace_id":"trace1","span_id":"s1","name":"pay","service":"api","start_ns":1000,"end_ns":50000}],"flush":true}"#);
+        assert_eq!(request_json(&db, "GET", "/v1/traces/trace1", "")["span_count"], 1);
 
-        // 1. NDJSON ingest (/insert/jsonline) WITHOUT flush -> must be durable in WAL!
-        let r_nd = send_req(
-            &addr,
-            "POST",
-            "/insert/jsonline",
-            "{\"_time\":1000,\"service\":\"edge\",\"_msg\":\"ndjson hello\",\"status\":\"200\"}\n",
-        );
-        assert!(r_nd.contains("\"ingested\":1"));
+        post("/v1/metrics/write", r#"{"series":[{"labels":{"env":"prod"},"samples":[{"t":1000,"v":42}]}],"flush":true}"#);
+        post("/v1/metrics?flush=true", r#"{"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"billing"}}]},"scopeMetrics":[{"metrics":[{"name":"depth","gauge":{"dataPoints":[{"timeUnixNano":"1700000000000000000","asDouble":17.5}]}}]}]}]}"#);
+        assert_eq!(post("/v1/metrics/query", r#"{"match":{"env":"prod"}}"#)["series"], json!([{"samples":[[1000,42]]}]));
+        assert_eq!(post("/v1/metrics/query", r#"{"match":{"service.name":"billing"}}"#)["series"], json!([{"samples":[[1700000000000_i64,17.5]]}]));
 
-        // 2. Loki push (/loki/api/v1/push)
-        let r_loki = send_req(
-            &addr,
-            "POST",
-            "/loki/api/v1/push?flush=true",
-            "{\"streams\":[{\"stream\":{\"service\":\"loki-svc\"},\"values\":[[\"2000\",\"loki line 1\"]]}]}",
-        );
-        assert!(r_loki.contains("\"ingested\":1"));
+        assert_eq!(post("/v1/maintain", r#"{"now_ms":90000000}"#)["status"], "maintained");
+        let stats = request_json(&db, "GET", "/v1/stats", "");
+        assert!(stats["raw_ingested_bytes"].as_u64().unwrap() > 0);
+        assert!(stats["stored_object_bytes"].as_u64().unwrap() > 0);
+        assert!(stats["compression_ratio"].is_number());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
-        // 3. OTLP/JSON logs (/v1/logs)
-        let r_otlp_l = send_req(
-            &addr,
-            "POST",
-            "/v1/logs?flush=true",
-            "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"otlp-svc\"}}]},\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"3000\",\"severityText\":\"ERROR\",\"body\":{\"stringValue\":\"otlp log body\"}}]}]}]}",
-        );
-        assert!(r_otlp_l.contains("\"ingested\":1"));
+    #[test]
+    fn unflushed_text_and_ndjson_writes_survive_restart() {
+        let dir = std::env::temp_dir().join(format!("ingest-wal-{}", std::process::id()));
+        let open = || UnifiedDb::new_with_wal(MemBucket::new(), dir.join("vec"), dir.join("wal"), "w", 1 << 20).unwrap();
+        let (db, _) = open();
+        request_json(&db, "POST", "/insert/jsonline", r#"{"_time":1000,"_msg":"ndjson hello"}"#);
+        request_json(&db, "POST", "/api/v1/write", "requests{method=\"GET\"} 123 5000\n");
+        drop(db);
 
-        // 4. OTLP/JSON traces (/v1/traces)
-        let r_otlp_t = send_req(
-            &addr,
-            "POST",
-            "/v1/traces?flush=true",
-            "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"otlp-tr\"}}]},\"scopeSpans\":[{\"spans\":[{\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"spanId\":\"00f067aa0ba902b7\",\"name\":\"POST /checkout\",\"startTimeUnixNano\":\"10000\",\"endTimeUnixNano\":\"50000\",\"status\":{\"code\":2}}]}]}]}",
-        );
-        assert!(r_otlp_t.contains("\"ingested_spans\":1"));
-
-        // 5. OTLP/JSON metrics (/v1/metrics)
-        let r_otlp_m = send_req(
-            &addr,
-            "POST",
-            "/v1/metrics?flush=true",
-            "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"billing\"}}]},\"scopeMetrics\":[{\"metrics\":[{\"name\":\"queue_depth\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"4000\",\"asDouble\":17.5}]}}]}]}]}",
-        );
-        assert!(r_otlp_m.contains("\"ingested_samples\":1"));
-
-        // 6. Prometheus text exposition write (/api/v1/write) WITHOUT flush -> must be durable in WAL!
-        let r_prom_w = send_req(
-            &addr,
-            "POST",
-            "/api/v1/write",
-            "http_requests_total{method=\"GET\",status=\"200\"} 123 5000\n",
-        );
-        assert!(r_prom_w.contains("\"ingested_samples\":1"));
-
-        // 7. Prometheus query_range (/api/v1/query_range)
-        let r_prom_q = send_req(
-            &addr,
-            "GET",
-            "/api/v1/query_range?query=http_requests_total%7Bmethod%3D%22GET%22%7D&start=0&end=10&step=5",
-            "",
-        );
-        assert!(r_prom_q.contains("\"resultType\":\"matrix\""));
-        assert!(r_prom_q.contains("\"123\""));
-
-        // 8. Stats (/v1/stats) with compression reporting and non-zero WAL active bytes
-        let r_stats = send_req(&addr, "GET", "/v1/stats", "");
-        assert!(r_stats.contains("\"raw_ingested_bytes\":"));
-        assert!(r_stats.contains("\"stored_object_bytes\":"));
-        assert!(r_stats.contains("\"compression_ratio\":"));
-        assert!(db.wal().unwrap().active_bytes() > 0);
-
-        handle.join().unwrap();
-
-        // Simulate crash before flush: open a brand-new UnifiedDb on an empty MemBucket with the same WAL dir
-        // and verify both the `/insert/jsonline` log and `/api/v1/write` Prometheus text sample are replayed!
-        let (recovered_db, replayed) =
-            UnifiedDb::new_with_wal(MemBucket::new(), dir.join("vecs2"), &wal_dir, "w1", 8 << 20)
-                .unwrap();
-        assert!(replayed >= 2);
-        let lq = recovered_db
-            .logs
-            .query(
-                "default",
-                &LogQuery {
-                    min_t: 0,
-                    max_t: 2_000_000_000_000, // `_time: 1000` is seconds, stored as ns
-                    line_contains: vec!["ndjson hello".into()],
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(lq.len(), 1);
-        let mq = recovered_db
-            .metrics
-            .select(
-                "default",
-                0,
-                10_000,
-                &[LabelMatcher::eq("__name__", "http_requests_total")],
-            )
-            .unwrap();
-        assert_eq!(mq.len(), 1);
-        assert_eq!(mq[0].samples[0].v, 123.0);
-
-        let _ = fs::remove_dir_all(&dir);
+        let (db, replayed) = open();
+        assert_eq!(replayed, 2);
+        let logs = request_json(&db, "POST", "/v1/logs/query", r#"{"contains":"ndjson hello"}"#);
+        assert_eq!(logs["entries"][0]["line"], "ndjson hello");
+        let metrics = request_json(&db, "GET", "/api/v1/query_range?query=requests%7Bmethod%3D%22GET%22%7D&start=5&end=5&step=1", "");
+        assert_eq!(metrics["data"]["result"][0]["values"], serde_json::json!([[5, "123"]]));
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

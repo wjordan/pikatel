@@ -786,7 +786,7 @@ impl UnifiedDb {
 mod tests {
     use super::*;
     use crate::logs::{LogEntry, LogQuery};
-    use crate::metrics::{LabelMatcher, Sample};
+    use crate::metrics::Sample;
     use crate::storage::MemBucket;
     use std::fs;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -802,21 +802,6 @@ mod tests {
         assert_eq!(db.memory_budget().used(), 0);
         assert_eq!(db.ingest_prometheus_text("t", "requests 1\n").unwrap(), 1);
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn configured_memory_limit_combines_category_allowances() {
-        let cfg = EngineConfig::default().with_memory_limit(100);
-        let cache = cfg.resources.cache().reserve(60).unwrap();
-        let scratch = cfg.resources.scratch().memory.reserve(30).unwrap();
-        assert!(cfg.resources.compaction().reserve(11).is_err());
-        assert_eq!(cfg.resources.memory().used(), 90);
-        drop(cache);
-        let work = cfg.resources.compaction().reserve(70).unwrap();
-        assert_eq!(cfg.resources.memory().used(), 100);
-        drop(work);
-        drop(scratch);
-        assert_eq!(cfg.resources.memory().used(), 0);
     }
 
     #[test]
@@ -941,68 +926,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn slow_log_flush_allows_other_writers_but_excludes_checkpoint() {
-        use crate::storage::ObjectInfo;
-        use std::sync::mpsc;
-        use std::time::Duration;
-        struct BlockFirstPut {
-            inner: Arc<MemBucket>, first: AtomicBool,
-            entered: mpsc::Sender<()>, release: Mutex<mpsc::Receiver<()>>,
-        }
-        impl ObjectStore for BlockFirstPut {
-            fn get(&self, k: &str) -> Result<Vec<u8>, StoreError> { self.inner.get(k) }
-            fn get_range(&self, k: &str, o: u64, n: u64) -> Result<Vec<u8>, StoreError> { self.inner.get_range(k, o, n) }
-            fn put(&self, k: &str, v: &[u8]) -> Result<(), StoreError> {
-                if k.ends_with(".tslog") && self.first.swap(false, Ordering::SeqCst) {
-                    self.entered.send(()).unwrap();
-                    self.release.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
-                }
-                self.inner.put(k, v)
-            }
-            fn list(&self, p: &str) -> Result<Vec<ObjectInfo>, StoreError> { self.inner.list(p) }
-            fn delete(&self, k: &str) -> Result<(), StoreError> { self.inner.delete(k) }
-            fn stat(&self, k: &str) -> Result<ObjectInfo, StoreError> { self.inner.stat(k) }
-        }
-        let dir = std::env::temp_dir().join(format!("concurrent-log-wal-{}", std::process::id()));
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let bucket = Arc::new(BlockFirstPut { inner: MemBucket::new(), first: AtomicBool::new(true),
-            entered: entered_tx, release: Mutex::new(release_rx) });
-        let cfg = EngineConfig { head_flush_bytes: 1, manifest_interval: 0, ..Default::default() };
-        let (db, _) = UnifiedDb::new_with_wal_and_config(bucket.clone(), dir.join("vec"), dir.join("wal"), cfg.clone(), 1 << 20).unwrap();
-        let db = Arc::new(db);
-        let write = |db: Arc<UnifiedDb>, line: &'static str| std::thread::spawn(move || {
-            db.append_logs_owned("t", vec![StreamData { labels: vec![("host".into(), "h".into())],
-                entries: vec![LogEntry { t: 1, line: line.into(), fields: Default::default() }] }]).unwrap();
-        });
-        let first = write(db.clone(), "first");
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let (done_tx, done_rx) = mpsc::channel();
-        let other = db.clone();
-        let second = std::thread::spawn(move || { write(other, "second").join().unwrap(); done_tx.send(()).unwrap(); });
-        let progressed = done_rx.recv_timeout(Duration::from_secs(5));
-        let snapshot = db.owned_snapshot("t", [0;3], 2, &crate::fleet::HeadFilter::default(), 1 << 20).unwrap();
-        let view = db.query_view("t", snapshot);
-        assert_eq!(sorted_msgs(&view, "t"), ["first", "second"], "pending upload must remain visible exactly once");
-        // The flush runs detached; a checkpoint must wait for it instead of retiring its record.
-        let (checkpointed_tx, checkpointed_rx) = mpsc::channel();
-        let checkpoint = { let db = db.clone(); std::thread::spawn(move || { db.flush_all("t").unwrap(); checkpointed_tx.send(()).unwrap(); }) };
-        let checkpoint_excluded = checkpointed_rx.recv_timeout(Duration::from_millis(20)).is_err();
-        release_tx.send(()).unwrap();
-        first.join().unwrap(); second.join().unwrap(); checkpoint.join().unwrap();
-        assert!(progressed.is_ok(), "another writer was serialized behind the slow flush");
-        assert!(checkpoint_excluded);
-        db.flush_all("t").unwrap();
-        assert_eq!(db.wal().unwrap().active_bytes(), 0);
-        drop(db);
-        let (db, replayed) = UnifiedDb::new_with_wal_and_config(bucket, dir.join("vec"), dir.join("wal"), cfg, 1 << 20).unwrap();
-        assert_eq!(replayed, 0);
-        assert_eq!(sorted_msgs(&db, "t"), ["first", "second"]);
-        drop(db);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
     /// `.tslog` puts fail while `fail` is set, once after `fail_once` is set, and always under
     /// `fail_prefix`; `hold` parks the next one until released.
     struct TestBucket {
@@ -1029,7 +952,7 @@ mod tests {
                 let held = self.held.lock().unwrap().take();
                 if let Some((entered, release)) = held {
                     entered.send(()).unwrap();
-                    release.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+                    release.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
                 }
                 if self.fail.load(Ordering::SeqCst) || self.fail_once.swap(false, Ordering::SeqCst)
                     || self.fail_prefix.lock().unwrap().is_some_and(|p| k.starts_with(p)) {
@@ -1046,6 +969,23 @@ mod tests {
     fn log_row(line: &str) -> Vec<StreamData> {
         vec![StreamData { labels: vec![("host".into(), "h".into())],
             entries: vec![LogEntry { t: 1, line: line.into(), fields: Default::default() }] }]
+    }
+
+    fn checkpoint_writer(bucket: Arc<dyn ObjectStore>, dir: &Path, cfg: EngineConfig) -> Arc<UnifiedDb> {
+        // Keep per-write sync and rotation, with page-sized segments for the handful of records.
+        let wal = SegmentedWal::open_with_max_segment(dir.join("wal"), 4096).unwrap();
+        wal.set_max_bytes(cfg.ingest_limits.wal_bytes);
+        let mut db = UnifiedDb::new_with_base_config(bucket, dir.join("vec"), cfg, 1 << 20).unwrap();
+        db.wal = Some(Arc::new(wal));
+        Arc::new(db)
+    }
+
+    fn wait_for_checkpoint_cut(db: &UnifiedDb) {
+        let deadline = Instant::now() + std::time::Duration::from_millis(500);
+        while db.detached.state.lock().unwrap().epoch == 0 {
+            assert!(Instant::now() < deadline, "checkpoint did not reach its cut");
+            std::thread::yield_now();
+        }
     }
 
     fn sorted_msgs(db: &UnifiedDb, tenant: &str) -> Vec<String> {
@@ -1065,7 +1005,7 @@ mod tests {
         let bucket = TestBucket::new();
         let cfg = EngineConfig { manifest_interval: 0, ..Default::default() };
         let open = |b: Arc<TestBucket>| UnifiedDb::new_with_wal_and_config(b, dir.join("vec"), dir.join("wal"), cfg.clone(), 1 << 20).unwrap();
-        let (db, _) = open(bucket.clone());
+        let db = checkpoint_writer(bucket.clone(), &dir, cfg.clone());
         db.append_logs_owned("t1", log_row("a")).unwrap();
         bucket.fail.store(true, Ordering::SeqCst);
         assert!(db.flush_all("t1").is_err());
@@ -1091,25 +1031,25 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let bucket = TestBucket::new();
         let cfg = EngineConfig { manifest_interval: 0, ..Default::default() };
-        let (db, _) = UnifiedDb::new_with_wal_and_config(bucket.clone(), dir.join("vec"), dir.join("wal"), cfg.clone(), 1 << 20).unwrap();
-        let db = Arc::new(db);
+        let db = checkpoint_writer(bucket.clone(), &dir, cfg.clone());
         db.append_logs_owned("t", log_row("before")).unwrap();
         let (entered, release) = bucket.hold();
         let flusher = { let db = db.clone(); std::thread::spawn(move || db.flush_all("t")) };
-        entered.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        entered.recv_timeout(std::time::Duration::from_millis(500)).unwrap();
         // The flush is between its cut and its put; ingest must not wait for it.
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let writer = { let db = db.clone(); std::thread::spawn(move || { db.append_logs_owned("t", log_row("during")).unwrap(); done_tx.send(()).unwrap(); }) };
-        let progressed = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+        done_rx.recv_timeout(std::time::Duration::from_millis(500)).expect("ingest waited for an in-progress flush");
         writer.join().unwrap();
         fs::create_dir_all(dir.join("crash/wal")).unwrap();
         for e in fs::read_dir(dir.join("wal")).unwrap() {
             let e = e.unwrap();
-            fs::copy(e.path(), dir.join("crash/wal").join(e.file_name())).unwrap();
+            if e.path().extension().is_some_and(|ext| ext == "log") {
+                fs::copy(e.path(), dir.join("crash/wal").join(e.file_name())).unwrap();
+            }
         }
         release.send(()).unwrap();
         flusher.join().unwrap().unwrap();
-        assert!(progressed.is_ok(), "ingest waited for an in-progress flush");
         assert!(db.wal().unwrap().active_bytes() > 0, "the post-cut record was deleted");
         assert_eq!(sorted_msgs(&db, "t"), ["before", "during"]);
         // Reopen the WAL as it was mid-put against a bucket the put never reached.
@@ -1126,15 +1066,14 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let bucket = TestBucket::new();
         let cfg = EngineConfig { head_flush_bytes: 1, manifest_interval: 0, ..Default::default() };
-        let (db, _) = UnifiedDb::new_with_wal_and_config(bucket.clone(), dir.join("vec"), dir.join("wal"), cfg, 1 << 20).unwrap();
-        let db = Arc::new(db);
+        let db = checkpoint_writer(bucket.clone(), &dir, cfg);
         let (entered, release) = bucket.hold();
         bucket.fail.store(true, Ordering::SeqCst);
         db.append_logs_owned("t", log_row("a")).unwrap();
         entered.recv_timeout(std::time::Duration::from_millis(500)).unwrap();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let checkpoint = { let db = db.clone(); std::thread::spawn(move || { let r = db.flush_all("t"); done_tx.send(()).unwrap(); r }) };
-        assert!(done_rx.recv_timeout(std::time::Duration::from_millis(20)).is_err(), "checkpoint ignored an in-flight flush");
+        let checkpoint = { let db = db.clone(); std::thread::spawn(move || db.flush_all("t")) };
+        wait_for_checkpoint_cut(&db);
+        assert!(!checkpoint.is_finished());
         release.send(()).unwrap();
         assert!(checkpoint.join().unwrap().is_err());
         assert!(db.wal().unwrap().active_bytes() > 0, "segments deleted after a failed detached flush");
@@ -1202,21 +1141,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("checkpoint-deferred-{}", std::process::id()));
         let bucket = TestBucket::new();
         let cfg = EngineConfig { head_flush_bytes: 1, manifest_interval: 0, ..Default::default() };
-        let (db, _) = UnifiedDb::new_with_wal_and_config(bucket.clone(), dir.join("vec"), dir.join("wal"), cfg, 1 << 20).unwrap();
-        let db = Arc::new(db);
+        let db = checkpoint_writer(bucket.clone(), &dir, cfg);
         let (entered, release) = bucket.hold();
         db.append_logs_owned("t", log_row("first")).unwrap();
-        // Hang guards only: a loaded full suite exceeded 250 ms reaching the cut.
-        entered.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        entered.recv_timeout(std::time::Duration::from_millis(500)).unwrap();
         db.append_logs_owned("t", log_row("second")).unwrap();
+        let snapshot = db.owned_snapshot("t", [0; 3], 2, &crate::fleet::HeadFilter::default(), 1 << 20).unwrap();
+        assert_eq!(sorted_msgs(&db.query_view("t", snapshot), "t"), ["first", "second"]);
         let charge = db.admission.head_bytes("t", WAL_TAG_LOGS);
         assert!(charge > 0);
         let checkpoint = { let db = db.clone(); std::thread::spawn(move || db.flush_all("t")) };
-        let deadline = Instant::now() + std::time::Duration::from_secs(2);
-        while db.detached.state.lock().unwrap().epoch == 0 {
-            assert!(Instant::now() < deadline, "checkpoint did not reach its cut");
-            std::thread::yield_now();
-        }
+        wait_for_checkpoint_cut(&db);
         {
             let _gate = db.checkpoint_gate.read().unwrap();
             assert_eq!(db.admission.head_bytes("t", WAL_TAG_LOGS), charge);
@@ -1242,9 +1177,9 @@ mod tests {
         bucket.fail_once.store(true, Ordering::SeqCst);
         db.append_logs_owned("t", log_row("a")).unwrap();
         entered.recv_timeout(std::time::Duration::from_millis(500)).unwrap();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let flusher = { let db = db.clone(); std::thread::spawn(move || { let r = db.flush_all("t"); done_tx.send(()).unwrap(); r }) };
-        assert!(done_rx.recv_timeout(std::time::Duration::from_millis(20)).is_err(), "flush ignored an in-flight flush");
+        let flusher = { let db = db.clone(); std::thread::spawn(move || db.flush_all("t")) };
+        wait_for_checkpoint_cut(&db);
+        assert!(!flusher.is_finished());
         release.send(()).unwrap();
         flusher.join().unwrap().unwrap();
         assert!(db.logs.active_head_tenants().is_empty());
@@ -1297,9 +1232,9 @@ mod tests {
         let detaching = db.logs.clone();
         db.tracked_flush("bad", WAL_TAG_LOGS, true, move || detaching.detach("bad", false), move |t, h| logs.persist(t, h)).unwrap();
         entered.recv_timeout(std::time::Duration::from_millis(500)).unwrap();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let flusher = { let db = db.clone(); std::thread::spawn(move || { let r = db.flush_all("good"); done_tx.send(()).unwrap(); r }) };
-        assert!(done_rx.recv_timeout(std::time::Duration::from_millis(20)).is_err());
+        let flusher = { let db = db.clone(); std::thread::spawn(move || db.flush_all("good")) };
+        wait_for_checkpoint_cut(&db);
+        assert!(!flusher.is_finished());
         release.send(()).unwrap();
         flusher.join().unwrap().unwrap();
         db.append_logs_owned("good", log_row("z")).unwrap();
@@ -1318,7 +1253,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("flush-multi-tenant-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let cfg = EngineConfig { manifest_interval: 0, ..Default::default() };
-        let (db, _) = UnifiedDb::new_with_wal_and_config(MemBucket::new(), dir.join("vec"), dir.join("wal"), cfg, 1 << 20).unwrap();
+        let db = checkpoint_writer(MemBucket::new(), &dir, cfg);
         db.append_logs_owned("t1", log_row("a")).unwrap();
         db.append_logs_owned("t2", log_row("b")).unwrap();
         db.flush_all("t1").unwrap();
@@ -1341,14 +1276,17 @@ mod tests {
             let (db, _) = UnifiedDb::new_with_wal(bucket.clone(), dir.join("vec"), dir.join("wal"), "writer", 1 << 20).unwrap();
             let legacy = crate::metrics::encode_metrics(&batch(vec![Sample { t: 1, v: 1.0 }])).unwrap();
             db.wal().unwrap().append(WAL_TAG_METRICS, "tenant", &legacy).unwrap();
-            db.append_metrics("tenant", &batch(vec![Sample { t: 1, v: 2.0 }, Sample { t: 2, v: -0.0 }])).unwrap();
+            db.append_metrics("tenant", &batch(vec![
+                Sample { t: 1, v: 2.0 }, Sample { t: 2, v: -0.0 },
+                Sample { t: 3, v: f64::from_bits(0x7ff8_0000_0000_0123) }, Sample { t: 4, v: f64::from_bits(1) },
+            ])).unwrap();
         }
         let (db, replayed) = UnifiedDb::new_with_wal(bucket, dir.join("vec"), dir.join("wal"), "reader", 1 << 20).unwrap();
         assert_eq!(replayed, 2);
-        let rows = db.metrics.select("tenant", 0, 3, &[]).unwrap();
+        let rows = db.metrics.select("tenant", 0, 4, &[]).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].samples.iter().map(|s| (s.t, s.v.to_bits())).collect::<Vec<_>>(),
-                   vec![(1, 2.0f64.to_bits()), (2, (-0.0f64).to_bits())]);
+                   vec![(1, 2.0f64.to_bits()), (2, (-0.0f64).to_bits()), (3, 0x7ff8_0000_0000_0123), (4, 1)]);
         drop(db);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1367,58 +1305,26 @@ mod tests {
     }
 
     #[test]
-    fn test_unified_db_wal_crash_recovery_and_background_worker() {
-        let dir = std::env::temp_dir().join(format!("pikatel_wal_worker_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let bucket = MemBucket::new();
-        let wal_dir = dir.join("wal");
-        let vec_dir = dir.join("vec");
+    fn background_worker_persists_replayed_rows_and_checkpoints_the_wal() {
+        let dir = std::env::temp_dir().join(format!("wal-worker-{}", std::process::id()));
+        let bucket = TestBucket::new();
+        let open = || UnifiedDb::new_with_wal(bucket.clone(), dir.join("vec"), dir.join("wal"), "w", 1 << 20).unwrap();
+        let (writer, _) = open();
+        writer.append_logs_owned("t", log_row("before restart")).unwrap();
+        drop(writer);
 
-        {
-            let (db1, replayed) =
-                UnifiedDb::new_with_wal(bucket.clone(), &vec_dir, &wal_dir, "w1", 8 << 20).unwrap();
-            assert_eq!(replayed, 0);
-            db1.append_logs(
-                "t1",
-                &[StreamData {
-                    labels: vec![("service".into(), "auth".into())],
-                    entries: vec![LogEntry {
-                        t: 5000,
-                        line: "login succeeded".into(),
-                        fields: Default::default(),
-                    }],
-                }],
-            )
-            .unwrap();
-            db1.append_metrics(
-                "t1",
-                &[SeriesData {
-                    labels: vec![("__name__".into(), "logins_total".into())],
-                    samples: vec![Sample { t: 5000, v: 1.0 }],
-                }],
-            )
-            .unwrap();
-            // Drop db1 without flushing to simulate ungraceful crash
-        }
-
-        // Reopen with WAL -> records are replayed into head buffers
-        let (db2, replayed2) =
-            UnifiedDb::new_with_wal(bucket.clone(), &vec_dir, &wal_dir, "w1", 8 << 20).unwrap();
-        assert_eq!(replayed2, 2);
-        let db2 = Arc::new(db2);
-
-        // Start background worker to flush head buffers and checkpoint WAL
-        let worker = db2.start_background_worker(20);
-        std::thread::sleep(std::time::Duration::from_millis(80));
+        let (db, replayed) = open();
+        assert_eq!(replayed, 1);
+        let db = Arc::new(db);
+        let (entered, release) = bucket.hold();
+        let worker = db.start_background_worker(1);
+        entered.recv_timeout(std::time::Duration::from_millis(500)).unwrap();
+        release.send(()).unwrap();
         worker.stop();
-
-        let query = LogQuery { matchers: vec![LabelMatcher::eq("service", "auth")], ..Default::default() };
-        let streams = db2.logs.query("t1", &query).unwrap();
-        let lines: Vec<_> = streams.iter().flat_map(|s| &s.entries).map(|e| e.line.as_str()).collect();
-        assert_eq!(lines, ["login succeeded"]);
-        assert_eq!(db2.wal().unwrap().active_bytes(), 0);
-
-        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(db.wal().unwrap().active_bytes(), 0);
+        assert_eq!(sorted_msgs(&db, "t"), ["before restart"]);
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

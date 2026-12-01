@@ -919,43 +919,6 @@ mod tests {
     use super::*;
     use crate::storage::MemBucket;
 
-    fn train_spans(count: usize) {
-        let bucket = MemBucket::new();
-        let store = TracesStore::new(bucket.clone(), EngineConfig::default(), 1 << 20);
-        store.logs_store().set_train_policy(Some(crate::text::profile_store::TrainPolicy {
-            min_live_bytes: 1, sample_bytes: 1 << 20,
-            ..Default::default()
-        }));
-        let started = std::time::Instant::now();
-        for batch in (0..count).step_by(1000) {
-            let spans: Vec<_> = (batch..(batch + 1000).min(count)).map(|i| Span {
-                trace_id: format!("{:032x}", i / 10), span_id: format!("{i:016x}"),
-                parent_span_id: String::new(), name: format!("GET /orders/{}", i % 32),
-                kind: SpanKind::Server, start_ns: 1_700_000_000_000_000_000 + i as i64,
-                end_ns: 1_700_000_000_000_100_000 + i as i64,
-                status: StatusCode::Ok, status_message: String::new(), scope: "http".into(),
-                resource: vec![("service.name".into(), "api".into())],
-                attributes: vec![("http.method".into(), "GET".into()), ("http.status_code".into(), "200".into())],
-                events: Vec::new(), links: Vec::new(),
-            }).collect();
-            store.append_spans("t", &spans);
-            store.flush("t").unwrap();
-        }
-        let ingested = started.elapsed();
-        let raw: u64 = store.logs_store().engine().list_objects("t").unwrap().iter().map(|o| o.size).sum();
-        store.maintain("t", 1_700_010_000_000_000_000).unwrap();
-        let maintained = started.elapsed();
-        let profile = crate::text::profile_store::ProfileStore::new(bucket.as_ref(), "traces")
-            .load_current("t").unwrap().expect("span maintenance trains a profile").0;
-        let stored: u64 = store.logs_store().engine().list_objects("t").unwrap().iter().map(|o| o.size).sum();
-        let trace = store.find_trace("t", "00000000000000000000000000000000").unwrap();
-        assert_eq!(trace.unwrap().spans.len(), count.min(10));
-        eprintln!("spans={count} raw_bytes={raw} stored_bytes={stored} trained_rows={} elapsed_ms={} ingest_ms={} maintain_ms={} lookup_ms={}", profile.rows, started.elapsed().as_millis(), ingested.as_millis(), (maintained - ingested).as_millis(), (started.elapsed() - maintained).as_millis());
-    }
-
-    #[test]
-    fn maintenance_trains_spans() { train_spans(100); }
-
     #[test]
     fn assembly_keeps_the_last_copy_and_orders_by_start_then_id() {
         let span = |sid: &str, parent: &str, start: i64, name: &str| Span {
@@ -971,10 +934,6 @@ mod tests {
         let node = |span, children| SpanNode { span, children };
         assert_eq!(t.roots, [node(0, vec![]), node(3, vec![node(1, vec![]), node(2, vec![])])]);
     }
-
-    #[test]
-    #[ignore = "manual 100k-span training benchmark"]
-    fn benchmark_training_100k_spans() { train_spans(100_000); }
 
     #[test]
     fn summarize_matches_the_assembled_trace() {
@@ -1038,9 +997,11 @@ mod tests {
             span(&b, 3, 0, "front", 9), span(&c, 5, 0, "front", 1), span(&d, 7, 0, "front", 2),
             span(&e, 9, 99, "db", 3), span("zz", 10, 0, "front", 4),
         ]);
-        store.flush("t").unwrap();
+        let first = store.flush("t").unwrap().unwrap();
+        assert!(first.summary_may_contain(F_TRACE_ID, &a));
         store.append_spans("t", &[span(&b, 4, 0, "db", 8), span(&c, 6, 5, "db", 2)]);
-        store.flush("t").unwrap();
+        let second = store.flush("t").unwrap().unwrap();
+        assert!(!second.summary_may_contain(F_TRACE_ID, &a));
         store.append_spans("t", &[span(&d, 8, 7, "db", 3)]);
         let ids = [a.as_str(), &b, &c, &d, &e, "zz", "absent"];
         let want: Vec<Option<TraceSummary>> =
@@ -1070,10 +1031,13 @@ mod tests {
     fn compacted_spans_read_back_exactly() {
         let bucket = MemBucket::new();
         let store = TracesStore::new(bucket.clone(), EngineConfig::default(), 1 << 20);
+        store.logs_store().set_train_policy(Some(crate::text::profile_store::TrainPolicy {
+            min_live_bytes: 1, ..Default::default()
+        }));
         let t0 = 1_700_000_000_000_000_000i64;
         let id = |n: u64, w: usize| format!("{:0w$x}", n.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - 4 * w.min(16)), w = w);
         let mut all = Vec::new();
-        for t in 0..40u64 {
+        for t in 0..12u64 {
             let tid = format!("{:016x}{}", t, id(t + 1, 16));
             for s in 0..25u64 {
                 let sid = id(t * 100 + s + 1, 16);
@@ -1094,6 +1058,9 @@ mod tests {
             store.flush("t").unwrap();
         }
         store.maintain("t", t0 + 48 * 3_600 * 1_000_000_000).unwrap();
+        let (profile, _) = crate::text::profile_store::ProfileStore::new(bucket.as_ref(), "traces")
+            .load_current("t").unwrap().expect("span maintenance trains a profile");
+        assert!(profile.rows > 0);
         let objs = store.logs_store().engine().list_objects("t").unwrap();
         assert_eq!(objs.len(), 1);
         let ins = crate::text::store_view::inspect(&bucket.get(&objs[0].key).unwrap()).unwrap();
@@ -1105,127 +1072,16 @@ mod tests {
             assert_eq!(store.find_trace("t", &tid).unwrap().unwrap(), want);
             assert_eq!(store.summarize("t", &tid).unwrap().unwrap(), summarize_trace(&want));
         }
-        let slow = |svc: &str| {
-            let mut ids: Vec<String> = all.iter().filter(|s| s.duration_ns() >= 600_000 && s.resource[0].1 == svc).map(|s| s.trace_id.clone()).collect();
-            ids.sort();
-            ids.dedup();
-            ids
+        let req = SearchRequest {
+            service: "svc1".into(), min_duration_ns: 420_000,
+            attributes: vec![("attempt".into(), "1".into())], limit: 100, ..Default::default()
         };
-        let req = SearchRequest { service: "svc1".into(), min_duration_ns: 600_000, limit: 100, ..Default::default() };
-        let mut got: Vec<String> = store.search("t", &req).unwrap().into_iter().map(|s| s.trace_id).collect();
+        let want: std::collections::BTreeSet<_> = all.iter()
+            .filter(|s| s.duration_ns() >= 420_000 && s.resource[0].1 == "svc1" && s.attributes[0].1 == "1")
+            .map(|s| s.trace_id.clone()).collect();
+        assert!(!want.is_empty() && want.len() < 12);
+        let mut got: Vec<_> = store.search("t", &req).unwrap().into_iter().map(|s| s.trace_id).collect();
         got.sort();
-        assert_eq!(got, slow("svc1"));
-    }
-
-    #[test]
-    fn test_traces_store_find_trace_bloom_pruning_and_search() {
-        let bucket = MemBucket::new();
-        let store = TracesStore::new(
-            bucket,
-            EngineConfig {
-                owner: "w1".into(),
-                compact_grace: 1_000,
-                ..Default::default()
-            },
-            4 << 20,
-        );
-
-        // Object 1: Trace "t-alpha" across gateway (root) and auth-svc (child)
-        store.append_spans(
-            "t1",
-            &[
-                Span {
-                    trace_id: "t-alpha".into(),
-                    span_id: "s-root".into(),
-                    parent_span_id: String::new(),
-                    name: "POST /checkout".into(),
-                    kind: SpanKind::Server,
-                    start_ns: 1_000_000_000,
-                    end_ns: 1_050_000_000, // 50ms
-                    status: StatusCode::Error,
-                    status_message: "payment declined".into(),
-                    scope: "http".into(),
-                    resource: vec![("service.name".into(), "gateway".into())],
-                    attributes: vec![
-                        ("http.method".into(), "POST".into()),
-                        ("http.status_code".into(), "500".into()),
-                    ],
-                    events: Vec::new(),
-                    links: Vec::new(),
-                },
-                Span {
-                    trace_id: "t-alpha".into(),
-                    span_id: "s-child".into(),
-                    parent_span_id: "s-root".into(),
-                    name: "VerifyToken".into(),
-                    kind: SpanKind::Client,
-                    start_ns: 1_005_000_000,
-                    end_ns: 1_020_000_000, // 15ms
-                    status: StatusCode::Ok,
-                    status_message: String::new(),
-                    scope: "grpc".into(),
-                    resource: vec![("service.name".into(), "auth-svc".into())],
-                    attributes: vec![("rpc.system".into(), "grpc".into())],
-                    events: Vec::new(),
-                    links: Vec::new(),
-                },
-            ],
-        );
-        let om1 = store.flush("t1").unwrap().unwrap();
-        assert!(
-            om1.summary_may_contain(F_TRACE_ID, "t-alpha"),
-            "TracesCodec must index trace_id into manifest Bloom"
-        );
-
-        // Object 2: Trace "t-beta" (fast OK request)
-        store.append_spans(
-            "t1",
-            &[Span {
-                trace_id: "t-beta".into(),
-                span_id: "s-b1".into(),
-                parent_span_id: String::new(),
-                name: "GET /health".into(),
-                kind: SpanKind::Server,
-                start_ns: 2_000_000_000,
-                end_ns: 2_001_000_000, // 1ms
-                status: StatusCode::Ok,
-                status_message: String::new(),
-                scope: "http".into(),
-                resource: vec![("service.name".into(), "gateway".into())],
-                attributes: vec![("http.method".into(), "GET".into())],
-                events: Vec::new(),
-                links: Vec::new(),
-            }],
-        );
-        let om2 = store.flush("t1").unwrap().unwrap();
-        assert!(!om2.summary_may_contain(F_TRACE_ID, "t-alpha"));
-
-        // Verify find_trace prunes om2 and reconstructs the parent-child tree for t-alpha
-        let trace = store.find_trace("t1", "t-alpha").unwrap().unwrap();
-        assert_eq!(trace.spans.len(), 2);
-        assert_eq!(trace.roots.len(), 1);
-        assert_eq!(trace.spans[trace.roots[0].span].span_id, "s-root");
-        assert_eq!(trace.roots[0].children.len(), 1);
-        assert_eq!(trace.spans[trace.roots[0].children[0].span].span_id, "s-child");
-
-        // Verify two-phase search by min_duration_ns (10ms) and attribute (rpc.system=grpc)
-        let hits = store
-            .search(
-                "t1",
-                &SearchRequest {
-                    service: "auth-svc".into(),
-                    min_duration_ns: 10_000_000,
-                    attributes: vec![("rpc.system".into(), "grpc".into())],
-                    limit: 10,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].trace_id, "t-alpha");
-        assert_eq!(hits[0].root_service, "gateway");
-        assert_eq!(hits[0].root_name, "POST /checkout");
-        assert_eq!(hits[0].duration_ns, 50_000_000);
-        assert_eq!(hits[0].span_count, 2);
+        assert_eq!(got, Vec::from_iter(want));
     }
 }

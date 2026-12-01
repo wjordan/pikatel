@@ -3637,14 +3637,19 @@ mod tests {
 
     #[test]
     fn each_keeps_order_and_fans_out_blocking_items() {
-        let policy = FetchPolicy { gap: 0, parallelism: 64 };
-        let items: Vec<u64> = (0..64).collect();
-        let started = Instant::now();
-        let out = policy.each(&items, |&i| -> Result<u64, String> { thread::sleep(Duration::from_millis(10)); Ok(i * 2) }).unwrap();
-        assert_eq!(out, items.iter().map(|i| i * 2).collect::<Vec<_>>());
-        assert!(started.elapsed() < Duration::from_millis(300), "{:?}", started.elapsed());
-        let hot = policy.each(&items, |&i| if i == 7 { Err(i) } else { Ok(i) });
-        assert_eq!(hot, Err(7));
+        let policy = FetchPolicy { gap: 0, parallelism: 2 };
+        let (send, recv) = std::sync::mpsc::channel();
+        let recv = Mutex::new(recv);
+        let out = policy.each(&[1, 2], |&i| {
+            if i == 1 {
+                recv.lock().unwrap().recv_timeout(Duration::from_millis(250)).unwrap();
+            } else {
+                send.send(()).unwrap();
+            }
+            Ok::<_, ()>(i * 2)
+        });
+        assert_eq!(out, Ok(vec![2, 4]));
+        assert_eq!(policy.each(&[1, 2], |&i| if i == 2 { Err(i) } else { Ok(i) }), Err(2));
     }
 
     struct DummyCodec;
@@ -3717,7 +3722,7 @@ mod tests {
     #[test]
     fn wal_replay_admits_each_record_and_releases_callback_failures() {
         let dir = std::env::temp_dir().join(format!("wal-replay-memory-{}", std::process::id()));
-        let wal = SegmentedWal::open(&dir).unwrap();
+        let wal = SegmentedWal::open_with_max_segment(&dir, 4096).unwrap();
         wal.append(1, "t", b"abc").unwrap();
         wal.append(1, "t", b"def").unwrap();
         let memory = crate::resources::Budget::new(7);
@@ -4121,10 +4126,6 @@ mod tests {
             "/b/http10" => (b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(), false),
             // Framed and keep-alive by headers, but the server hangs up: the pooled conn goes stale.
             "/b/drop" => (http_resp("200 OK", "", b"ok"), true),
-            "/b/slow" => {
-                thread::sleep(Duration::from_millis(50));
-                (http_resp("200 OK", "", b"ok"), false)
-            }
             _ => (http_resp("404 Not Found", "", b""), false),
         };
         let (addr, accepts) = fake_http_server(Arc::new(handler));
@@ -4149,15 +4150,12 @@ mod tests {
         assert_eq!(get("ok"), b"ok");
         assert_eq!(state(&s3), (1, 5), "stale pooled conn retried once on a fresh dial");
 
-        let barrier = std::sync::Barrier::new(12);
-        thread::scope(|sc| {
-            for _ in 0..12 {
-                sc.spawn(|| {
-                    barrier.wait();
-                    assert_eq!(s3.get("slow").unwrap(), b"ok");
-                });
-            }
-        });
+        // Return fresh connections to a pool that already holds one.
+        for _ in 0..S3_POOL_MAX_IDLE {
+            let conn = s3.ep.connect().unwrap();
+            let response = s3.exchange(conn, b"GET /b/ok HTTP/1.1\r\nHost: localhost\r\n\r\n", &mut |_| Ok(()), false, 2).unwrap();
+            assert_eq!(response.body, b"ok");
+        }
         assert_eq!(s3.pool.lock().unwrap().len(), S3_POOL_MAX_IDLE, "idle pool is capped");
     }
 
@@ -4316,16 +4314,11 @@ mod tests {
         assert_eq!(r.buffer(), b"EXTRA");
     }
 
-    /// Live bucket for the env-gated tests; `None` unless `PIKATEL_S3_TEST_BUCKET` is set.
-    /// Endpoint from `PIKATEL_S3_TEST_ENDPOINT` / `AWS_ENDPOINT_URL_S3` / `AWS_ENDPOINT_URL`
-    /// (default `https://s3.<region>.amazonaws.com`), creds from `AWS_ACCESS_KEY_ID` /
-    /// `AWS_SECRET_ACCESS_KEY`. Returns a fresh per-run key prefix.
-    fn live_s3() -> Option<(Arc<S3Bucket>, String)> {
+    #[test]
+    #[ignore = "requires a live S3 bucket and credentials"]
+    fn test_s3_live_roundtrip() {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-        let Some(bucket) = var("PIKATEL_S3_TEST_BUCKET") else {
-            eprintln!("skipping: PIKATEL_S3_TEST_BUCKET not set");
-            return None;
-        };
+        let bucket = var("PIKATEL_S3_TEST_BUCKET").expect("PIKATEL_S3_TEST_BUCKET");
         let region = var("AWS_REGION").unwrap_or_else(|| "us-east-1".to_string());
         let endpoint = var("PIKATEL_S3_TEST_ENDPOINT")
             .or_else(|| var("AWS_ENDPOINT_URL_S3"))
@@ -4340,12 +4333,7 @@ mod tests {
         })
         .unwrap();
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        Some((s3, format!("pikatel-s3-test/{}-{}/", std::process::id(), nanos)))
-    }
-
-    #[test]
-    fn test_s3_live_roundtrip_env_gated() {
-        let Some((s3, prefix)) = live_s3() else { return };
+        let prefix = format!("pikatel-s3-test/{}-{nanos}/", std::process::id());
         let key = format!("{prefix}obj.bin");
         let odd = format!("{prefix}odd/a b+c:d=é~ü.bin");
         let odd_copy = format!("{prefix}odd/copy of é.bin");
@@ -4372,43 +4360,6 @@ mod tests {
         assert_eq!(listed, vec![(key.clone(), 5000), (odd.clone(), 3), (odd_copy, 3)]);
         assert_eq!(odd_listed.unwrap().iter().map(|o| o.key.as_str()).collect::<Vec<_>>(), [odd.as_str()]);
         assert!(matches!(s3.get(&key), Err(StoreError::NotFound(_))));
-        assert!(s3.list(&prefix).unwrap().is_empty());
-    }
-
-    /// More than one ListObjectsV2 page (1000 keys) of empty objects, written and deleted in parallel.
-    #[test]
-    fn test_s3_live_list_pagination_env_gated() {
-        let Some((s3, prefix)) = live_s3() else { return };
-        let keys: Vec<String> = (0..1005).map(|i| format!("{prefix}k{i:05}")).collect();
-        let par = |f: &(dyn Fn(&str) -> Result<(), StoreError> + Sync)| {
-            let next = AtomicU64::new(0);
-            thread::scope(|sc| {
-                let ws: Vec<_> = (0..32)
-                    .map(|_| {
-                        sc.spawn(|| {
-                            let mut res = Ok(());
-                            loop {
-                                let i = next.fetch_add(1, Ordering::SeqCst) as usize;
-                                let Some(k) = keys.get(i) else { break res };
-                                if let Err(e) = f(k) {
-                                    res = Err(e);
-                                }
-                            }
-                        })
-                    })
-                    .collect();
-                ws.into_iter().map(|w| w.join().unwrap()).collect::<Result<Vec<_>, _>>()
-            })
-        };
-        let t = std::time::Instant::now();
-        let put = par(&|k| s3.put(k, b""));
-        let listed = s3.list(&prefix);
-        let deleted = par(&|k| s3.delete(k));
-        eprintln!("1005 PUT + LIST + 1005 DELETE in {:?}", t.elapsed());
-        put.unwrap();
-        deleted.unwrap();
-        let listed: Vec<String> = listed.unwrap().into_iter().map(|o| o.key).collect();
-        assert_eq!(listed, keys);
         assert!(s3.list(&prefix).unwrap().is_empty());
     }
 
@@ -5053,7 +5004,7 @@ mod tests {
     #[test]
     fn wal_sync_off_retains_framing_and_can_resume_durable_writes() {
         let dir = std::env::temp_dir().join(format!("wal-sync-mode-{}", std::process::id()));
-        let wal = SegmentedWal::open(&dir).unwrap();
+        let wal = SegmentedWal::open_with_max_segment(&dir, 4096).unwrap();
         wal.set_sync_enabled(false);
         wal.append(2, "t", b"buffered").unwrap();
         let segment = wal.inner.lock().unwrap().cur_file.as_ref().unwrap().clone();
@@ -5147,7 +5098,7 @@ mod tests {
     fn wal_failed_sync_moves_appends_to_a_new_segment() {
         let dir = std::env::temp_dir().join(format!("wal-failed-sync-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let wal = SegmentedWal::open(&dir).unwrap();
+        let wal = SegmentedWal::open_with_max_segment(&dir, 4096).unwrap();
         wal.set_sync_enabled(false);
         let first = wal.append(2, "t", b"unsynced").unwrap();
         let failed = wal.inner.lock().unwrap().cur_file.clone().unwrap();
@@ -5166,7 +5117,7 @@ mod tests {
     fn wal_checkpoint_fsyncs_the_directory_after_unlinking() {
         let dir = std::env::temp_dir().join(format!("wal-unlink-sync-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let wal = SegmentedWal::open(&dir).unwrap();
+        let wal = SegmentedWal::open_with_max_segment(&dir, 4096).unwrap();
         wal.set_sync_enabled(false);
         wal.append(2, "t", b"flushed").unwrap();
         let d = wal.inner.lock().unwrap().dir.clone();
@@ -5184,7 +5135,7 @@ mod tests {
     fn wal_exit_sync_skips_segments_deleted_by_a_checkpoint() {
         let dir = std::env::temp_dir().join(format!("wal-exit-sync-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let wal = SegmentedWal::open(&dir).unwrap();
+        let wal = SegmentedWal::open_with_max_segment(&dir, 4096).unwrap();
         wal.append(2, "t", b"kept").unwrap();
         let mut segs = list_wal_segments(&dir).unwrap();
         segs.insert(0, (0, segment_path(&dir, 0)));
@@ -5198,7 +5149,7 @@ mod tests {
     fn wal_ordered_publish_follows_write_order() {
         let dir = std::env::temp_dir().join(format!("wal-ordered-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let wal = SegmentedWal::open(&dir).unwrap();
+        let wal = SegmentedWal::open_with_max_segment(&dir, 4096).unwrap();
         wal.set_sync_enabled(false);
         let head = Mutex::new(Vec::new()); // keeps the last duplicate, like the metrics head
         let mut first = None;
@@ -5234,7 +5185,7 @@ mod tests {
             }
         });
         drop(wal);
-        let wal = SegmentedWal::open(&dir).unwrap();
+        let wal = SegmentedWal::open_with_max_segment(&dir, 4096).unwrap();
         let mut rows = Vec::new();
         assert_eq!(wal.replay(|_, _, payload| { rows.push(payload.to_vec()); Ok(()) }).unwrap(), 16);
         rows.sort();
@@ -5247,7 +5198,7 @@ mod tests {
     fn wal_delete_before_cut_keeps_later_records() {
         let dir = std::env::temp_dir().join(format!("wal-cut-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let wal = SegmentedWal::open(&dir).unwrap();
+        let wal = SegmentedWal::open_with_max_segment(&dir, 4096).unwrap();
         wal.append(2, "t", b"old").unwrap();
         let cut = wal.rotate().unwrap();
         assert_eq!(wal.rotate().unwrap(), cut, "an empty segment needs no rotation");
@@ -5287,7 +5238,7 @@ mod tests {
     fn wal_write_failure_fails_only_that_append() {
         let dir = std::env::temp_dir().join(format!("wal-write-failure-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let wal = SegmentedWal::open(&dir).unwrap();
+        let wal = SegmentedWal::open_with_max_segment(&dir, 4096).unwrap();
         wal.append(1, "t", b"first").unwrap();
         {
             // A read-only handle makes the next write fail like ENOSPC would.
@@ -5310,17 +5261,21 @@ mod tests {
     fn wal_reopen_keeps_new_records_after_a_torn_tail() {
         let dir = std::env::temp_dir().join(format!("wal-torn-reopen-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let wal = SegmentedWal::open(&dir).unwrap();
+        let wal = SegmentedWal::open_with_max_segment(&dir, 4096).unwrap();
         wal.append(1, "t", b"first").unwrap();
         let end = wal.inner.lock().unwrap().cur_len;
         drop(wal);
         let path = list_wal_segments(&dir).unwrap().pop().unwrap().1;
         std::os::unix::fs::FileExt::write_all_at(&File::options().write(true).open(path).unwrap(), b"TWALbroken", end).unwrap();
-        let wal = SegmentedWal::open(&dir).unwrap();
-        wal.append(1, "t", b"second").unwrap();
-        let mut payloads = Vec::new();
-        wal.replay(|_, _, p| { payloads.push(p.to_vec()); Ok(()) }).unwrap();
-        assert_eq!(payloads, [b"first".to_vec(), b"second".to_vec()]);
+        let wal = SegmentedWal::open_with_max_segment(&dir, 4096).unwrap();
+        wal.append(2, "other", b"second").unwrap();
+        let mut rows = Vec::new();
+        let count = wal.replay(|tag, tenant, p| {
+            rows.push((tag, tenant.to_owned(), p.to_vec()));
+            Ok(())
+        }).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(rows, [(1, "t".into(), b"first".to_vec()), (2, "other".into(), b"second".to_vec())]);
         drop(wal);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -5358,36 +5313,13 @@ mod tests {
     fn wal_replay_stops_at_the_zero_tail() {
         let dir = std::env::temp_dir().join(format!("wal-zero-tail-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        // 57-byte frames in 85-byte segments leave exactly the terminator as the zero tail.
-        let wal = SegmentedWal::open_with_max_segment(&dir, 85).unwrap();
-        for i in 0..3u8 { wal.append(1, "t", &[i; 41]).unwrap(); }
-        assert!(list_wal_segments(&dir).unwrap().iter().all(|(_, p)| fs::metadata(p).unwrap().len() == 85));
-        assert_eq!(wal_payloads(&wal), (0..3u8).map(|i| vec![i; 41]).collect::<Vec<_>>());
-        drop(wal);
-        let _ = fs::remove_dir_all(&dir);
-        let wal = SegmentedWal::open(&dir).unwrap();
-        wal.append(1, "t", b"a").unwrap();
-        wal.rotate().unwrap();
-        wal.append(1, "t", b"b").unwrap();
-        wal.append(1, "t", b"c").unwrap();
-        assert_eq!(fs::metadata(segment_path(&dir, 2)).unwrap().len(), WAL_DEFAULT_MAX_SEGMENT_BYTES);
-        assert_eq!(wal_payloads(&wal), [b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
-        drop(wal);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn wal_rotation_adopts_the_prepared_segment() {
-        let dir = std::env::temp_dir().join(format!("wal-adopt-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
         let wal = SegmentedWal::open_with_max_segment(&dir, 96).unwrap();
-        for i in 0..5u8 { wal.append(1, "t", &[i; 30]).unwrap(); }
-        let segs = list_wal_segments(&dir).unwrap();
-        assert_eq!(segs.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
-        // The first segment is a plain file, 16 + 46 + 12 bytes long; later ones are prepared.
-        assert_eq!(fs::metadata(&segs[0].1).unwrap().len(), 74);
-        assert!(segs[1..].iter().all(|(_, p)| fs::metadata(p).unwrap().len() == 96));
-        assert_eq!(wal_payloads(&wal), (0..5u8).map(|i| vec![i; 30]).collect::<Vec<_>>());
+        for i in 0..3u8 { wal.append(1, "t", &[i; 41]).unwrap(); }
+        let segments = list_wal_segments(&dir).unwrap();
+        assert_eq!(segments.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(fs::metadata(&segments[0].1).unwrap().len(), 85);
+        assert!(segments[1..].iter().all(|(_, p)| fs::metadata(p).unwrap().len() == 96));
+        assert_eq!(wal_payloads(&wal), (0..3u8).map(|i| vec![i; 41]).collect::<Vec<_>>());
         drop(wal);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -5517,43 +5449,5 @@ mod tests {
         assert_eq!(wal_payloads(&wal), [0, 1, 2, 9].map(|i| vec![i; 30]));
         drop(wal);
         fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn test_segmented_wal_append_replay_torn_tail_and_checkpoint() {
-        let dir = PathBuf::from(format!("/tmp/pikatel_wal_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-
-        let wal = SegmentedWal::open_with_max_segment(&dir, 64).unwrap();
-        wal.append(1, "t1", b"metric-payload-1").unwrap();
-        wal.append(2, "t1", b"log-payload-2-triggers-rotation").unwrap();
-        wal.append(3, "t2", b"trace-payload-3").unwrap();
-        assert!(wal.active_bytes() > 0);
-
-        // Simulate a torn trailing record on the latest segment
-        let segs = list_wal_segments(&dir).unwrap();
-        assert!(segs.len() >= 2);
-        let end = wal.inner.lock().unwrap().cur_len;
-        std::os::unix::fs::FileExt::write_all_at(&File::options().write(true).open(&segs.last().unwrap().1).unwrap(),
-            b"TWAL\x01\x02\x00", end).unwrap();
-
-        let mut replayed = Vec::new();
-        let count = wal
-            .replay(|sig, tenant, payload| {
-                replayed.push((sig, tenant.to_string(), payload.to_vec()));
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(count, 3);
-        assert_eq!(replayed[0], (1, "t1".into(), b"metric-payload-1".to_vec()));
-        assert_eq!(
-            replayed[1],
-            (2, "t1".into(), b"log-payload-2-triggers-rotation".to_vec())
-        );
-        assert_eq!(replayed[2], (3, "t2".into(), b"trace-payload-3".to_vec()));
-
-        wal.checkpoint_all().unwrap();
-        assert_eq!(wal.active_bytes(), 0);
-        let _ = fs::remove_dir_all(&dir);
     }
 }

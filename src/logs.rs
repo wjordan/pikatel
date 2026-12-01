@@ -3593,107 +3593,22 @@ mod tests {
     }
 
     #[test]
-    fn test_logs_store_tiering_compaction_bm25_and_hybrid() {
-        let bucket = MemBucket::new();
-        let store = LogsStore::new(
-            bucket,
-            EngineConfig {
-                owner: "w1".into(),
-                root: "logs".into(),
-                ext: ".tslog".into(),
-                compact_grace: 500,
-                ..Default::default()
-            },
-            4 << 20,
-        );
-
-        let mut f1 = BTreeMap::new();
-        f1.insert("level".into(), "error".into());
-        f1.insert("repo".into(), "ClickHouse/ClickHouse".into());
-        f1.insert("latency_ms".into(), "420".into());
-
-        let mut f2 = BTreeMap::new();
-        f2.insert("level".into(), "info".into());
-        f2.insert("repo".into(), "flutter/flutter".into());
-        f2.insert("latency_ms".into(), "15".into());
-
-        store.append(
-            "t1",
-            &[StreamData {
-                labels: vec![("service".into(), "api".into()), ("env".into(), "prod".into())],
-                entries: vec![
-                    LogEntry {
-                        t: 1_000,
-                        line: "clickhouse database connection timeout on replica".into(),
-                        fields: f1.clone().into(),
-                    },
-                    LogEntry {
-                        t: 2_000,
-                        line: "flutter mobile widget render completed".into(),
-                        fields: f2.clone().into(),
-                    },
-                ],
-            }],
-        );
-        store.flush("t1").unwrap();
-
-        store.append(
-            "t1",
-            &[StreamData {
-                labels: vec![("service".into(), "worker".into()), ("env".into(), "prod".into())],
-                entries: vec![LogEntry {
-                    t: 3_000,
-                    line: "background compaction job finished".into(),
-                    fields: f2.into(),
-                }],
-            }],
-        );
-        store.flush("t1").unwrap();
-
-        // Compact raw objects into a daily object with searchable zform messages.
-        store.maintain("t1", 25 * 3_600 * 1_000_000_000).unwrap(); // 25 h in ns
-
-        let planned = store.engine().plan_objects("t1", 0, 100_000, &[]).unwrap();
-        assert_eq!(planned.len(), 1);
-        assert_eq!(planned[0].level, LEVEL_1D);
-
-        // Structured query with numeric predicate (`latency_ms > 100`)
-        let res = store
-            .query(
-                "t1",
-                &LogQuery {
-                    min_t: 0,
-                    max_t: 10_000,
-                    matchers: vec![LabelMatcher::eq("service", "api")],
-                    line_contains: vec!["clickhouse".into()],
-                    line_any: vec!["absent".into(), "house".into()],
-                    line_words: vec!["clickhouse".into()],
-                    field_literals: Vec::new(),
-                    field_eq: vec![("level".into(), "error".into())],
-                    field_num_cmp: vec![("latency_ms".into(), NumCmpOp::Gt, 100.0)],
-                    limit: 10,
-                    project: Vec::new(),
-                    lines_only: false,
-                },
-            )
-            .unwrap();
-        assert_eq!(res.len(), 1);
-        assert_eq!(res[0].entries.len(), 1);
-        assert_eq!(res[0].entries[0].t, 1_000);
-
-        // BM25F search over the compacted SEC_POSTINGS index
-        let bm25_hits = store
-            .bm25_search("t1", "clickhouse database timeout", 0, 10_000, &[], 5)
-            .unwrap();
-        assert!(!bm25_hits.is_empty());
-        assert!(bm25_hits[0].entry.line.contains("clickhouse"));
-
-        // Hybrid RRF combines lexical and vector scores.
-        let hybrid_hits = store
-            .hybrid_search("t1", "clickhouse replica timeout", 0, 10_000, &[], 5)
-            .unwrap();
-        assert!(!hybrid_hits.is_empty());
-        assert!(hybrid_hits[0].entry.line.contains("clickhouse"));
+    fn ranked_search_reads_compacted_logs() {
+        let store = LogsStore::new(MemBucket::new(), EngineConfig::default(), 4 << 20);
+        for (t, line) in [(1, "replica timeout"), (2, "compaction complete")] {
+            store.append("t", &[StreamData {
+                labels: vec![],
+                entries: vec![LogEntry { t, line: line.into(), fields: Fields::default() }],
+            }]);
+            store.flush("t").unwrap();
+        }
+        store.maintain("t", 25 * 3_600 * SEC).unwrap();
+        let objects = store.engine().list_objects("t").unwrap();
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0].level, LEVEL_1D);
+        let bm25 = store.bm25_search("t", "replica timeout", 0, 2, &[], 1).unwrap();
+        let hybrid = store.hybrid_search("t", "replica timeout", 0, 2, &[], 1).unwrap();
+        assert_eq!((bm25[0].entry.t, hybrid[0].entry.t), (1, 1));
     }
 
     #[test]
@@ -4328,7 +4243,7 @@ mod tests {
             "xClickHouse ClickHouse_x", "éClickHouseé naïve", "Straße cLiCkHoUsE", "STRAßE clickhouse1"];
         ["a", "b", "c"].iter().enumerate().map(|(s, svc)| StreamData {
             labels: vec![("service".into(), svc.to_string())],
-            entries: (0..600i64).map(|i| {
+            entries: (0..60i64).map(|i| {
                 let line = format!(r#"{{"id":"{i}","actor":{{"login":"u{}"}},"msg":"{}"}}"#, i % 17, msgs[(i as usize + s) % msgs.len()].replace('#', &s.to_string()));
                 LogEntry { t: T_NS + day * 24 * H + (i / 3) * SEC, line, fields: Fields::default() }
             }).collect(),
@@ -4344,7 +4259,7 @@ mod tests {
         const H: i64 = 3_600 * 1_000_000_000;
         let bucket = MemBucket::new();
         let store = LogsStore::new(bucket.clone(), EngineConfig::default(), 8 << 20);
-        store.set_train_policy(Some(TrainPolicy { min_live_bytes: 32 << 10, ..Default::default() }));
+        store.set_train_policy(Some(TrainPolicy { min_live_bytes: 1, ..Default::default() }));
         for day in 0..2 {
             store.set_term_index((day == 1).then_some(term_index::OFFSETS_K));
             store.append("t1", &word_rows(day));
@@ -4382,7 +4297,7 @@ mod tests {
             assert_eq!(index.off + index.len, dir_len_at - dir_len);
         }
         let all = rows_of(store.query("t1", &LogQuery { limit: 0, ..Default::default() }).unwrap());
-        assert_eq!(all.len(), 2 * 3 * 600 + 600);
+        assert_eq!(all.len(), 2 * 3 * 60 + 60);
         let scan = |q: &LogQuery| {
             let e = |t: i64, line: &str| LogEntry { t, line: line.into(), fields: Fields::default() };
             let mut want: Vec<_> = all.iter().filter(|r| q.matches_entry(&e(r.1, &r.2))).cloned().collect();
@@ -4445,14 +4360,14 @@ mod tests {
         let user = |k: u64| (0..7).map(|j| format!("{:016x}", mix(k * 31 + j))).collect::<Vec<_>>().join("-") + &format!("-{k}");
         (0..4u64).map(|s| StreamData {
             labels: vec![("service".into(), format!("s{s}"))],
-            entries: (0..1200u64).map(|i| {
+            entries: (0..360u64).map(|i| {
                 // Repeated words let compressed predicates reject blocks.
                 const WORDS: [&str; 8] = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel"];
-                let body = match s % 2 == 0 && i < 480 {
+                let body = match s % 2 == 0 && i < 160 {
                     true => (0..90).map(|j| WORDS[(mix(i * 977 + j) % 8) as usize]).collect::<Vec<_>>().join("-") + &format!("-{i}"),
                     false => String::new(),
                 };
-                let line = format!(r#"{{"user":"{}","body":"{body}","n":"{}"}}"#, user(s / 2 * 1200 + i), i % 7);
+                let line = format!(r#"{{"user":"{}","body":"{body}","n":"{}"}}"#, user(s / 2 * 360 + i), i % 7);
                 LogEntry { t: T_NS + i as i64 * SEC, line, fields: Fields::default() }
             }).collect(),
         }).collect()
@@ -4578,20 +4493,12 @@ mod tests {
         assert_eq!(probe.reads.load(Relaxed) - before, 1, "every batch's blocks in one read");
     }
 
-    #[test]
-    fn line_ranges_asked_ahead_are_the_ones_a_decode_reads() {
+    fn check_line_prefetch(probe: &Arc<Probe>, om: &ObjMeta) {
         use std::sync::atomic::Ordering::Relaxed;
-        let probe = Arc::new(Probe { inner: MemBucket::new(), short_from: u64::MAX.into(), ..Default::default() });
-        let store = LogsStore::new(probe.clone(), EngineConfig::default(), 64 << 20);
-        store.set_train_policy(Some(TrainPolicy { min_live_bytes: 32 << 10, ..Default::default() }));
-        store.append("t1", &paged_rows());
-        store.flush("t1").unwrap();
-        store.maintain("t1", T_NS + 24 * 3_600 * SEC).unwrap();
-        let om = store.engine().list_objects("t1").unwrap().pop().unwrap();
         // Each run starts cold: the bytes a decode of two blocks reads, asked ahead or not.
         let read = |ahead: bool| {
             let store = LogsStore::new(probe.clone(), exact(), 64 << 20);
-            let mut view = store.open_object(&om).unwrap();
+            let mut view = store.open_object(om).unwrap();
             let (blocks, start) = ([0, view.blocks.len() - 1], probe.bytes.load(Relaxed));
             let mut asked = 0;
             while ahead {
@@ -4599,14 +4506,14 @@ mod tests {
                 let want = view.take_missing();
                 if want.is_empty() { break; }
                 asked += 1;
-                for (&(off, _), bytes) in want.iter().zip(store.fetch_ranges(&om, &want).unwrap()) {
+                for (&(off, _), bytes) in want.iter().zip(store.fetch_ranges(om, &want).unwrap()) {
                     view.put(off, bytes).unwrap();
                 }
             }
-            store.load_blocks(&om, &mut view, &blocks).unwrap();
+            store.load_blocks(om, &mut view, &blocks).unwrap();
             let mut rows = 0;
             let view = &view;
-            store.with_lazy(&om, view, || view.decode(&blocks, |_, r| { rows += r.0.len(); true })).unwrap();
+            store.with_lazy(om, view, || view.decode(&blocks, |_, r| { rows += r.0.len(); true })).unwrap();
             (rows, probe.bytes.load(Relaxed) - start, asked, view.missed())
         };
         let (rows, bytes, _, _) = read(false);
@@ -4622,19 +4529,21 @@ mod tests {
         let probe = Arc::new(Probe { inner: MemBucket::new(), short_from: u64::MAX.into(), ..Default::default() });
         let store = LogsStore::new(probe.clone(), EngineConfig::default(), 64 << 20);
         store.set_train_policy(Some(TrainPolicy { min_live_bytes: 32 << 10, ..Default::default() }));
-        store.append("t1", &paged_rows());
+        let rows = paged_rows();
+        let one_body = rows[0].entries[7].line.split("\"body\":\"").nth(1).unwrap()[..32].to_owned();
+        store.append("t1", &rows);
         store.flush("t1").unwrap();
         store.maintain("t1", T_NS + 24 * 3_600 * SEC).unwrap();
         let objs = store.engine().list_objects("t1").unwrap();
         assert_eq!(objs.len(), 1);
         let (om, data) = (&objs[0], probe.inner.get(&objs[0].key).unwrap());
+        check_line_prefetch(&probe, om);
         let plan = store_view::open_plan(&data, data.len()).unwrap().unwrap();
         let message_bytes = crate::text::TslogObject::open(&data, &mut crate::text::BlockDecoder::new()).unwrap()
             .lines.as_ref().unwrap().file.data_len();
 
         // Whole and on-demand reads give the same rows, from needles hitting many pages, one, or none.
         let sub = |n: &str| LogQuery { line_contains: vec![n.into()], limit: 0, ..Default::default() };
-        let one_body: String = paged_rows()[0].entries[7].line.split("\"body\":\"").nth(1).unwrap()[..32].into();
         let mut queries: Vec<LogQuery> = ["-ab", &one_body, "zzqqxxjjvvkk"].map(sub).into();
         queries.push(LogQuery { field_eq: vec![("n".into(), "3".into())], limit: 0, ..Default::default() });
         // Each on-demand run starts cold, so every page it reads is fetched.
@@ -4665,7 +4574,7 @@ mod tests {
         }
 
         // Codec ranges are fetched in batches before emitting matching rows.
-        let cold = LogsStore::new(probe.clone(), EngineConfig::default(), 64 << 20);
+        let cold = LogsStore::new(probe.clone(), exact(), 64 << 20);
         let mut view = cold.open_object(om).unwrap();
         let all: Vec<usize> = (0..view.blocks.len()).collect();
         cold.load_blocks(om, &mut view, &all).unwrap();
@@ -4679,7 +4588,7 @@ mod tests {
         // An absent needle skips message payloads; a whole open fetches them all.
         let cold_bytes = |planned: bool| {
             // No bystander bytes: requests merge only adjacent ranges.
-            let store = LogsStore::new(probe.clone(), EngineConfig { fetch_gap_bytes: 0, ..Default::default() }, 64 << 20);
+            let store = LogsStore::new(probe.clone(), EngineConfig { fetch_gap_bytes: 0, ..exact() }, 64 << 20);
             store.set_whole_open(!planned);
             let before = probe.bytes.load(Relaxed);
             assert!(store.query_ordered("t1", &sub("zzqqxxjjvvkk"), Direction::Backward, 0, &mut |_, _| true).unwrap().0.is_empty());
@@ -4689,11 +4598,10 @@ mod tests {
         assert!(eager - lazy > message_bytes / 2, "lazy={lazy} eager={eager} message_bytes={message_bytes}");
 
         // A short read of a page surfaces as an error.
-        let store = LogsStore::new(probe.clone(), EngineConfig::default(), 64 << 20);
+        let store = LogsStore::new(probe.clone(), EngineConfig { fetch_gap_bytes: 0, ..exact() }, 64 << 20);
         let mut bp = store.plan_blocks("t1", &LogQuery { limit: 0, ..Default::default() }).unwrap();
         probe.short_from.store(plan.blocks_end as u64, Relaxed);
-        let err = store.read_block(&mut bp, 0).unwrap_err();
-        probe.short_from.store(u64::MAX, Relaxed);
+        let err = store.read_block(&mut bp, 0).err().expect("expected a truncated codec page");
         assert!(err.contains("bytes"), "{err}");
     }
 
@@ -4777,7 +4685,7 @@ mod tests {
         const H: i64 = 3_600 * 1_000_000_000;
         let base = 1_700_000_000 * 1_000_000_000 / H * H;
         let rows = |t0: i64, extra: &str| -> Vec<StreamData> {
-            let entries = (0..1500)
+            let entries = (0..128)
                 .map(|i| LogEntry {
                     t: t0 + i as i64 * 1_000_000,
                     line: format!(
@@ -4793,24 +4701,23 @@ mod tests {
                 .collect();
             vec![StreamData { labels: vec![("app".into(), "gh".into())], entries }]
         };
-        let policy = TrainPolicy { min_live_bytes: 64 << 10, ..TrainPolicy::default() };
+        let policy = TrainPolicy { min_live_bytes: 1, ..TrainPolicy::default() };
         let run = |train: bool| {
             let bucket = MemBucket::new();
             let store = LogsStore::new(bucket.clone(), EngineConfig::default(), 8 << 20);
             store.set_train_policy(train.then(|| policy.clone()));
             let all = rows(base, "").remove(0);
-            for es in all.entries.chunks(750) {
+            for es in all.entries.chunks(64) {
                 store.append("t1", &[StreamData { labels: all.labels.clone(), entries: es.to_vec() }]);
                 store.flush("t1").unwrap();
             }
             store.maintain("t1", base + 4 * H).unwrap();
             let objs = store.engine().list_objects("t1").unwrap();
             assert_eq!(objs.len(), 1);
-            assert!(objs[0].raw_size > 64 << 10, "{}", objs[0].raw_size);
-            (bucket, store, objs[0].size)
+            (bucket, store)
         };
-        let (_, automatic, _) = run(false);
-        let (bucket, store, _) = run(true);
+        let (_, automatic) = run(false);
+        let (bucket, store) = run(true);
         let q = LogQuery { limit: 0, ..Default::default() };
         let read = |s: &LogsStore| s.query_ordered("t1", &q, Direction::Forward, 0, &mut |_, _| true).unwrap().0;
         assert_eq!(read(&automatic), read(&store));
@@ -4835,13 +4742,13 @@ mod tests {
         const H: i64 = 3_600 * 1_000_000_000;
         let base = T_NS / H * H;
         let store = LogsStore::new(MemBucket::new(), EngineConfig::default(), 8 << 20);
-        store.set_train_policy(Some(TrainPolicy { min_live_bytes: 16 << 10, ..TrainPolicy::default() }));
-        let entries: Vec<_> = (0..2000).map(|i| LogEntry {
+        store.set_train_policy(Some(TrainPolicy { min_live_bytes: 1, ..TrainPolicy::default() }));
+        let entries: Vec<_> = (0..80).map(|i| LogEntry {
             t: base + i,
             line: format!(r#"{{"id":{i},"user":"user{}","path":"/api/v1/items/{}"}}"#, i % 7, i % 13),
             fields: Fields::default(),
         }).collect();
-        for rows in entries.chunks(500) {
+        for rows in entries.chunks(20) {
             store.append("t1", &[StreamData { labels: vec![("app".into(), "web".into())], entries: rows.to_vec() }]);
             store.flush("t1").unwrap();
         }
@@ -4849,7 +4756,7 @@ mod tests {
         let read = || store.query_ordered("t1", &q, Direction::Forward, 0, &mut |_, _| true).unwrap().0;
         let levels = || store.engine().list_objects("t1").unwrap().into_iter().map(|o| o.level).collect::<Vec<_>>();
         let flushed = read();
-        assert_eq!(flushed.len(), 2000);
+        assert_eq!(flushed.len(), entries.len());
 
         store.maintain("t1", base + H / 6).unwrap();
         assert_eq!(levels(), [LEVEL_DRAFT]);

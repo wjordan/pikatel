@@ -984,7 +984,6 @@ fn crc32c(mut data: &[u8]) -> u32 {
 mod tests {
     use super::*;
     use crate::storage::{MemBucket, MeteredStore};
-    use std::sync::Barrier;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let seq = std::time::SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
@@ -1195,15 +1194,14 @@ mod tests {
         let data: Vec<u8> = (0..12_000).map(|i| (i % 251) as u8).collect();
         mem.put(&key, &data).unwrap();
 
-        struct SlowStore {
+        struct HeldRead {
             inner: Arc<MemBucket>,
-            calls: AtomicU64,
+            gate: Mutex<()>,
         }
-        impl ObjectStore for SlowStore {
+        impl ObjectStore for HeldRead {
             fn get(&self, k: &str) -> Result<Vec<u8>, StoreError> { self.inner.get(k) }
             fn get_range(&self, k: &str, o: u64, l: u64) -> Result<Vec<u8>, StoreError> {
-                self.calls.fetch_add(1, Ordering::Relaxed);
-                std::thread::sleep(std::time::Duration::from_millis(25));
+                let _guard = self.gate.lock().unwrap();
                 self.inner.get_range(k, o, l)
             }
             fn put(&self, k: &str, d: &[u8]) -> Result<(), StoreError> { self.inner.put(k, d) }
@@ -1211,25 +1209,26 @@ mod tests {
             fn delete(&self, k: &str) -> Result<(), StoreError> { self.inner.delete(k) }
             fn stat(&self, k: &str) -> Result<ObjectInfo, StoreError> { self.inner.stat(k) }
         }
-        let slow = Arc::new(SlowStore { inner: mem, calls: AtomicU64::new(0) });
-        let cache = DiskCache::open_with_block_size(slow.clone(), dir.clone(), 64 * 1024, 4096).unwrap();
-
-        let barrier = Arc::new(Barrier::new(8));
+        let backing = Arc::new(HeldRead { inner: mem, gate: Mutex::new(()) });
+        let metered = MeteredStore::new(backing.clone());
+        let cache = DiskCache::open_with_block_size(metered.clone(), dir.clone(), 64 * 1024, 4096).unwrap();
+        let read = |off: usize| {
+            assert_eq!(cache.get_range(&key, off as u64, 500).unwrap(), data[off..off + 500]);
+        };
         std::thread::scope(|s| {
-            for t in 0..8 {
-                let c = cache.clone();
-                let b = barrier.clone();
-                let k = key.clone();
-                let d = data.clone();
-                s.spawn(move || {
-                    b.wait();
-                    let off = (t * 100) as u64;
-                    let got = c.get_range(&k, off, 500).unwrap();
-                    assert_eq!(got, &d[off as usize..(off + 500) as usize]);
-                });
+            let guard = backing.gate.lock().unwrap();
+            s.spawn(|| read(0));
+            s.spawn(|| read(100));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            loop {
+                let stats = cache.disk_stats();
+                if stats.hits + stats.misses == 2 { break; }
+                assert!(std::time::Instant::now() < deadline, "reads did not reach the cache");
+                std::thread::yield_now();
             }
+            drop(guard);
         });
-        assert_eq!(slow.calls.load(Ordering::Relaxed), 1, "all 8 threads should share 1 flight");
+        assert_eq!(metered.stats().range_get, 1);
 
         drop(cache);
         let _ = fs::remove_dir_all(&dir);

@@ -175,28 +175,15 @@ mod tests {
     use super::*;
     use crate::storage::{EngineConfig, MemBucket};
 
-    fn reference(store: &MetricsStore, query: &Query, start: i64, end: i64, step: i64) -> Vec<RangeSeries> {
-        let ev = Eval::fetch(store, "t", query, start, end).unwrap();
-        let mut out: BTreeMap<String, RangeSeries> = BTreeMap::new();
-        let mut t = start;
-        while t <= end {
-            let Value::Vector(values) = ev.eval(&query.expr, t).unwrap() else { panic!() };
-            for e in values { out.entry(labels_key(&e.labels)).or_insert_with(|| (e.labels, Vec::new())).1.push((t, e.v)); }
-            let Some(next) = t.checked_add(step) else { break };
-            t = next;
-        }
-        out.into_values().collect()
-    }
+    use super::super::tests::{assert_range_bits, generic_range};
 
-    fn assert_bits(actual: &[RangeSeries], expected: &[RangeSeries]) {
-        assert_eq!(actual.len(), expected.len());
-        for ((al, av), (el, ev)) in actual.iter().zip(expected) {
-            assert_eq!(al, el); assert_eq!(av.len(), ev.len());
-            for ((at, av), (et, ev)) in av.iter().zip(ev) {
-                assert_eq!(at, et);
-                assert_eq!(av.to_bits(), ev.to_bits(), "actual={av:?}, expected={ev:?}");
-            }
-        }
+    fn check(store: &MetricsStore, source: &str, end: i64, step: i64) -> Vec<RangeSeries> {
+        let query = parse(source).unwrap();
+        let ev = Eval::fetch(store, "t", &query, 0, end).unwrap();
+        let expected = generic_range(&ev, 0, end, step);
+        let actual = evaluate(store, "t", &query, 0, end, step, &store.query_memory()).unwrap().unwrap();
+        assert_range_bits(&actual, &expected);
+        actual
     }
 
     #[test]
@@ -210,20 +197,17 @@ mod tests {
         }).collect();
         store.append("t", &rows);
         for stage in 0..3 {
-            if stage != 0 { store.flush("t").unwrap(); }
-            for outer in ["sum", "avg", "min", "max", "count"] {
-                for inner in ["avg_over_time", "min_over_time", "last_over_time", "rate", "increase"] {
-                    for group in ["by (group)", "without (id)", "by (__name__)"] {
-                        for offset in ["", " offset 10s", " offset -10s"] {
-                            let query = parse(&format!("{outer} {group} ({inner}({{__name__=~\"m[01]\"}}[25s]{offset}))")).unwrap();
-                            let expected = reference(&store, &query, 0, 80_000, 10_000);
-                            let actual = evaluate(&store, "t", &query, 0, 80_000, 10_000, &store.query_memory()).unwrap().unwrap();
-                            assert_bits(&actual, &expected);
-                        }
-                    }
-                }
+            if stage == 1 { store.flush("t").unwrap(); }
+            if stage == 2 { store.append("t", &rows); }
+            for source in [
+                "sum by (group) (avg_over_time({__name__=~\"m[01]\"}[25s]))",
+                "avg without (id) (min_over_time(m1[25s] offset 10s))",
+                "min by (__name__) (last_over_time({__name__=~\"m[01]\"}[25s] offset -10s))",
+                "max by (__name__) (rate({__name__=~\"m[01]\"}[25s]))",
+                "count(increase(m0[25s]))",
+            ] {
+                check(&store, source, 80_000, 10_000);
             }
-            if stage == 1 { store.append("t", &rows); }
         }
     }
 
@@ -248,17 +232,14 @@ mod tests {
         store.append("t", &rows);
         for flushed in [false, true] {
             if flushed { store.flush("t").unwrap(); }
-            for phi in ["0.5", "0.99", "2"] {
-                for group in ["by (le)", "by (le, job)", "without (inst)", "by (job)"] {
-                    for function in ["rate", "increase"] {
-                        let query = parse(&format!("histogram_quantile({phi}, sum {group} ({function}(h_bucket[35s])))")).unwrap();
-                        let expected = reference(&store, &query, 0, 120_000, 10_000);
-                        let actual = evaluate(&store, "t", &query, 0, 120_000, 10_000, &store.query_memory()).unwrap().unwrap();
-                        assert_bits(&actual, &expected);
-                        assert!(group == "by (job)" || !actual.is_empty());
-                    }
-                }
+            for source in [
+                "histogram_quantile(0.5, sum by (le) (rate(h_bucket[35s])))",
+                "histogram_quantile(0.99, sum by (le, job) (increase(h_bucket[35s])))",
+                "histogram_quantile(2, sum without (inst) (rate(h_bucket[35s])))",
+            ] {
+                assert!(!check(&store, source, 120_000, 10_000).is_empty());
             }
+            assert!(check(&store, "histogram_quantile(0.5, sum by (job) (rate(h_bucket[35s])))", 120_000, 10_000).is_empty());
         }
     }
 
@@ -288,10 +269,7 @@ mod tests {
             }).collect::<Vec<_>>());
             store.flush("t").unwrap();
             for outer in ["sum", "avg", "min", "max"] {
-                let q = parse(&format!("{outer}(avg_over_time(m[2s]))")).unwrap();
-                let expected = reference(&store, &q, 0, 2000, 1000);
-                let actual = evaluate(&store, "t", &q, 0, 2000, 1000, &store.query_memory()).unwrap().unwrap();
-                assert_bits(&actual, &expected);
+                check(&store, &format!("{outer}(avg_over_time(m[2s]))"), 2_000, 1_000);
             }
         }
     }

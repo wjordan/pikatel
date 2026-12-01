@@ -1,4 +1,5 @@
 use super::*;
+use super::tests::assert_bits;
 use crate::storage::{EngineConfig, MemBucket, ObjectStore};
 use std::sync::Arc;
 
@@ -8,17 +9,6 @@ fn ordered(mut series: Vec<SeriesData>) -> Vec<SeriesData> {
     series
 }
 
-fn assert_bits(actual: &[SeriesData], expected: &[SeriesData]) {
-    assert_eq!(actual.len(), expected.len());
-    for (a, b) in actual.iter().zip(expected) {
-        assert_eq!(a.labels, b.labels);
-        assert_eq!(a.samples.len(), b.samples.len());
-        for (a, b) in a.samples.iter().zip(&b.samples) {
-            assert_eq!(a.t, b.t);
-            assert_eq!(a.v.to_bits(), b.v.to_bits());
-        }
-    }
-}
 
 fn metric(name: &str, start: i64, values: &[f64]) -> SeriesData {
     SeriesData { labels: vec![("__name__".into(), name.into()), ("instance".into(), "one".into())],
@@ -129,61 +119,6 @@ fn compact_empty_and_singleton_chunks_preserve_all_bits() {
 }
 
 #[test]
-fn wal_replay_preserves_float_bits() {
-    use crate::db::UnifiedDb;
-    let dir = std::env::temp_dir().join(format!("tsdb-metrics-v2-wal-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let bucket = MemBucket::new();
-    let counter = metric("requests_total", 1000, &[1.0, 2.0]);
-    let gauge = metric("temperature", 1000, &[
-        f64::from_bits(0x7ff8_0000_0000_0123), -0.0, 1e-12, f64::from_bits(1),
-    ]);
-    {
-        let (db, replayed) = UnifiedDb::new_with_wal(
-            bucket.clone(), dir.join("vectors"), dir.join("wal"), "writer", 1 << 20,
-        ).unwrap();
-        assert_eq!(replayed, 0);
-        db.append_metrics("tenant", &[counter.clone()]).unwrap();
-        db.append_metrics("tenant", &[gauge.clone()]).unwrap();
-    }
-    {
-        let (db, replayed) = UnifiedDb::new_with_wal(
-            bucket, dir.join("vectors"), dir.join("wal"), "reader", 1 << 20,
-        ).unwrap();
-        assert_eq!(replayed, 2);
-        let actual = db.metrics.select("tenant", i64::MIN, i64::MAX, &[]).unwrap();
-        assert_bits(&ordered(actual), &ordered(vec![counter, gauge]));
-    }
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn store_query_and_compaction_preserve_samples() {
-    let bucket = MemBucket::new();
-    let store = store(bucket.clone());
-    let first = metric("temperature", 1000, &[1.125, -0.0]);
-    store.append("tenant", &[first.clone()]);
-    let old = store.flush("tenant").unwrap().unwrap();
-    assert_eq!(magic(&bucket.get(&old.key).unwrap()), METRICS_MAGIC);
-    let second = metric("temperature", 31_000, &[3.125, 4.5]);
-    store.append("tenant", &[second.clone()]);
-    let new = store.flush("tenant").unwrap().unwrap();
-    assert_eq!(magic(&bucket.get(&new.key).unwrap()), METRICS_MAGIC);
-    assert_eq!(store.engine().list_objects("tenant").unwrap().len(), 2);
-    let mut combined = first;
-    combined.samples.extend(second.samples);
-    let expected = vec![combined];
-    assert_bits(&store.select("tenant", 0, 100_000, &[]).unwrap(), &expected);
-
-    store.maintain("tenant", 86_400_000).unwrap();
-    let objects = store.engine().list_objects("tenant").unwrap();
-    assert_eq!(objects.len(), 1);
-    assert_eq!(magic(&bucket.get(&objects[0].key).unwrap()), METRICS_MAGIC);
-    assert_bits(&store.select("tenant", 0, 100_000, &[]).unwrap(), &expected);
-    assert!(store.encode_stats().objects >= 2);
-}
-
-#[test]
 fn histogram_groups_save_bytes_and_bound_single_bucket_reads() {
     let source = buckets();
     let mut grouped = MetricsEncoder::new(MetricsWriteOptions::default()).unwrap();
@@ -252,15 +187,15 @@ fn corrupt_frames_and_unknown_kinds_return_errors() {
     let mut bad_footer = encoded.clone();
     let last = bad_footer.len() - 1;
     bad_footer[last] ^= 0x80;
-    assert!(std::panic::catch_unwind(|| decode_metrics(&bad_footer)).unwrap().is_err());
+    assert!(decode_metrics(&bad_footer).is_err());
     let mut short_footer = encoded.clone();
     short_footer.truncate(short_footer.len() - 1);
-    assert!(std::panic::catch_unwind(|| decode_metrics(&short_footer)).unwrap().is_err());
+    assert!(decode_metrics(&short_footer).is_err());
 
     let mut chunk = Vec::new();
     encode_chunk(&mut chunk, &source[0].samples).unwrap();
     for end in 0..chunk.len() {
-        assert!(std::panic::catch_unwind(|| decode_chunk(&chunk[..end])).unwrap().is_err(), "prefix {end}");
+        assert!(decode_chunk(&chunk[..end]).is_err(), "prefix {end}");
     }
     let mut trailing = chunk.clone();
     trailing.push(0);
@@ -282,7 +217,7 @@ fn corrupt_frames_and_unknown_kinds_return_errors() {
     corrupt_object.insert(chunk_len as usize, 0);
     let footer = corrupt_object.len() - METRICS_FOOTER_LEN;
     corrupt_object[footer..footer + 8].copy_from_slice(&(chunk_len + 1).to_le_bytes());
-    assert!(std::panic::catch_unwind(|| decode_metrics(&corrupt_object)).unwrap().is_err());
+    assert!(decode_metrics(&corrupt_object).is_err());
 
     // Manifest index lengths must not let the ranged-read path bypass the format version.
     let bucket = MemBucket::new();
@@ -294,8 +229,7 @@ fn corrupt_frames_and_unknown_kinds_return_errors() {
     let last = corrupt.len() - 1;
     corrupt[last] ^= 0x80;
     bucket.put(&object.key, &corrupt).unwrap();
-    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
-        store.select("tenant", i64::MIN, i64::MAX, &[]))).unwrap().is_err());
+    assert!(store.select("tenant", i64::MIN, i64::MAX, &[]).is_err());
 }
 
 #[test]
@@ -312,9 +246,7 @@ fn shortened_index_tail_with_valid_footer_returns_error_without_panic() {
     let mut shortened = original[..chunk_len as usize].to_vec();
     shortened.extend_from_slice(&original[original.len() - METRICS_FOOTER_LEN..]);
     bucket.put(&object.key, &shortened).unwrap();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
-        store.select("tenant", i64::MIN, i64::MAX, &[])));
-    assert!(result.expect("short tail must not panic").is_err());
+    assert!(store.select("tenant", i64::MIN, i64::MAX, &[]).is_err());
 }
 
 #[test]

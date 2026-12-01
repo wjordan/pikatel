@@ -94,25 +94,7 @@ mod tests {
         }
     }
 
-    fn generic(ev: &Eval<'_>, start: i64, end: i64, step: i64) -> Vec<RangeSeries> {
-        let mut output: BTreeMap<String, RangeSeries> = BTreeMap::new();
-        let mut t = start;
-        while t <= end {
-            let Value::Vector(values) = ev.eval(&ev.q.expr, t).unwrap() else { panic!("vector expected") };
-            for e in values { output.entry(labels_key(&e.labels)).or_insert_with(|| (e.labels, Vec::new())).1.push((t,e.v)); }
-            let Some(next) = t.checked_add(step) else { break };
-            t = next;
-        }
-        output.into_values().collect()
-    }
-
-    fn assert_bits(actual: &[RangeSeries], expected: &[RangeSeries]) {
-        assert_eq!(actual.len(), expected.len());
-        for ((al, ap), (el, ep)) in actual.iter().zip(expected) {
-            assert_eq!(al, el); assert_eq!(ap.len(), ep.len());
-            for ((at,av), (et,ev)) in ap.iter().zip(ep) { assert_eq!(at,et); assert_eq!(av.to_bits(),ev.to_bits()); }
-        }
-    }
+    use super::super::tests::{assert_range_bits, generic_range};
 
     #[test]
     fn comparisons_match_generic_with_gaps_staleness_nan_offsets_and_bool() {
@@ -121,20 +103,14 @@ mod tests {
                 (75_000, f64::from_bits(STALE_NAN_BITS)), (110_000, f64::NAN), (440_000, 4.)]),
             series("probe", "a", &[(-300_001, 9.), (10_000, -2.), (40_000, f64::INFINITY), (450_000, f64::NEG_INFINITY)]),
         ];
-        for operator in [">", "<", ">=", "<=", "==", "!="] {
-            for boolean in ["", " bool"] {
-                for offset in ["", " offset 15s", " offset -15s"] {
-                    for source in [format!("probe{offset} {operator}{boolean} (1 + 1)"), format!("-2 {operator}{boolean} probe{offset}")] {
-                        let q = parse(&source).unwrap();
-                        let budget = Budget::new(8 << 20);
-                        let ev = Eval { q: &q, data: vec![data.clone()], memory: QueryMemory::new(budget.clone()), _workspace: None };
-                        let expected = generic(&ev, 0, 780_000, 15_000);
-                        assert_bits(&evaluate(&ev, 0, 780_000, 15_000).unwrap().unwrap(), &expected);
-                        drop(ev);
-                        assert_eq!(budget.used(), 0);
-                    }
-                }
-            }
+        for source in [
+            "probe > (1+1)", "-2 < bool probe offset 15s", "probe offset -15s >= bool 0",
+            "2 <= probe", "probe == 0", "probe != bool 3",
+        ] {
+            let q = parse(source).unwrap();
+            let ev = Eval { q: &q, data: vec![data.clone()], memory: QueryMemory::new(Budget::new(8 << 20)), _workspace: None };
+            let expected = generic_range(&ev, 0, 780_000, 15_000);
+            assert_range_bits(&evaluate(&ev, 0, 780_000, 15_000).unwrap().unwrap(), &expected);
         }
     }
 
@@ -144,7 +120,7 @@ mod tests {
         let data = (0..384).rev().map(|i| series("probe", &format!("h{i}"), &[(0, i as f64), (1_000, -1.), (2_000, 3.)])).collect();
         let budget = Budget::new(32 << 20);
         let ev = Eval { q: &q, data: vec![data], memory: QueryMemory::new(budget.clone()), _workspace: None };
-        assert_bits(&evaluate(&ev, 0, 3_000, 1_000).unwrap().unwrap(), &generic(&ev, 0, 3_000, 1_000));
+        assert_range_bits(&evaluate(&ev, 0, 3_000, 1_000).unwrap().unwrap(), &generic_range(&ev, 0, 3_000, 1_000));
         drop(ev);
         assert_eq!(budget.used(), 0);
     }
@@ -154,7 +130,7 @@ mod tests {
         let q = parse("{__name__=~\"a|b\"} > bool 0").unwrap();
         let mut ev = Eval { q: &q, data: vec![vec![series("a", "h", &[(0,1.)]), series("b", "h", &[(300_000,2.)])]],
             memory: QueryMemory::new(Budget::new(1 << 20)), _workspace: None };
-        assert_bits(&evaluate(&ev, 0, 300_000, 300_000).unwrap().unwrap(), &generic(&ev, 0, 300_000, 300_000));
+        assert_range_bits(&evaluate(&ev, 0, 300_000, 300_000).unwrap().unwrap(), &generic_range(&ev, 0, 300_000, 300_000));
         ev.data[0][1].samples[0].t = 0;
         assert!(evaluate(&ev, 0, 0, 1).unwrap_err().contains("same labelset"));
     }

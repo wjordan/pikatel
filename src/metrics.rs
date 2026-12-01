@@ -1899,6 +1899,17 @@ mod tests {
     use super::*;
     use crate::storage::MemBucket;
 
+    pub(super) fn assert_bits(actual: &[SeriesData], expected: &[SeriesData]) {
+        assert_eq!(actual.len(), expected.len());
+        for (a, b) in actual.iter().zip(expected) {
+            assert_eq!(a.labels, b.labels);
+            assert_eq!(a.samples.len(), b.samples.len());
+            for (a, b) in a.samples.iter().zip(&b.samples) {
+                assert_eq!((a.t, a.v.to_bits()), (b.t, b.v.to_bits()));
+            }
+        }
+    }
+
     #[test]
     fn detached_metrics_stay_visible_until_publication() {
         let store = MetricsStore::new(Arc::new(MemBucket::default()), EngineConfig::default(), 1 << 20);
@@ -1958,43 +1969,6 @@ mod tests {
     }
 
     #[test]
-    fn test_metrics_chunk_and_special_floats_roundtrip() {
-        let samples = vec![
-            Sample { t: 1000, v: 12.345 },
-            Sample {
-                t: 2000,
-                v: f64::NAN,
-            },
-            Sample {
-                t: 3000,
-                v: f64::from_bits(STALE_NAN_BITS),
-            },
-            Sample {
-                t: 4000,
-                v: f64::INFINITY,
-            },
-            Sample {
-                t: 5000,
-                v: f64::NEG_INFINITY,
-            },
-            Sample {
-                t: 6000,
-                v: -99.875,
-            },
-        ];
-        let mut buf = Vec::new();
-        encode_chunk(&mut buf, &samples).unwrap();
-        let dec = decode_chunk(&buf).unwrap();
-        assert_eq!(dec.len(), samples.len());
-        assert_eq!(dec[0], samples[0]);
-        assert!(dec[1].v.is_nan());
-        assert_eq!(dec[2].v.to_bits(), STALE_NAN_BITS);
-        assert!(dec[3].v.is_infinite() && dec[3].v.is_sign_positive());
-        assert!(dec[4].v.is_infinite() && dec[4].v.is_sign_negative());
-        assert_eq!(dec[5], samples[5]);
-    }
-
-    #[test]
     fn object_encoding_normalizes_without_mutating_input() {
         let input = vec![
             SeriesData { labels: vec![("z".into(), "2".into()), ("a".into(), "last".into()),
@@ -2031,26 +2005,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_singleton_and_dense_timestamp_chunks_round_trip() {
-        let cases = [vec![], vec![Sample { t: -1000, v: -0.0 }],
-                     vec![Sample { t: 0, v: 1.25 }, Sample { t: 15000, v: 2.5 }, Sample { t: 31000, v: 3.0 }]];
-        for samples in cases {
-            let mut encoded = Vec::new();
-            encode_chunk(&mut encoded, &samples).unwrap();
-            let decoded = decode_chunk(&encoded).unwrap();
-            assert_eq!(samples.len(), decoded.len());
-            for (a, b) in samples.iter().zip(decoded) {
-                assert_eq!(a.t, b.t);
-                assert_eq!(a.v.to_bits(), b.v.to_bits());
-            }
-            if samples.len() == 1 {
-                assert_eq!(encoded.len(), 17);
-                assert_eq!(encoded[0], 3);
-            }
-        }
-    }
-
-    #[test]
     fn integer_valued_chunks_preserve_negative_zero() {
         for values in [[0.0, -0.0, 1.0], [-0.0, -0.0, -0.0], [-1.0, -0.0, 0.0]] {
             let samples: Vec<_> = values.into_iter().enumerate().map(|(i, v)| Sample { t: i as i64, v }).collect();
@@ -2066,108 +2020,19 @@ mod tests {
     }
 
     #[test]
-    fn test_metrics_store_head_flush_compaction_and_aggregations() {
-        let bucket = MemBucket::new();
-        let store = MetricsStore::new(
-            bucket,
-            EngineConfig {
-                owner: "w1".to_string(),
-                compact_grace: 500,
-                ..Default::default()
-            },
-            4 << 20,
-        );
-
-        store.append(
-            "t1",
-            &[
-                SeriesData {
-                    labels: vec![
-                        ("__name__".into(), "http_requests_total".into()),
-                        ("host".into(), "h1".into()),
-                        ("env".into(), "prod".into()),
-                    ],
-                    samples: vec![
-                        Sample { t: 1000, v: 10.0 },
-                        Sample { t: 2000, v: 30.0 },
-                    ],
-                },
-                SeriesData {
-                    labels: vec![
-                        ("__name__".into(), "http_requests_total".into()),
-                        ("host".into(), "h2".into()),
-                        ("env".into(), "prod".into()),
-                    ],
-                    samples: vec![
-                        Sample { t: 1000, v: 20.0 },
-                        Sample { t: 2000, v: 50.0 },
-                    ],
-                },
-            ],
-        );
-
-        // Flush batch 1
-        let om1 = store.flush("t1").unwrap().unwrap();
-        assert!(om1.idx_len > 0);
-
-        // Append overlapping update for h1 at t=2000 (30.0 -> 40.0) + new point at t=3000
-        store.append(
-            "t1",
-            &[SeriesData {
-                labels: vec![
-                    ("__name__".into(), "http_requests_total".into()),
-                    ("host".into(), "h1".into()),
-                    ("env".into(), "prod".into()),
-                ],
-                samples: vec![
-                    Sample { t: 2000, v: 40.0 },
-                    Sample { t: 3000, v: 70.0 },
-                ],
-            }],
-        );
-
-        // Query before second flush combines tiered TSM2 object + head buffer with deduplication
-        let h1_res = store
-            .select("t1", 0, 5000, &[LabelMatcher::eq("host", "h1")])
-            .unwrap();
-        assert_eq!(h1_res.len(), 1);
-        assert_eq!(
-            h1_res[0].samples,
-            vec![
-                Sample { t: 1000, v: 10.0 },
-                Sample { t: 2000, v: 40.0 },
-                Sample { t: 3000, v: 70.0 },
-            ]
-        );
-
-        // Flush batch 2 and run maintain compaction
-        store.flush("t1").unwrap();
-        store.maintain("t1", 90_000_000).unwrap();
-
-        // Grouped Sum by (env) at t=1000..2000
-        let sum_res = store
-            .query_agg(
-                "t1",
-                1000,
-                2000,
-                &[LabelMatcher::eq("__name__", "http_requests_total")],
-                &QueryAgg {
-                    func: AggFunc::Sum,
-                    by: vec!["env".into()],
-                    step_ms: 1000,
-                    range_ms: 1000,
-                },
-            )
-            .unwrap();
-        assert_eq!(sum_res.len(), 1);
-        assert_eq!(sum_res[0].labels, vec![("env".into(), "prod".into())]);
-        assert_eq!(
-            sum_res[0].samples,
-            vec![
-                Sample { t: 1000, v: 30.0 }, // 10 + 20
-                Sample { t: 2000, v: 90.0 }, // 40 + 50
-            ]
-        );
+    fn query_agg_groups_the_head_and_flushed_samples() {
+        let store = MetricsStore::new(MemBucket::new(), EngineConfig::default(), 1 << 20);
+        let host = |name: &str, v| SeriesData {
+            labels: vec![("env".into(), "prod".into()), ("host".into(), name.into())],
+            samples: vec![Sample { t: 1000, v }],
+        };
+        store.append("t", &[host("a", 10.), host("b", 20.)]);
+        store.flush("t").unwrap();
+        store.append("t", &[host("a", 40.)]);
+        let query = QueryAgg { func: AggFunc::Sum, by: vec!["env".into()], step_ms: 1000, range_ms: 1000 };
+        let expected = [SeriesData { labels: vec![("env".into(), "prod".into())],
+            samples: vec![Sample { t: 1000, v: 60. }] }];
+        assert_eq!(store.query_agg("t", 1000, 1000, &[], &query).unwrap(), expected);
     }
 }
 

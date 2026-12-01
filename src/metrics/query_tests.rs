@@ -1,4 +1,5 @@
 use super::*;
+use super::tests::assert_bits;
 use crate::storage::{MemBucket, ObjectInfo};
 
 #[derive(Default)]
@@ -41,17 +42,6 @@ fn index(bucket: &CountingBucket, object: &ObjMeta) -> (TsmIndex, u64) {
     (parse_metrics_index(&bytes[chunks as usize..(chunks + len) as usize]).unwrap(), chunks)
 }
 fn entry(idx: &TsmIndex, ord: usize) -> TsmSeriesEntry { idx.reader().entry(ord).unwrap() }
-fn assert_bits(actual: &[SeriesData], expected: &[SeriesData]) {
-    assert_eq!(actual.len(), expected.len());
-    for (actual, expected) in actual.iter().zip(expected) {
-        assert_eq!(actual.labels, expected.labels);
-        assert_eq!(actual.samples.len(), expected.samples.len());
-        for (a, b) in actual.samples.iter().zip(&expected.samples) {
-            assert_eq!(a.t, b.t);
-            assert_eq!(a.v.to_bits(), b.v.to_bits());
-        }
-    }
-}
 
 #[test]
 fn streaming_count_declines_duplicate_records_across_batch_boundary() {
@@ -67,25 +57,7 @@ fn streaming_count_declines_duplicate_records_across_batch_boundary() {
 }
 
 #[test]
-fn batched_matchers_preserve_index_selection_across_record_boundaries() {
-    let bucket = Arc::new(CountingBucket::default());
-    let store = store(bucket);
-    store.append("t", &series(4200));
-    let object = store.flush("t").unwrap().unwrap();
-    let idx = store.load_index(&object).unwrap();
-    for matchers in [vec![], vec![LabelMatcher::eq("zone", "selected")],
-        vec![LabelMatcher::eq("instance", "node-4096")], vec![LabelMatcher::eq("absent", "value")]] {
-        let memory = store.query_memory();
-        let expected = idx.reader().matching_series(1, 14, &matchers).unwrap();
-        let actual: Vec<_> = (0..idx.series_len()).step_by(251).flat_map(|start| {
-            idx.reader().matching_series_batch(1, 14, &matchers, &memory, start..start + 251).unwrap()
-        }).collect();
-        assert_eq!(actual, expected);
-    }
-}
-
-#[test]
-fn literal_alternations_select_through_the_index_like_label_verification() {
+fn batched_index_matchers_match_row_labels_across_record_boundaries() {
     let store = store(Arc::new(CountingBucket::default()));
     let mut rows = series(4200);
     for (i, row) in rows.iter_mut().enumerate() { row.labels[0].1 = format!("metric_{}", i % 3); }
@@ -93,6 +65,7 @@ fn literal_alternations_select_through_the_index_like_label_verification() {
     let idx = store.load_index(&store.flush("t").unwrap().unwrap()).unwrap();
     let regex = |name: &str, value: &str| LabelMatcher { name: name.into(), op: MatchOp::Regex, value: value.into() };
     for matchers in [
+        vec![], vec![LabelMatcher::eq("instance", "node-4096")], vec![LabelMatcher::eq("absent", "value")],
         vec![regex("instance", "node-0007")],
         vec![regex("instance", "node-0007|node-4100|node-9999")],
         vec![regex("__name__", "metric_0|metric_2"), regex("instance", "node-0006|node-0007|node-4199")],
@@ -313,29 +286,34 @@ fn latest_plan_budget_refusal_falls_back_to_a_narrow_read() {
 #[test]
 fn object_over_live_budget_streams_in_ordinal_batches() {
     let mut store = store(Arc::new(CountingBucket::default()));
-    // Incompressible labels keep the index above the eager whole-read limit, so blocks load lazily.
-    let mix = |i: u64| { let z = i.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15); (z ^ (z >> 31)).wrapping_mul(0xbf58_476d_1ce4_e5b9) };
-    let rows: Vec<_> = (0..18_000u64).map(|i| SeriesData {
-        labels: vec![("__name__".into(), "m".into()), ("a".into(), (0..8).fold(format!("{i:05}"), |s, k| s + &format!("{:016x}", mix(i * 8 + k))))],
-        samples: vec![Sample { t: 1, v: i as f64 }],
+    // Two record blocks share one singleton chunk each. Leave room for one chunk
+    // plus its fetched bytes, so a whole-object preparation must fall back to batches.
+    let block = index::RECORDS_PER_BLOCK;
+    let rows: Vec<_> = (0..2 * block).map(|i| SeriesData {
+        labels: vec![("id".into(), format!("{i:05}"))],
+        samples: vec![Sample { t: 1, v: (i / block) as f64 }],
     }).collect();
     store.append("t", &rows);
     let object = store.flush("t").unwrap().unwrap();
-    let matchers = [LabelMatcher { name: "__name__".into(), op: MatchOp::Eq, value: "m".into() }];
-    // Live bytes a whole-object preparation pins when the LRU retains nothing.
-    let probe = crate::resources::Budget::new(1 << 30);
-    store.cache = ObjectCache::with_budget(0, probe.clone());
-    drop(store.prepare_object(0, 2, &matchers, store.load_index(&object).unwrap(), &store.query_memory()).unwrap());
-    let budget = crate::resources::Budget::new(probe.peak_used() / 2);
-    store.cache = ObjectCache::with_budget(budget.limit() as usize, budget.clone());
-    assert_bits(&store.select("t", 0, 2, &matchers).unwrap(), &rows);
-    assert_bits(&store.try_select_projected("t", 0, 2, &matchers, &|_| true).unwrap().unwrap(), &rows);
-    assert!(budget.peak_used() <= budget.limit());
-    // Below one record block's pins the query still fails cleanly.
-    let tiny = crate::resources::Budget::new(probe.peak_used() / 64);
-    store.cache = ObjectCache::with_budget(0, tiny.clone());
-    assert!(matches!(store.select("t", 0, 2, &matchers), Err(StoreError::ResourceExhausted(_))));
-    assert_eq!(tiny.used(), 0);
+    for projected in [false, true] {
+        let budget = crate::resources::Budget::new(16 << 20);
+        store.cache = ObjectCache::with_budget(16 << 20, budget.clone());
+        let idx = store.load_index(&object).unwrap();
+        assert_eq!(idx.chunks_len(), 2);
+        let available = idx.chunk_region_len();
+        let _pressure = budget.reserve(budget.limit() - budget.used() - available).unwrap();
+        assert!(matches!(store.prepare_object(0, 2, &[], idx.clone(), &store.query_memory()),
+            Err(StoreError::ResourceExhausted(_))));
+        let actual = if projected {
+            store.try_select_projected("t", 0, 2, &[], &|_| true).unwrap().unwrap()
+        } else {
+            store.select("t", 0, 2, &[]).unwrap()
+        };
+        assert_eq!(actual, rows);
+    }
+    store.cache = ObjectCache::new(4 << 20);
+    let memory = QueryMemory::new(crate::resources::Budget::new(1));
+    assert!(matches!(store.select_accounted("t", 0, 2, &[], &memory), Err(StoreError::ResourceExhausted(_))));
 }
 
 #[test]

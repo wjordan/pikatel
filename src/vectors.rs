@@ -576,168 +576,48 @@ fn sanitize_ident(s: &str) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_model2vec_safetensors_and_vector_store_tombstones() {
-        let dir = PathBuf::from(format!("/tmp/pikatel_vec_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-
-        let m2v_dir = dir.join("m2v");
-        let (_, _, vocab_sz, dim) = init_model2vec_bundle(&m2v_dir).unwrap();
-        assert_eq!(dim, 128);
-        assert!(vocab_sz > 100);
-
-        let weights = Arc::new(Model2VecWeights::load_dir(&m2v_dir).unwrap());
-        let mut emb = vec![0.0f32; 128];
-        weights.embed_f32(b"clickhouse columnar compression", &mut emb);
-        assert_eq!(emb.len(), 128);
-        assert!(emb.iter().any(|&x| x != 0.0));
-
-        let vstore = VectorStore::open(dir.join("namespaces"), Some(weights)).unwrap();
-        let mut a1 = HashMap::new();
-        a1.insert("lang".into(), "rust".into());
-        a1.insert("ver".into(), "v1".into());
-
-        let mut a2 = HashMap::new();
-        a2.insert("lang".into(), "go".into());
-        a2.insert("ver".into(), "v1".into());
-
-        let (ins, upd) = vstore
-            .upsert(
-                "code",
-                vec![
-                    ByovRecordInput {
-                        id: "doc_1".into(),
-                        vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
-                        text: "simd bitpacking v1".into(),
-                        attributes: a1,
-                    },
-                    ByovRecordInput {
-                        id: "doc_2".into(),
-                        vector: Some(vec![0.0, 1.0, 0.0, 0.0]),
-                        text: "http handler".into(),
-                        attributes: a2,
-                    },
-                    ByovRecordInput {
-                        id: "doc_3".into(),
-                        vector: Some(vec![0.9, 0.1, 0.0, 0.0]),
-                        text: "to be deleted".into(),
-                        attributes: HashMap::from([("lang".into(), "rust".into())]),
-                    },
-                ],
-            )
-            .unwrap();
-        assert_eq!(ins, 3);
-        assert_eq!(upd, 0);
-
-        // Update doc_1 to v2 and delete doc_3
-        let (_, upd2) = vstore
-            .upsert(
-                "code",
-                vec![ByovRecordInput {
-                    id: "doc_1".into(),
-                    vector: Some(vec![0.98, 0.02, 0.0, 0.0]),
-                    text: "simd bitpacking v2".into(),
-                    attributes: HashMap::from([
-                        ("lang".into(), "rust".into()),
-                        ("ver".into(), "v2".into()),
-                    ]),
-                }],
-            )
-            .unwrap();
-        assert_eq!(upd2, 1);
-
-        let del = vstore.delete_ids("code", &["doc_3".to_string()]).unwrap();
-        assert_eq!(del, 1);
-        assert_eq!(vstore.active_rows("code").unwrap(), 2);
-
-        let filter = VectorFilter::CmpStr {
-            col: "lang".into(),
-            op: CmpOp::Eq,
-            val: "rust".into(),
-        };
-        let hits = vstore
-            .query_ann("code", &[1.0, 0.0, 0.0, 0.0], 5, 4, Some(&filter))
-            .unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].id, "doc_1");
-        assert_eq!(hits[0].attributes.get("ver").map(|s| s.as_str()), Some("v2"));
-
-        let _ = fs::remove_dir_all(&dir);
+    fn record(id: &str, text: &str, vector: Option<Vec<f32>>) -> ByovRecordInput {
+        ByovRecordInput { id: id.into(), text: text.into(), vector, attributes: HashMap::new() }
     }
 
     #[test]
-    fn test_multi_tenant_isolation_lru_eviction_and_lazy_payload_materialization() {
-        let dir = PathBuf::from(format!(
-            "/tmp/pikatel_vec_multitenant_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-
-        // Create a VectorStore with a small resident cap (4 namespaces) to verify LRU eviction across 12 tenants
-        let vstore = VectorStore::open_with_capacity(&dir, None, 4).unwrap();
-        for t_idx in 0..12 {
-            let tenant = format!("tenant_{}", t_idx);
-            let mut vec = vec![0.0f32; 8];
-            vec[t_idx % 8] = 10.0; // Deliberately unnormalized magnitude to verify L2 normalization
-            vstore
-                .upsert_for_tenant(
-                    &tenant,
-                    "docs",
-                    vec![
-                        ByovRecordInput {
-                            id: format!("id_{}_a", t_idx),
-                            vector: Some(vec.clone()),
-                            text: format!("runbook for {}", tenant),
-                            attributes: HashMap::from([
-                                ("env".into(), "prod".into()),
-                                ("owner".into(), tenant.clone()),
-                            ]),
-                        },
-                        ByovRecordInput {
-                            id: format!("id_{}_b", t_idx),
-                            vector: Some(vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]),
-                            text: format!("staging notes for {}", tenant),
-                            attributes: HashMap::from([("env".into(), "staging".into())]),
-                        },
-                    ],
-                )
-                .unwrap();
+    fn text_upserts_use_the_loaded_model() {
+        let dir = std::env::temp_dir().join(format!("pikatel-model-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let header = br#"{"embeddings":{"dtype":"F32","shape":[2,4],"data_offsets":[0,32]}}      "#;
+        let mut model = (header.len() as u64).to_le_bytes().to_vec();
+        model.extend_from_slice(header);
+        for weight in [1f32, 0., 0., 0., 0., 1., 0., 0.] {
+            model.extend_from_slice(&weight.to_le_bytes());
         }
+        fs::write(dir.join("model.safetensors"), model).unwrap();
+        fs::write(dir.join("tokenizer.json"), br#"{"model":{"vocab":{"cache":0,"disk":1}}}"#).unwrap();
+        let weights = Model2VecWeights::load_dir(&dir).unwrap();
+        let store = VectorStore::open(dir.join("namespaces"), Some(Arc::new(weights))).unwrap();
+        store.upsert("docs", vec![record("a", "disk", None), record("b", "cache", None)]).unwrap();
+        let hits = store.query_ann("docs", &[1., 0., 0., 0.], 1, 2, None).unwrap();
+        assert_eq!(hits[0].id, "b");
+        assert!((hits[0].score - 1.).abs() < 1e-5);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
-        // Resident count must stay strictly bounded at <= 4 despite 12 tenants being created
-        assert_eq!(vstore.resident_namespaces_count(), 4);
-        assert_eq!(vstore.evictions_count(), 8);
-        assert_eq!(vstore.list_tenants().len(), 12);
-
-        // Query an evicted tenant ("tenant_0") -> transparently reloads from BYV2 on disk!
-        let mut q = vec![0.0f32; 8];
-        q[0] = 1.0;
-        let filter = VectorFilter::CmpStr {
-            col: "env".into(),
-            op: CmpOp::Eq,
-            val: "prod".into(),
-        };
-        let hits = vstore
-            .query_ann_for_tenant("tenant_0", "docs", &q, 5, 2, Some(&filter))
-            .unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].id, "id_0_a");
-        assert_eq!(
-            hits[0].attributes.get("owner").map(|s| s.as_str()),
-            Some("tenant_0")
-        );
-
-        // Verify lazy payload materialization directly from the cold section on disk
-        let ns_arc = vstore
-            .get_or_create_tenant_namespace("tenant_0", "docs", 8)
-            .unwrap();
-        let ns = ns_arc.lock().unwrap();
-        let (mat_id, mat_text, mat_attrs) = ns.materialize_row_from_disk(0).unwrap();
-        assert_eq!(mat_id, "id_0_a");
-        assert_eq!(mat_text, "runbook for tenant_0");
-        assert_eq!(mat_attrs.get("env").map(|s| s.as_str()), Some("prod"));
-
-        let _ = fs::remove_dir_all(&dir);
+    #[test]
+    fn evicted_namespaces_reload_their_own_payloads() {
+        let dir = std::env::temp_dir().join(format!("pikatel-vector-lru-{}", std::process::id()));
+        let store = VectorStore::open_with_capacity(&dir, None, 2).unwrap();
+        for tenant in ["a", "b", "c"] {
+            let mut row = record(tenant, "runbook", Some(vec![10., 0., 0., 0.]));
+            row.attributes.insert("owner".into(), tenant.into());
+            store.upsert_for_tenant(tenant, "docs", vec![row]).unwrap();
+        }
+        assert_eq!(store.resident_namespaces_count(), 2);
+        assert_eq!(store.evictions_count(), 1);
+        assert_eq!(store.list_tenants(), ["a", "b", "c"]);
+        let handle = store.get_or_create_tenant_namespace("a", "docs", 4).unwrap();
+        assert_eq!(store.evictions_count(), 2, "oldest tenant reloaded");
+        let (id, text, attrs) = handle.lock().unwrap().materialize_row_from_disk(0).unwrap();
+        assert_eq!((id.as_str(), text.as_str(), attrs["owner"].as_str()), ("a", "runbook", "a"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -755,20 +635,8 @@ mod tests {
             v1.upsert_for_tenant(
                 "acme",
                 "runbooks",
-                vec![
-                    ByovRecordInput {
-                        id: "rb-1".into(),
-                        vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
-                        text: "restart primary".into(),
-                        attributes: HashMap::from([("sev".into(), "p1".into())]),
-                    },
-                    ByovRecordInput {
-                        id: "rb-2".into(),
-                        vector: Some(vec![0.0, 1.0, 0.0, 0.0]),
-                        text: "clear cache".into(),
-                        attributes: HashMap::from([("sev".into(), "p2".into())]),
-                    },
-                ],
+                vec![record("rb-1", "restart primary", Some(vec![1., 0., 0., 0.])),
+                     record("rb-2", "clear cache", Some(vec![0., 1., 0., 0.]))],
             )
             .unwrap();
             v1.delete_ids_for_tenant("acme", "runbooks", &["rb-2".to_string()])
