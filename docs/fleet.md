@@ -63,7 +63,7 @@ The default accepts the same placement and concurrency fields as a named tenant.
 
 A gateway selects a writer by hashing `X-Tsdb-Source`, or by round robin when the header is absent. Use a stable source ID to preserve locality. Omit it to distribute a hot source across the pool. Tenant placement is explicit: small tenants can share a writer pool; large tenants can have separate pools. Gateways can be replicated behind one application endpoint.
 
-The server accepts HTTP. Use a TLS reverse proxy for public access; member URLs support HTTP and HTTPS. Fleet membership and credentials are loaded at startup.
+Set `--listen=127.0.0.1` to bind only loopback behind a local proxy. The server accepts HTTP. Use a TLS reverse proxy for public access; member URLs support HTTP and HTTPS. Fleet membership and credentials are loaded at startup.
 
 ## ownership and durability
 
@@ -73,7 +73,7 @@ A successful ingest response means a writer has accepted ownership. With WAL ena
 
 The gateway acknowledges the writer's response and keeps no forwarding queue. A failed or ambiguous request returns an error. Clients retain failed batches and retry with backoff. The next retry can select another writer after a writer failure; the gateway never automatically repeats an ambiguous write. Delivery is at-least-once, and a crash between upload and WAL retirement stores rows twice. Metrics merge duplicate series/timestamps; conflicting values across writers have no global write ordering. Log rows equal in stream, timestamp, line and fields are one row to row queries and compaction, while aggregations count stored copies ([duplicate rules](storage.md#assumptions)).
 
-Writers flush on the interval or head size threshold. Defaults are 2 minutes and 128 MiB. Metrics use admitted head bytes for the size threshold; logs and traces use their head estimates. Each tenant and signal has at most one upload in progress, preserving metric overwrite order. In-flight uploads remain visible and charged until completion. Failed uploads restore the head. Checkpointing retries deferred heads and commits dirty manifests before retiring covered WAL segments.
+Writers flush on the interval or head size threshold. Defaults are 10 minutes and 128 MiB. Metrics use admitted head bytes for the size threshold; logs and traces use their head estimates. Each tenant and signal has at most one upload in progress, preserving metric overwrite order. In-flight uploads remain visible and charged until completion. Failed uploads restore the head. Checkpointing retries deferred heads and commits dirty manifests before retiring covered WAL segments.
 
 Periodic maintenance runs separately, every 60 seconds by default. Fleet workers maintain locally owned tenants. At startup, a writer in the default pool lists each signal root to find its own tenants with stored data. Standalone workers list the bucket for stored tenants on their first pass and every ten minutes after. `--maintain-ms=0` disables maintenance; `--flush-ms=0` disables periodic flushing and checkpoints. Size-triggered flushing remains enabled unless `--head-flush-bytes=0`.
 

@@ -467,6 +467,7 @@ pub struct S3Config {
     /// `https://host[:port]`, `http://host[:port]`, or bare `host:port` (plain HTTP).
     pub endpoint: String,
     pub region: String,
+    /// Bucket name, optionally followed by a slash and an object key prefix.
     pub bucket: String,
     pub access_key: String,
     pub secret_key: String,
@@ -787,6 +788,9 @@ pub struct S3Bucket {
     cfg: S3Config,
     ep: Endpoint,
     host: String,
+    bucket_uri: String,
+    object_uri: String,
+    prefix: String,
     /// Idle keep-alive connections to `ep`; each sits between complete responses.
     pool: Mutex<Vec<Conn>>,
     /// Whether the endpoint enforces PUT preconditions (`If-None-Match` / `If-Match`).
@@ -799,7 +803,15 @@ impl S3Bucket {
     pub fn new(cfg: S3Config) -> Result<Arc<Self>, StoreError> {
         let ep = Endpoint::parse(&cfg.endpoint).map_err(StoreError::Io)?;
         let host = ep.host_header();
-        Ok(Arc::new(Self { cfg, ep, host, pool: Mutex::new(Vec::new()), conditional: AtomicBool::new(true) }))
+        let location = cfg.bucket.strip_suffix('/').unwrap_or(&cfg.bucket);
+        let (bucket, prefix) = location.split_once('/').unwrap_or((location, ""));
+        if bucket.is_empty() || location.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return Err(StoreError::Io("invalid S3 bucket/prefix".into()));
+        }
+        let bucket_uri = format!("/{}", aws_uri_encode(bucket, false));
+        let prefix = if prefix.is_empty() { String::new() } else { format!("{prefix}/") };
+        let object_uri = format!("{bucket_uri}/{}", aws_uri_encode(&prefix, true));
+        Ok(Arc::new(Self { cfg, ep, host, bucket_uri, object_uri, prefix, pool: Mutex::new(Vec::new()), conditional: AtomicBool::new(true) }))
     }
 
     /// Computes AWS Signature Version 4 `Authorization` header value.
@@ -954,11 +966,7 @@ impl S3Bucket {
 
     /// Path-style URI with each key segment SigV4-encoded; also the request-line path.
     fn uri_for_key(&self, key: &str) -> String {
-        format!(
-            "/{}/{}",
-            aws_uri_encode(&self.cfg.bucket, false),
-            aws_uri_encode(key.trim_start_matches('/'), true)
-        )
+        format!("{}{}", self.object_uri, aws_uri_encode(key.trim_start_matches('/'), true))
     }
 }
 
@@ -1010,7 +1018,7 @@ fn xml_unescape(s: &str) -> String {
     out
 }
 
-fn parse_list_entries(xml: &str, out: &mut Vec<ObjectInfo>) -> Result<(), StoreError> {
+fn parse_list_entries(xml: &str, prefix: &str, out: &mut Vec<ObjectInfo>) -> Result<(), StoreError> {
     let mut rest = xml;
     while let Some(c_pos) = rest.find("<Contents>") {
         let after_open = &rest[c_pos + "<Contents>".len()..];
@@ -1023,8 +1031,13 @@ fn parse_list_entries(xml: &str, out: &mut Vec<ObjectInfo>) -> Result<(), StoreE
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
             let etag = xml_unescape(extract_xml_tag(block, "ETag").unwrap_or(""));
+            let mut key = xml_unescape(k);
+            if !key.starts_with(prefix) {
+                return Err(StoreError::Corrupt("S3 listed an object outside the configured prefix".into()));
+            }
+            key.drain(..prefix.len());
             out.push(ObjectInfo {
-                key: xml_unescape(k),
+                key,
                 size: sz,
                 etag: etag.trim_matches('"').to_string(),
             });
@@ -1156,24 +1169,25 @@ impl ObjectStore for S3Bucket {
     }
 
     fn list_small(&self, prefix: &str, after: &str, limit: usize) -> Result<Option<Vec<ObjectInfo>>, StoreError> {
-        let uri = format!("/{}", aws_uri_encode(&self.cfg.bucket, false));
+        let prefix = format!("{}{prefix}", self.prefix);
         let limit_text = limit.to_string();
-        let params = [("list-type", "2"), ("max-keys", limit_text.as_str()), ("prefix", prefix), ("start-after", after)];
-        let (status, _, body) = self.request("GET", &uri, &params, &[], &[])?;
+        let after = format!("{}{after}", self.prefix);
+        let params = [("list-type", "2"), ("max-keys", limit_text.as_str()), ("prefix", prefix.as_str()), ("start-after", after.as_str())];
+        let (status, _, body) = self.request("GET", &self.bucket_uri, &params, &[], &[])?;
         // A store or its prefix policy can support only the narrower listings.
         if matches!(status, 400 | 403 | 501) { return Ok(None); }
         if !(200..300).contains(&status) { return Err(StoreError::Io(format!("S3 LIST status {status}"))); }
         let xml = String::from_utf8_lossy(&body);
         if extract_xml_tag(&xml, "IsTruncated") != Some("false") { return Ok(None); }
         let mut infos = Vec::new();
-        parse_list_entries(&xml, &mut infos)?;
+        parse_list_entries(&xml, &self.prefix, &mut infos)?;
         Ok((infos.len() <= limit).then_some(infos))
     }
 
     fn known_empty(&self, prefix: &str) -> Result<bool, StoreError> {
-        let uri = format!("/{}", aws_uri_encode(&self.cfg.bucket, false));
-        let params = [("list-type", "2"), ("max-keys", "1"), ("prefix", prefix)];
-        let (status, _, body) = self.request("GET", &uri, &params, &[], &[])?;
+        let prefix = format!("{}{prefix}", self.prefix);
+        let params = [("list-type", "2"), ("max-keys", "1"), ("prefix", prefix.as_str())];
+        let (status, _, body) = self.request("GET", &self.bucket_uri, &params, &[], &[])?;
         if matches!(status, 400 | 403 | 501) { return Ok(false); }
         if !(200..300).contains(&status) { return Err(StoreError::Io(format!("S3 LIST status {status}"))); }
         let xml = String::from_utf8_lossy(&body);
@@ -1181,20 +1195,20 @@ impl ObjectStore for S3Bucket {
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>, StoreError> {
-        let uri = format!("/{}", aws_uri_encode(&self.cfg.bucket, false));
+        let prefix = format!("{}{prefix}", self.prefix);
         let mut out = Vec::new();
         let mut token: Option<String> = None;
         loop {
-            let mut params = vec![("list-type", "2"), ("prefix", prefix)];
+            let mut params = vec![("list-type", "2"), ("prefix", prefix.as_str())];
             if let Some(t) = &token {
                 params.push(("continuation-token", t));
             }
-            let (status, _, body) = self.request("GET", &uri, &params, &[], &[])?;
+            let (status, _, body) = self.request("GET", &self.bucket_uri, &params, &[], &[])?;
             if !(200..300).contains(&status) {
                 return Err(StoreError::Io(format!("S3 LIST status {}", status)));
             }
             let xml = String::from_utf8_lossy(&body);
-            parse_list_entries(&xml, &mut out)?;
+            parse_list_entries(&xml, &self.prefix, &mut out)?;
             if extract_xml_tag(&xml, "IsTruncated") != Some("true") {
                 break;
             }
@@ -4072,11 +4086,18 @@ mod tests {
             (resp, false)
         };
         let (addr, accepts) = fake_http_server(Arc::new(handler));
-        let s3 = S3Bucket::new(test_s3_config(addr)).unwrap();
+        let unscoped = S3Bucket::new(test_s3_config(addr.clone())).unwrap();
+        unscoped.put("pg/unrelated", b"private").unwrap();
+        let mut cfg = test_s3_config(addr);
+        cfg.bucket = "test-bucket/shared/tenant scope".into();
+        let s3 = S3Bucket::new(cfg).unwrap();
 
         s3.put("metrics/t1/raw/o1.tsm", b"hello-s3-object-world").unwrap();
         assert_eq!(s3.get("metrics/t1/raw/o1.tsm").unwrap(), b"hello-s3-object-world");
         assert_eq!(s3.get_range("metrics/t1/raw/o1.tsm", 6, 9).unwrap(), b"s3-object");
+        assert_eq!(unscoped.get("shared/tenant scope/metrics/t1/raw/o1.tsm").unwrap(), b"hello-s3-object-world");
+        assert!(s3.known_empty("unused/").unwrap());
+        assert!(!s3.known_empty("metrics/").unwrap());
         let st = s3.stat("metrics/t1/raw/o1.tsm").unwrap();
         assert_eq!((st.size, st.etag.as_str()), (21, "abc123"));
         assert!(matches!(s3.stat("metrics/missing"), Err(StoreError::NotFound(_))));
@@ -4106,7 +4127,7 @@ mod tests {
         s3.delete("metrics/t1/raw/o1.tsm").unwrap();
         assert!(matches!(s3.get("metrics/t1/raw/o1.tsm"), Err(StoreError::NotFound(_))));
         // The first put probes preconditions beside it, possibly on a second connection.
-        assert!(accepts.load(Ordering::SeqCst) <= 2, "sequential requests share keep-alive conns");
+        assert!(accepts.load(Ordering::SeqCst) <= 3, "sequential requests share keep-alive conns");
     }
 
     #[test]

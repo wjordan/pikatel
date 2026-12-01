@@ -83,7 +83,7 @@ fn print_help() {
     println!();
     println!("SUBCOMMANDS:");
     println!("  serve, up [dir]         Start the unified HTTP server + background compactor & WAL");
-    println!("                          Flags: --port=8080 --flush-ms=120000 --no-wal --wal-sync=1s|batch|off --dir=/tmp/pikatel-data");
+    println!("                          Flags: --listen=0.0.0.0 --port=8080 --flush-ms=600000 --no-wal --wal-sync=1s|batch|off --dir=/tmp/pikatel-data");
     println!("                                 --owner=owner-1 --manifest-interval-ms=5000 --retire-delay-ms=5000 --head-flush-bytes=134217728");
     println!("                                 --compaction=adaptive|fixed");
     println!("                                 --s3-bucket=tsdb [--s3-region=us-east-1] [--s3-endpoint=http://localhost:9000]");
@@ -410,6 +410,11 @@ fn main() {
                 })
                 .and_then(|s| s.parse::<u16>().ok())
                 .unwrap_or(8080);
+            let listen: std::net::IpAddr = parse_flag_val(&args[2..], "--listen=")
+                .unwrap_or_else(|| "0.0.0.0".into()).parse().unwrap_or_else(|_| {
+                    eprintln!("--listen requires an IPv4 or IPv6 address"); std::process::exit(2);
+                });
+            let addr = std::net::SocketAddr::new(listen, port).to_string();
             let fleet = parse_flag_val(&args[2..], "--fleet=").map(|path| {
                 fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| pikatel::fleet::Fleet::from_json(&bytes))
                     .unwrap_or_else(|e| { eprintln!("fleet: {e}"); std::process::exit(2); })
@@ -464,7 +469,6 @@ fn main() {
             } else {
                 None
             };
-            let addr = format!("0.0.0.0:{}", port);
             println!(
                 "pikatel unified server listening on http://{} (dir={}, wal={}, wal_sync={}, flush_ms={})",
                 addr,
