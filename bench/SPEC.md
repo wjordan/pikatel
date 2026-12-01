@@ -245,6 +245,16 @@ stored bytes for each month kept (1, 3, 6 or 12) at S3 Standard, or gp3 for an e
 local disk. It uses a signal's streamed benchmarks where pikatel has them and says so
 where it has only the burst ones. Queries, memory and idle machines are not priced.
 
+## ranked log search
+
+For a paired log-ranking measurement, run `python3 bench/ranked_search.py target/release/pikatel`.
+It ingests distinct issue and pull request titles from the prepared GH Archive 20k
+corpus. It queries the settled store through native BM25 and MCP hybrid search.
+Each seeded query draws three words that occur in other titles but together identify
+one source title. The run checks the top 20, reports mean reciprocal rank, and measures
+one cold query and 24 different warm queries per mode. This measures known-title
+retrieval. Paraphrase relevance and vector-namespace ANN recall need separate ground truth.
+
 ## Other seeds
 
 `--seed N` (default 1) picks the query parameters. A seed other than 1 also takes each
