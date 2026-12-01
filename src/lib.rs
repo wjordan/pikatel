@@ -21,6 +21,7 @@ pub mod text;
 pub mod remote_write;
 pub mod resources;
 pub mod promql;
+mod promql_batch;
 mod query_parallel;
 pub mod server;
 pub mod sql;

@@ -77,6 +77,24 @@ Add `consistency=archive` to query only committed object manifests. This remains
 
 Live manifest revisions avoid retransmitting unchanged object lists. Metadata caches are bounded. Each owner currently supplies its full object manifest when its revision changes; very large manifests can reach the snapshot limit. Published objects are immutable; fleet writers default to a ten-minute deletion grace for pinned query plans. Keep the grace longer than query execution and catalog staleness. Queries that outlive it may fail explicitly on deleted objects.
 
+### batch PromQL queries
+
+`POST /api/v1/query_batch` accepts 1 to 64 expressions for one tenant. For a live batch, each writer supplies the samples needed by all expressions in one snapshot. The coordinator evaluates each expression against that shared view.
+
+```json
+{
+  "time": 1700000000,
+  "queries": [
+    {"refId": "requests", "query": "sum by (service) (requests_total)"},
+    {"refId": "workers", "query": "max by (service) (active_workers)"}
+  ]
+}
+```
+
+Send the body as `application/json`. Omit `time` to use the coordinator's current time. For a range, replace `time` with `"start": 1700000000, "end": 1700000300, "step": "30s"`. Timestamps are Unix seconds. Each `refId` must be unique within the batch.
+
+An HTTP 200 response contains a `results` object keyed by `refId`. Each value is the usual Prometheus success or error response for that expression. An invalid envelope or time grid returns HTTP 400 before fan-out. If a required writer is unavailable, the live batch returns HTTP 503. Use `?consistency=archive` to query committed objects without contacting writers.
+
 ## resource limits
 
 | setting | default | scope |

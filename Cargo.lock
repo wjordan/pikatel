@@ -1815,6 +1815,8 @@ dependencies = [
  "log-object",
  "resource-budget",
  "rustls",
+ "serde",
+ "serde_json",
  "telemetry-digest",
  "tikv-jemalloc-sys",
  "tikv-jemallocator",

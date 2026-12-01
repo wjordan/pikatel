@@ -1074,13 +1074,19 @@ impl MetricsStore {
         let pending = self.pending.lock().unwrap();
         let mut rows = Vec::new();
         let mut take = |labels: Labels, samples: &[Sample], ordered: bool| -> Result<(), StoreError> {
-            if let Some([q]) = filter.metrics.as_deref().filter(|_| ordered) {
-                if !q.matchers.iter().all(|m| m.matches_labels(&labels)) { return Ok(()); }
-                let samples = head_window(samples, true, q.min_t, q.max_t, q.latest);
-                if samples.is_empty() { return Ok(()); }
-                budget.reserve((samples.len() * std::mem::size_of::<Sample>() + labels.iter().map(|(k,v)| k.len()+v.len()+48).sum::<usize>() + 128) as u64)?;
-                rows.push(SeriesData { labels, samples: samples.to_vec() });
-                return Ok(());
+            if let Some(selectors) = filter.metrics.as_deref().filter(|_| ordered) {
+                let mut matching = selectors.iter().filter(|q| q.matchers.iter().all(|m| m.matches_labels(&labels)));
+                let Some(q) = matching.next() else { return Ok(()); };
+                if matching.next().is_none() {
+                    // A selector union retains all values tied at its latest timestamp.
+                    let tied = q.latest && selectors.len() > 1;
+                    let window = head_window(samples, true, q.min_t, q.max_t, q.latest && !tied);
+                    let Some(last) = window.last() else { return Ok(()); };
+                    let window = if tied { &window[window.partition_point(|s| s.t < last.t)..] } else { window };
+                    budget.reserve((window.len() * std::mem::size_of::<Sample>() + labels.iter().map(|(k,v)| k.len()+v.len()+48).sum::<usize>() + 128) as u64)?;
+                    rows.push(SeriesData { labels, samples: window.to_vec() });
+                    return Ok(());
+                }
             }
             let selected: Option<Vec<_>> = filter.metrics.as_ref().map(|sels| sels.iter().filter(|s| s.matchers.iter().all(|m| m.matches_labels(&labels)))
                 .map(|q| (q, q.latest.then(|| samples.iter().filter(|s| q.min_t <= s.t && s.t <= q.max_t).map(|s| s.t).max()).flatten())).collect());

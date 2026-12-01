@@ -277,6 +277,139 @@ fn gateway_ownership_live_query_and_spoof_rejection_over_http() {
 }
 
 #[test]
+fn instant_and_range_batches_take_one_snapshot_per_writer() {
+    use serde_json::{Value, json};
+
+    let dir = Dir::new();
+    let bucket = MemBucket::new();
+    let listeners = ["w0", "w1"].map(|id| (id, TcpListener::bind("127.0.0.1:0").unwrap()));
+    let members: Vec<_> = listeners
+        .iter()
+        .map(|(id, l)| (*id, format!("http://{}", l.local_addr().unwrap())))
+        .collect();
+    let mut workers = Vec::new();
+    let mut writers = Vec::new();
+    for (i, (id, listener)) in listeners.into_iter().enumerate() {
+        let writer = db(bucket.clone(), &dir, id);
+        let series = |name: &str, times: &[i64]| SeriesData {
+            labels: vec![("__name__".into(), name.into()), ("host".into(), id.into())],
+            samples: times
+                .iter()
+                .map(|&t| Sample {
+                    t: t * 1000,
+                    v: (t * (i as i64 + 1)) as f64,
+                })
+                .collect(),
+        };
+        writer
+            .append_metrics(
+                "t",
+                &[
+                    series("up", &[1, 8, 14, 19]),
+                    series("events", &[1, 7, 8, 14, 19]),
+                    series("unrelated", &(0..1024).collect::<Vec<_>>()),
+                ],
+            )
+            .unwrap();
+        // Fetching unrelated heads would exceed this writer's snapshot limit.
+        let mut fleet = Fleet::from_json(&config(id, "writer", &members)).unwrap();
+        Arc::get_mut(&mut fleet).unwrap().max_snapshot_bytes = 2048;
+        let server = crate::server::HttpServer::new(writer.clone())
+            .with_fleet(fleet)
+            .unwrap();
+        writers.push(writer);
+        workers.push(std::thread::spawn(move || {
+            server.serve_listener(listener, Some(1)).unwrap()
+        }));
+    }
+    let fleet = Fleet::from_json(&config("g", "gateway", &members)).unwrap();
+    let gateway = crate::server::HttpServer::new(db(bucket, &dir, "g"))
+        .with_fleet(fleet.clone())
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = Client::new(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        Duration::from_millis(250),
+    )
+    .unwrap();
+    let worker = std::thread::spawn(move || gateway.serve_listener(listener, Some(1)).unwrap());
+    let post = |path: &str, body: &Value| -> Value {
+        let response = client
+            .request(
+                "POST",
+                path,
+                &[
+                    ("Authorization", "Bearer tenant-key"),
+                    ("Content-Type", "application/json"),
+                ],
+                &serde_json::to_vec(body).unwrap(),
+                1 << 20,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        serde_json::from_slice(&response.body).unwrap()
+    };
+    let snapshots = || -> [u64; 2] {
+        std::array::from_fn(|i| fleet.members[i].client.snapshot_requests.load(Ordering::Relaxed))
+    };
+    let queries = [
+        ("load", "sum(up)", ["24", "42", "57"]),
+        (
+            "history",
+            r#"sum(sum_over_time(events{host="w0"}[6s] offset 5s))"#,
+            ["1", "15", "14"],
+        ),
+    ];
+    let items = queries.map(|(id, query, _)| json!({"refId": id, "query": query}));
+    for (path, window, range) in [
+        ("/api/v1/query", json!({"time": 20}), false),
+        ("/api/v1/query_range", json!({"start": 10, "end": 20, "step": 5}), true),
+    ] {
+        let mut body = window.clone();
+        body["queries"] = json!(items);
+        let before = snapshots();
+        let batch = post("/api/v1/query_batch", &body);
+        assert_eq!(snapshots(), before.map(|n| n + 1));
+        let results = batch["results"].as_object().unwrap();
+        assert_eq!(results.len(), queries.len());
+        for (id, query, expected) in queries {
+            let mut single = window.clone();
+            single["query"] = json!(query);
+            assert_eq!(results[id], post(path, &single), "{query}");
+            let points = [10, 15, 20].into_iter().zip(expected).collect::<Vec<_>>();
+            let row = if range {
+                json!({"metric": {}, "values": points})
+            } else {
+                json!({"metric": {}, "value": points[2]})
+            };
+            assert_eq!(results[id]["data"]["result"], json!([row]), "{query}");
+        }
+        assert_eq!(snapshots(), before.map(|n| n + 1 + queries.len() as u64));
+    }
+    for writer in writers {
+        writer.flush_metrics("t").unwrap();
+    }
+    let before = snapshots();
+    let archive = post("/api/v1/query_batch?consistency=archive", &json!({"time":20, "queries":items}));
+    for (id, _, expected) in queries {
+        assert_eq!(archive["results"][id]["data"]["result"][0]["value"], json!([20, expected[2]]));
+    }
+    assert_eq!(snapshots(), before);
+    drop(client);
+    worker.join().unwrap();
+    drop(fleet);
+    for worker in workers {
+        worker.join().unwrap();
+    }
+}
+
+#[test]
 fn loki_get_body_cannot_change_live_snapshot_pruning() {
     let dir = Dir::new();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -443,6 +576,16 @@ fn snapshot_windows_preserve_latest_values_after_ordering_changes() {
     let d = db(MemBucket::new(), &dir, "w");
     for (t, v) in [(100, 1.), (200, 2.), (200, 3.), (300, 4.)] {
         d.append_metrics("t", &metric(t, v)).unwrap();
+    }
+    let samples = [Sample { t: 100, v: 1. }, Sample { t: 200, v: 2. }, Sample { t: 200, v: 3. }];
+    for (window, expected) in [
+        (r#""time":0.2"#, &samples[1..]),
+        (r#""start":0.1,"end":0.2,"step":0.1"#, &samples[..]),
+    ] {
+        let body = format!(r#"{{{window},"queries":[{{"refId":"A","query":"up"}},{{"refId":"B","query":"other"}}]}}"#);
+        let filter = HeadFilter::for_request("/api/v1/query_batch?now_ms=0", body.as_bytes());
+        let snapshot = d.owned_snapshot("t", [0; 3], 1, &filter, 1 << 20).unwrap();
+        assert_eq!(snapshot.metrics[0].samples, expected);
     }
     for stage in 0..3 {
         if stage == 1 {

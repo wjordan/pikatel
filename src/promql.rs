@@ -347,6 +347,8 @@ pub struct Query {
 }
 
 impl Query {
+    fn supports_range(&self) -> bool { matches!(self.ty, Ty::Scalar | Ty::Vector) }
+
     pub(crate) fn head_selections(&self, times: Option<(i64, i64)>) -> Vec<crate::fleet::HeadSelection> {
         self.sels.iter().map(|s| {
             let (min_t, max_t) = times.map_or((i64::MIN, i64::MAX), |(start, end)|
@@ -1356,7 +1358,7 @@ pub fn eval_range(store: &MetricsStore, tenant: &str, q: &Query, start: i64, end
 
 fn eval_range_accounted(store: &MetricsStore, tenant: &str, q: &Query, start: i64, end: i64, step: i64, memory: &QueryMemory) -> Result<Vec<RangeSeries>, String> {
     if step <= 0 { return Err("range query step must be positive".into()); }
-    if !matches!(q.ty, Ty::Scalar | Ty::Vector) {
+    if !q.supports_range() {
         return Err(format!("invalid expression type {:?} for range query, must be scalar or instant vector", ty_name(q.ty)));
     }
     if let Some(series) = prepared_range::evaluate(store, tenant, q, start, end, step, memory)? { return Ok(series); }
@@ -1630,10 +1632,23 @@ fn streaming_count(store: &MetricsStore, tenant: &str, q: &Query, t: i64, memory
 /// but the encoding itself has run by then.
 pub(crate) fn http_query_accounted(store: &MetricsStore, tenant: &str, range: bool, params: &HashMap<String, String>, memory: &QueryMemory) -> Result<Body, String> {
     let src = params.get("query").map(String::as_str).unwrap_or("");
-    memory.charge(src.len().saturating_mul(32).saturating_add(4096))?;
-    let q = parse(src).map_err(|e| format!("invalid parameter \"query\": {e}"))?;
-    let mut out = String::from("{\"status\":\"success\",\"data\":{\"resultType\":");
-    if range {
+    let q = parse_accounted(src, memory)?;
+    let window = QueryWindow::parse(range, params, || std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64))?;
+    query_body(store, tenant, q, window, memory)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum QueryWindow {
+    Instant(i64),
+    Range { start: i64, end: i64, step: i64 },
+}
+
+impl QueryWindow {
+    pub(crate) fn parse(range: bool, params: &HashMap<String, String>, now_ms: impl FnOnce() -> i64) -> Result<Self, String> {
+        if !range {
+            return Ok(Self::Instant(parse_time(params, "time")?.unwrap_or_else(now_ms)));
+        }
         let start = parse_time(params, "start")?.ok_or("missing parameter \"start\"")?;
         let end = parse_time(params, "end")?.ok_or("missing parameter \"end\"")?;
         let step = match params.get("step").map(|s| s.trim()).filter(|s| !s.is_empty()) {
@@ -1654,18 +1669,38 @@ pub(crate) fn http_query_accounted(store: &MetricsStore, tenant: &str, range: bo
         if (end as i128 - start as i128) / step as i128 > MAX_POINTS as i128 {
             return Err("exceeded maximum resolution of 11,000 points per timeseries. Try decreasing the query resolution (?step=XX)".into());
         }
-        let series = eval_range_accounted(store, tenant, &q, start, end, step, memory)?;
-        return Ok(Body::Stream(Box::new(move |sink| {
-            sink.out.push_str(MATRIX_HEAD);
-            json_matrix(sink, series.iter().map(|(l, p)| (l, p.iter().copied())))?;
-            sink.out.push_str("]}}");
-            Ok(())
-        })));
+        Ok(Self::Range { start, end, step })
     }
-    let t = match parse_time(params, "time")? {
-        Some(t) => t,
-        None => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64),
+
+    pub(crate) fn head_selections(self, q: &Query) -> Vec<crate::fleet::HeadSelection> {
+        let bounds = match self {
+            Self::Instant(t) => (t, t),
+            Self::Range { start, end, .. } if q.supports_range() => (start, end),
+            Self::Range { .. } => return Vec::new(),
+        };
+        q.head_selections(Some(bounds))
+    }
+}
+
+pub(crate) fn parse_accounted(src: &str, memory: &QueryMemory) -> Result<Query, String> {
+    memory.charge(src.len().saturating_mul(32).saturating_add(4096))?;
+    parse(src).map_err(|e| format!("invalid parameter \"query\": {e}"))
+}
+
+pub(crate) fn query_body(store: &MetricsStore, tenant: &str, q: Query, timing: QueryWindow, memory: &QueryMemory) -> Result<Body, String> {
+    let t = match timing {
+        QueryWindow::Instant(t) => t,
+        QueryWindow::Range { start, end, step } => {
+            let series = eval_range_accounted(store, tenant, &q, start, end, step, memory)?;
+            return Ok(Body::Stream(Box::new(move |sink| {
+                sink.out.push_str(MATRIX_HEAD);
+                json_matrix(sink, series.iter().map(|(l, p)| (l, p.iter().copied())))?;
+                sink.out.push_str("]}}");
+                Ok(())
+            })));
+        }
     };
+    let mut out = String::from("{\"status\":\"success\",\"data\":{\"resultType\":");
     match (&q.ty, &q.expr) {
         (Ty::Str, Expr::Str(s)) => {
             out.push_str("\"string\",\"result\":");

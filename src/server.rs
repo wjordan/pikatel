@@ -327,6 +327,15 @@ fn handle_request(db: &Arc<UnifiedDb>, stream: &mut TcpStream, token: Option<&st
         raw_body
     };
 
+    // Resolve the batch before fan-out so writers prune against the coordinator's clock.
+    let batch_now = (path == crate::promql_batch::PATH).then(crate::text::profile_store::now_ms);
+    let batch = if let Some(now) = batch_now {
+        match prepare_batch(method, body, now) {
+            Ok(batch) => Some(batch),
+            Err(r) => return close(write_response(stream, r.status, r.content_type, &r.body, false)),
+        }
+    } else { None };
+
     // Every owner evaluates an implicit instant query against the coordinator's timestamp.
     let pinned_query;
     let query_str = if fleet_tenant.is_some() && path == "/api/v1/query" && !prometheus_params(query_str, body).contains_key("time") {
@@ -334,7 +343,10 @@ fn handle_request(db: &Arc<UnifiedDb>, stream: &mut TcpStream, token: Option<&st
         pinned_query = format!("{query_str}&time={}.{:03}", now / 1000, now % 1000);
         pinned_query.as_str()
     } else { query_str };
-    let query_target = format!("{path}?{query_str}");
+    let query_target = match batch_now {
+        Some(now) => format!("{path}?now_ms={now}"),
+        None => format!("{path}?{query_str}"),
+    };
     let view;
     let db = if let (Some(fleet), Some(selected)) = (fleet, fleet_tenant) {
         if !ingest {
@@ -347,15 +359,22 @@ fn handle_request(db: &Arc<UnifiedDb>, stream: &mut TcpStream, token: Option<&st
             let query_body = if method == "GET" && path.starts_with("/loki/api/") { &[][..] } else { body };
             view = match fleet.query_view(db, selected, mask, archive, &query_target, query_body) {
                 Ok(view) => Arc::new(view),
+                Err(e) if batch.is_some() => {
+                    let r = prom_error_response(503, "unavailable", &e);
+                    return close(write_response(stream, r.status, r.content_type, &r.body, false));
+                }
                 Err(e) => return close(write_json_response(stream, 503, &format!("{{\"error\":{e:?}}}"))),
             };
             &view
         } else { db }
     } else { db };
 
-    let resp = crate::ingest_pb::route(db, method, path, query_str, &tenant, &content_type, body, request_memory)
-        .unwrap_or_else(|| dispatch_stream(db, method, path, query_str, &tenant, &accept, body));
-    let request = || format!("{method} {query_target} {}", String::from_utf8_lossy(&body[..body.len().min(512)]));
+    let resp = match batch {
+        Some(batch) => batch_response(db, &tenant, batch),
+        None => crate::ingest_pb::route(db, method, path, query_str, &tenant, &content_type, body, request_memory)
+            .unwrap_or_else(|| dispatch_stream(db, method, path, query_str, &tenant, &accept, body)),
+    };
+    let request = || format!("{method} {raw_target} {}", String::from_utf8_lossy(&body[..body.len().min(512)]));
     send(stream, resp, keep, http11, &request).map(|()| kept)
 }
 
@@ -484,7 +503,27 @@ pub(crate) fn streamed(encode: Encode, piece: usize) -> Vec<u8> {
 /// Prometheus pairs 503 with `unavailable`: a retryable server condition, not bad input.
 pub(crate) fn prom_error(e: String) -> Resp {
     let (status, kind) = if e.starts_with("resource exhausted:") { (503, "unavailable") } else { (400, "bad_data") };
-    Resp::json(status, format!("{{\"status\":\"error\",\"errorType\":\"{kind}\",\"error\":{e:?}}}"))
+    prom_error_response(status, kind, &e)
+}
+
+fn prom_error_response(status: u16, kind: &str, message: &str) -> Resp {
+    let mut out = format!("{{\"status\":\"error\",\"errorType\":\"{kind}\",\"error\":");
+    crate::api_loki::json_str(&mut out, message);
+    out.push('}');
+    Resp::json(status, out)
+}
+
+fn prepare_batch(method: &str, body: &[u8], now_ms: i64) -> Result<crate::promql_batch::Batch, Resp> {
+    if method != "POST" {
+        return Err(prom_error_response(405, "bad_data", "use POST for a batch query"));
+    }
+    crate::promql_batch::Batch::parse(body, now_ms).map_err(prom_error)
+}
+
+fn batch_response(db: &UnifiedDb, tenant: &str, batch: crate::promql_batch::Batch) -> Resp {
+    let memory = db.metrics.query_memory();
+    let body = batch.evaluate(db.metrics.clone(), tenant, &memory);
+    Resp { query_memory: Some(memory), ..Resp::json_body(body, prom_error) }
 }
 
 /// `dispatch` with bodies collected, for in-process callers.
@@ -551,6 +590,12 @@ pub(crate) fn dispatch_stream(
     accept: &str,
     body: &[u8],
 ) -> Resp {
+    if path == crate::promql_batch::PATH {
+        return match prepare_batch(method, body, crate::text::profile_store::now_ms()) {
+            Ok(batch) => batch_response(db, tenant, batch),
+            Err(resp) => resp,
+        };
+    }
     if method == "POST" && path == "/v1/sql" {
         if !crate::sql_addon::AVAILABLE { return Resp::json(501, format!("{{\"error\":{:?}}}", crate::sql_addon::DISABLED)); }
         let result = (|| {

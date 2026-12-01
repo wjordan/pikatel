@@ -67,6 +67,8 @@ pub(crate) struct Client {
     endpoint: Endpoint,
     pool: Mutex<Vec<Conn>>,
     timeout: Duration,
+    #[cfg(test)]
+    snapshot_requests: AtomicU64,
 }
 impl Client {
     pub fn new(url: &str, timeout: Duration) -> Result<Self, String> {
@@ -79,6 +81,8 @@ impl Client {
             endpoint: Endpoint::parse(url)?,
             pool: Mutex::new(Vec::new()),
             timeout,
+            #[cfg(test)]
+            snapshot_requests: AtomicU64::new(0),
         })
     }
     pub fn request(
@@ -109,6 +113,10 @@ impl Client {
         let retry = read_only && pooled.is_some();
         let exchange = |mut conn: Conn| -> Result<storage::HttpResponse, String> {
             conn.set_timeout(self.timeout).map_err(|e| e.to_string())?;
+            #[cfg(test)]
+            if path == SNAPSHOT_PATH {
+                self.snapshot_requests.fetch_add(1, Ordering::Relaxed);
+            }
             conn.write_all(request.as_bytes())
                 .and_then(|_| conn.write_all(body))
                 .and_then(|_| conn.flush())
@@ -473,6 +481,12 @@ pub(crate) struct HeadSelection {
 impl HeadFilter {
     fn for_request(target: &str, body: &[u8]) -> Self {
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        if path == crate::promql_batch::PATH
+            && let Some(now) = query.strip_prefix("now_ms=").and_then(|v| v.parse().ok())
+            && let Ok(batch) = crate::promql_batch::Batch::parse(body, now)
+        {
+            return Self { metrics: Some(batch.head_selections()), ..Default::default() };
+        }
         if matches!(path, "/api/v1/query" | "/api/v1/query_range") {
             let params = crate::server::prometheus_params(query, body);
             if let Some(q) = params
