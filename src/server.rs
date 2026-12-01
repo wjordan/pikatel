@@ -199,7 +199,11 @@ fn handle_request(db: &Arc<UnifiedDb>, stream: &mut TcpStream, token: Option<&st
             } else if k.trim().eq_ignore_ascii_case("x-scope-orgid")
                 || k.trim().eq_ignore_ascii_case("x-tenant")
             {
-                tenant = v.trim().to_string();
+                let id = v.trim();
+                if fleet.is_some() && tenant_header && tenant != id {
+                    return close(write_json_response(stream, 400, "{\"error\":\"conflicting tenant headers\"}"));
+                }
+                tenant = id.to_string();
                 tenant_header = true;
             } else if k.trim().eq_ignore_ascii_case("content-encoding")
                 && v.trim().eq_ignore_ascii_case("gzip")
@@ -231,13 +235,13 @@ fn handle_request(db: &Arc<UnifiedDb>, stream: &mut TcpStream, token: Option<&st
         if internal && (target != fleet.node || (fleet.gateway && path != "/_fleet/v1/stats")) {
             return close(write_json_response(stream, 409, "{\"error\":\"writer identity mismatch or forwarding loop\"}"));
         }
-        if !fleet.gateway && !selected.readers.iter().any(|i| fleet.members[*i].id == fleet.node) {
+        if !fleet.gateway && !fleet.is_local_reader(&selected.policy) {
             return close(write_json_response(stream, 403, "{\"error\":\"tenant is not assigned to this writer\"}"));
         }
         if internal && !ingest && path != crate::fleet::SNAPSHOT_PATH && path != "/_fleet/v1/stats" {
             return close(write_json_response(stream, 403, "{\"error\":\"unsupported internal operation\"}"));
         }
-        _permits = match fleet.admit(selected, ingest) {
+        _permits = match fleet.admit(&selected, ingest) {
             Ok(p) => p,
             Err(e) => return close(write_json_response(stream, 503, &format!("{{\"error\":{e:?}}}"))),
         };
@@ -274,7 +278,7 @@ fn handle_request(db: &Arc<UnifiedDb>, stream: &mut TcpStream, token: Option<&st
     }
     let kept = keep.then_some(end);
     let raw_body = &buf[body_start..end];
-    if let (Some(fleet), Some(selected)) = (fleet, fleet_tenant) {
+    if let (Some(fleet), Some(selected)) = (fleet, fleet_tenant.as_ref()) {
         if path == "/_fleet/v1/stats" {
             let counts = db.metrics.engine().bucket().stats();
             let json = format!("{{\"get\":{},\"range_get\":{},\"put\":{},\"list\":{},\"delete\":{},\"head\":{},\"put_bytes\":{},\"get_bytes\":{},\"ingest_retained_bytes\":{},\"wal_retained_bytes\":{}}}",
@@ -348,7 +352,7 @@ fn handle_request(db: &Arc<UnifiedDb>, stream: &mut TcpStream, token: Option<&st
         None => format!("{path}?{query_str}"),
     };
     let view;
-    let db = if let (Some(fleet), Some(selected)) = (fleet, fleet_tenant) {
+    let db = if let (Some(fleet), Some(selected)) = (fleet, fleet_tenant.as_ref()) {
         if !ingest {
             let Some(mask) = crate::fleet::query_mask(path, body) else {
                 return close(write_json_response(stream, 403, "{\"error\":\"operation is not exposed by the tenant service\"}"));

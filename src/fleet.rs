@@ -157,8 +157,12 @@ pub(crate) struct Member {
     client: Client,
     failed_until: Mutex<Option<Instant>>,
 }
+#[derive(Clone)]
 pub(crate) struct Tenant {
     pub id: String,
+    pub policy: Arc<TenantPolicy>,
+}
+pub(crate) struct TenantPolicy {
     token: String,
     pub writers: Vec<usize>,
     pub readers: Vec<usize>,
@@ -173,6 +177,7 @@ pub struct Fleet {
     pub(crate) peer_token: String,
     pub(crate) members: Vec<Member>,
     pub(crate) tenants: Vec<Tenant>,
+    default_tenant: Option<Arc<TenantPolicy>>,
     pub max_snapshot_bytes: u64,
     parallelism: usize,
     queries: Arc<Budget>,
@@ -205,6 +210,7 @@ impl Fleet {
                 "peer_token",
                 "members",
                 "tenants",
+                "default_tenant",
                 "peer_timeout_ms",
                 "peer_parallelism",
                 "query_concurrency",
@@ -257,30 +263,13 @@ impl Fleet {
         }
         let mut seen = HashSet::new();
         let mut keys = HashSet::from([peer_token.clone()]);
-        let mut tenants = Vec::new();
-        for row in cfg
-            .get("tenants")
-            .and_then(JsonVal::as_arr)
-            .ok_or("missing tenants")?
-        {
-            let row = object(row)?;
-            let id = string(row, "id")?.to_owned();
-            fields(
-                row,
-                &[
-                    "id",
-                    "token",
-                    "writers",
-                    "readers",
-                    "archive_owners",
-                    "query_concurrency",
-                    "ingest_concurrency",
-                ],
-            )?;
-            let token = string(row, "token")?.to_owned();
-            if !valid_name(&id) || !seen.insert(id.clone()) {
-                return Err("invalid or repeated tenant id".into());
+        let mut parse_policy = |value: &JsonVal, named: bool| -> Result<Arc<TenantPolicy>, String> {
+            let row = object(value)?;
+            fields(row, &["id", "token", "writers", "readers", "archive_owners", "query_concurrency", "ingest_concurrency"])?;
+            if !named && row.contains_key("id") {
+                return Err("default_tenant takes its id from the request".into());
             }
+            let token = string(row, "token")?.to_owned();
             if !secret(&token) || !keys.insert(token.clone()) {
                 return Err("tenant credentials must be valid and distinct from each other and the peer token".into());
             }
@@ -323,18 +312,28 @@ impl Fleet {
             if archive_owners.iter().any(|o| live_ids.contains(o.as_str())) {
                 return Err("archive owner is also a live member".into());
             }
-            tenants.push(Tenant {
-                id,
+            Ok(Arc::new(TenantPolicy {
                 token,
                 writers,
                 readers,
                 archive_owners,
                 queries: Budget::new(number(row, "query_concurrency", 4, 1024)?),
                 writes: Budget::new(number(row, "ingest_concurrency", 8, 1024)?),
-            });
+            }))
+        };
+        let mut tenants = Vec::new();
+        if let Some(rows) = cfg.get("tenants") {
+            for row in rows.as_arr().ok_or("tenants must be an array")? {
+                let id = string(object(row)?, "id")?.to_owned();
+                if !valid_name(&id) || !seen.insert(id.clone()) {
+                    return Err("invalid or repeated tenant id".into());
+                }
+                tenants.push(Tenant { id, policy: parse_policy(row, true)? });
+            }
         }
-        if tenants.is_empty() || tenants.len() > 4096 {
-            return Err("tenants must contain 1..=4096 entries".into());
+        let default_tenant = cfg.get("default_tenant").map(|v| parse_policy(v, false)).transpose()?;
+        if tenants.len() > 4096 || (tenants.is_empty() && default_tenant.is_none()) {
+            return Err("configure up to 4096 named tenants, a default_tenant, or both".into());
         }
         Ok(Arc::new(Self {
             node,
@@ -342,6 +341,7 @@ impl Fleet {
             peer_token,
             members,
             tenants,
+            default_tenant,
             max_snapshot_bytes: number(cfg, "max_snapshot_bytes", 64 << 20, 256 << 20)?,
             parallelism: number(cfg, "peer_parallelism", 8, 64)? as usize,
             queries: Budget::new(number(cfg, "query_concurrency", 8, 1024)?),
@@ -355,42 +355,60 @@ impl Fleet {
     pub fn local_tenants(&self) -> impl Iterator<Item = &str> {
         self.tenants
             .iter()
-            .filter(|t| t.readers.iter().any(|i| self.members[*i].id == self.node))
+            .filter(|t| self.is_local_reader(&t.policy))
             .map(|t| t.id.as_str())
     }
 
-    pub(crate) fn authorize<'a>(
-        &'a self,
+    pub(crate) fn is_local_reader(&self, policy: &TenantPolicy) -> bool {
+        policy.readers.iter().any(|i| self.members[*i].id == self.node)
+    }
+
+    pub fn register_local_tenants(&self, db: &UnifiedDb) -> Result<(), storage::StoreError> {
+        for id in self.local_tenants() {
+            db.register_tenant(id)?;
+        }
+        if self.default_tenant.as_ref().is_some_and(|p| self.is_local_reader(p)) {
+            let named: HashSet<_> = self.tenants.iter().map(|t| t.id.as_str()).collect();
+            db.register_discovered_tenants(|id| valid_name(id) && !named.contains(id))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn authorize(
+        &self,
         header: &str,
         requested: Option<&str>,
         internal: bool,
-    ) -> Result<&'a Tenant, u16> {
+    ) -> Result<Tenant, u16> {
         if internal {
             if !crate::server::authorized(Some(&self.peer_token), header) {
                 return Err(401);
             }
-            return self
-                .tenants
-                .iter()
-                .find(|t| Some(t.id.as_str()) == requested)
-                .ok_or(403);
+        } else if let Some(tenant) = self.tenants.iter()
+            .find(|t| crate::server::authorized(Some(&t.policy.token), header))
+        {
+            if requested.is_some_and(|id| id != tenant.id) {
+                return Err(403);
+            }
+            return Ok(tenant.clone());
+        } else if !self.default_tenant.as_ref().is_some_and(|policy| crate::server::authorized(Some(&policy.token), header)) {
+            return Err(401);
         }
-        let tenant = self
-            .tenants
-            .iter()
-            .find(|t| crate::server::authorized(Some(&t.token), header))
-            .ok_or(401u16)?;
-        if requested.is_some_and(|id| id != tenant.id) {
-            return Err(403);
+
+        let id = requested.filter(|id| valid_name(id)).ok_or(403u16)?;
+        if let Some(tenant) = self.tenants.iter().find(|t| t.id == id) {
+            // The service credential only covers tenants using the default placement.
+            return if internal { Ok(tenant.clone()) } else { Err(403) };
         }
-        Ok(tenant)
+        let policy = self.default_tenant.as_ref().ok_or(403u16)?;
+        Ok(Tenant { id: id.to_owned(), policy: Arc::clone(policy) })
     }
 
     pub(crate) fn admit(&self, tenant: &Tenant, ingest: bool) -> Result<Vec<Reservation>, String> {
         let quota = if ingest {
-            &tenant.writes
+            &tenant.policy.writes
         } else {
-            &tenant.queries
+            &tenant.policy.queries
         };
         let mut permits = vec![
             quota
@@ -421,16 +439,16 @@ impl Fleet {
         } else {
             hash(source.as_bytes())
         } as usize
-            % tenant.writers.len();
-        let member = (0..tenant.writers.len())
-            .map(|n| &self.members[tenant.writers[(slot + n) % tenant.writers.len()]])
+            % tenant.policy.writers.len();
+        let member = (0..tenant.policy.writers.len())
+            .map(|n| &self.members[tenant.policy.writers[(slot + n) % tenant.policy.writers.len()]])
             .find(|m| {
                 m.failed_until
                     .lock()
                     .unwrap()
                     .is_none_or(|until| until <= Instant::now())
             })
-            .unwrap_or(&self.members[tenant.writers[slot]]);
+            .unwrap_or(&self.members[tenant.policy.writers[slot]]);
         let auth = format!("Bearer {}", self.peer_token);
         let result = member.client.request(
             "POST",
@@ -897,17 +915,17 @@ impl Fleet {
             let results = Mutex::new(Vec::new());
             let work = || loop {
                 let n = next.fetch_add(1, Ordering::Relaxed);
-                let Some(&id) = tenant.readers.get(n) else {
+                let Some(&id) = tenant.policy.readers.get(n) else {
                     break;
                 };
                 let result = self.peer_snapshot(db, tenant, &self.members[id], mask, target, body);
                 if result.is_err() {
-                    next.store(tenant.readers.len(), Ordering::Relaxed);
+                    next.store(tenant.policy.readers.len(), Ordering::Relaxed);
                 }
                 results.lock().unwrap().push((n, result));
             };
             std::thread::scope(|scope| {
-                for _ in 1..self.parallelism.min(tenant.readers.len()) {
+                for _ in 1..self.parallelism.min(tenant.policy.readers.len()) {
                     scope.spawn(&work);
                 }
                 work();
@@ -919,9 +937,9 @@ impl Fleet {
                 combined.merge(snapshot);
             }
         }
-        let mut owners = tenant.archive_owners.clone();
+        let mut owners = tenant.policy.archive_owners.clone();
         if archive_only {
-            owners.extend(tenant.readers.iter().map(|i| self.members[*i].id.clone()));
+            owners.extend(tenant.policy.readers.iter().map(|i| self.members[*i].id.clone()));
         }
         let jobs: Vec<_> = owners
             .into_iter()

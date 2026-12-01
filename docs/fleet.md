@@ -43,7 +43,23 @@ Copy this configuration for each writer, changing `node` to its member ID and `r
 
 `writers` selects gateway ingestion destinations. `readers` declares every writer that can hold this tenant's live data; it defaults to `writers`. Direct collectors belong in `readers` even when gateways never send them traffic. `archive_owners` retains object manifests from retired writers without contacting those processes.
 
-An application sends `Authorization: Bearer <tenant credential>` for both writes and queries. The credential determines the tenant. An optional `X-Scope-OrgID` or `X-Tenant` header must match it. The peer credential authorizes internal forwarding and snapshot requests; keep it private to fleet nodes. It cannot authenticate application requests. `--auth-token` is incompatible with fleet mode.
+For entries in `tenants`, the bearer credential selects the tenant on writes and queries. An optional `X-Scope-OrgID` or `X-Tenant` header must match it. The peer credential authorizes internal forwarding and snapshot requests; keep it private to fleet nodes. It cannot authenticate application requests. `--auth-token` is incompatible with fleet mode.
+
+A trusted service can route new tenants to a shared writer pool. Add this top-level field on each fleet node.
+
+```json
+{
+  "default_tenant": {
+    "token": "replace-with-private-service-credential",
+    "writers": ["w1"],
+    "readers": ["w1", "edge1"]
+  }
+}
+```
+
+The service authenticates its caller, then sends its own bearer credential and the caller's authorized tenant ID in `X-Scope-OrgID`. This credential can read and write **every unlisted tenant**. Keep it on the service. Give tenants that need individual credentials or dedicated writers an explicit entry in `tenants`. Only their own credentials authorize application requests for those IDs.
+
+The default accepts the same placement and concurrency fields as a named tenant. Its concurrency limits apply across the pool. You can omit `tenants` when every tenant uses the default. New IDs must be 1–128 ASCII letters, digits, hyphens, or underscores.
 
 A gateway selects a writer by hashing `X-Tsdb-Source`, or by round robin when the header is absent. Use a stable source ID to preserve locality. Omit it to distribute a hot source across the pool. Tenant placement is explicit: small tenants can share a writer pool; large tenants can have separate pools. Gateways can be replicated behind one application endpoint.
 
@@ -59,7 +75,7 @@ The gateway acknowledges the writer's response and keeps no forwarding queue. A 
 
 Writers flush on the interval or head size threshold. Defaults are 2 minutes and 128 MiB. Metrics use admitted head bytes for the size threshold; logs and traces use their head estimates. Each tenant and signal has at most one upload in progress, preserving metric overwrite order. In-flight uploads remain visible and charged until completion. Failed uploads restore the head. Checkpointing retries deferred heads and commits dirty manifests before retiring covered WAL segments.
 
-Periodic maintenance runs separately, every 60 seconds by default. Fleet workers use locally owned tenants without scanning the bucket for other tenants. Standalone workers list the bucket for stored tenants on their first pass and every ten minutes after. `--maintain-ms=0` disables maintenance; `--flush-ms=0` disables periodic flushing and checkpoints. Size-triggered flushing remains enabled unless `--head-flush-bytes=0`.
+Periodic maintenance runs separately, every 60 seconds by default. Fleet workers maintain locally owned tenants. At startup, a writer in the default pool lists each signal root to find its own tenants with stored data. Standalone workers list the bucket for stored tenants on their first pass and every ten minutes after. `--maintain-ms=0` disables maintenance; `--flush-ms=0` disables periodic flushing and checkpoints. Size-triggered flushing remains enabled unless `--head-flush-bytes=0`.
 
 ## live and archive reads
 

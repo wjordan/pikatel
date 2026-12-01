@@ -1065,6 +1065,12 @@ impl UnifiedDb {
         Ok(())
     }
 
+    pub(crate) fn register_discovered_tenants(&self, include: impl Fn(&str) -> bool) -> Result<(), StoreError> {
+        self.metrics.engine().register_discovered_tenants(&include)?;
+        self.logs.engine().register_discovered_tenants(&include)?;
+        self.traces.logs_store().engine().register_discovered_tenants(&include)
+    }
+
     fn owned_tenants(&self) -> Vec<String> {
         let mut tenants = self.metrics.active_head_tenants();
         tenants.extend(self.logs.active_head_tenants());
@@ -2735,6 +2741,33 @@ mod tests {
         fleet.register_tenant("assigned").unwrap();
         assert_eq!(fleet.background_tenants(true), vec!["assigned"]);
         drop((standalone, fleet));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restart_recovers_only_assigned_tenants_with_this_owners_data() {
+        use crate::storage::{ManifestDoc, MeteredStore, encode_manifest_doc};
+        let dir = std::env::temp_dir().join(format!("owner-discovery-{}", std::process::id()));
+        let bucket = MeteredStore::new(MemBucket::new());
+        let cfg = EngineConfig { owner: "w".into(), read_peers: false, manifest_interval: 100, ..Default::default() };
+        let open = || UnifiedDb::new_with_base_config(bucket.clone(), &dir, cfg.clone(), 1 << 20).unwrap();
+        let first = open();
+        first.append_logs_owned("tail", log_row("pending manifest")).unwrap();
+        first.flush_logs("tail").unwrap();
+        drop(first);
+        bucket.delete("logs/tail/_manifest/w.json").unwrap();
+        let manifest = encode_manifest_doc(&ManifestDoc::default());
+        for key in ["metrics/idle/_manifest/w.json", "traces/peer/_manifest/w2.json", "metrics/moved/_manifest/w.json"] {
+            bucket.put(key, &manifest).unwrap();
+        }
+        bucket.put("metrics/unrelated/raw/w2/19700101/1-1-1.tsm", b"").unwrap();
+        let restarted = open();
+        restarted.register_discovered_tenants(|tenant| tenant != "moved").unwrap();
+        let after_startup = bucket.stats().list;
+        assert_eq!(restarted.background_tenants(true), vec!["idle", "tail"]);
+        assert_eq!(bucket.stats().list, after_startup);
+        assert_eq!(sorted_msgs(&restarted, "tail"), vec![vec!["pending manifest"]]);
+        drop(restarted);
         fs::remove_dir_all(dir).unwrap();
     }
 

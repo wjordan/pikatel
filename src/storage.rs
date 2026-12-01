@@ -2389,6 +2389,26 @@ impl<C: SignalCodec> Engine<C> {
 
     pub fn loaded_tenants(&self) -> Vec<String> { self.state.lock().unwrap().man.keys().cloned().collect() }
 
+    /// Recover idle tenants for this writer after restart, including raw uploads preceding
+    /// the first manifest commit. Ignore other owners sharing the bucket.
+    pub(crate) fn register_discovered_tenants(&self, include: &impl Fn(&str) -> bool) -> Result<(), StoreError> {
+        let root = format!("{}/", self.keys.root);
+        let manifest = format!("_manifest/{}.json", self.cfg.owner);
+        let raw_prefix = format!("{LEVEL_RAW}/{}/", self.cfg.owner);
+        let mut tenants = HashSet::new();
+        for info in self.bucket.list(&root)? {
+            let Some((tenant, key)) = info.key.strip_prefix(&root).and_then(|k| k.split_once('/')) else { continue };
+            if tenants.contains(tenant) { continue; }
+            if key == manifest || (key.starts_with(&raw_prefix) && self.keys.parse_object_key(&info.key).is_some()) {
+                tenants.insert(tenant.to_string());
+            }
+        }
+        for tenant in tenants {
+            if include(&tenant) { self.ensure_loaded(&tenant)?; }
+        }
+        Ok(())
+    }
+
     /// Returns all known tenants currently loaded in memory or present on the bucket.
     pub fn known_tenants(&self) -> Vec<String> {
         let mut set: HashSet<String> = {

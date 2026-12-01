@@ -33,6 +33,15 @@ fn config(node: &str, role: &str, members: &[(&str, String)]) -> Vec<u8> {
         .join(",");
     format!(r#"{{"node":{node:?},"role":{role:?},"peer_token":"peer-key","members":[{nodes}],"peer_timeout_ms":250,"tenants":[{{"id":"t","token":"tenant-key","writers":[{ids}]}}]}}"#).into_bytes()
 }
+fn config_with_default(node: &str, role: &str, members: &[(&str, String)]) -> serde_json::Value {
+    let mut cfg: serde_json::Value = serde_json::from_slice(&config(node, role, members)).unwrap();
+    cfg["default_tenant"] = serde_json::json!({
+        "token": "service-key",
+        "writers": cfg["tenants"][0]["writers"],
+        "ingest_concurrency": 1
+    });
+    cfg
+}
 fn db(bucket: Arc<dyn ObjectStore>, dir: &Dir, owner: &str) -> Arc<UnifiedDb> {
     Arc::new(
         UnifiedDb::new_with_base_config(
@@ -107,6 +116,55 @@ fn strict_configuration_and_tenant_credentials() {
         );
     }
     assert!(Client::new("http://localhost/path", Duration::from_millis(1)).is_err());
+}
+
+#[test]
+fn default_placement_requires_an_authorized_namespace() {
+    use serde_json::json;
+
+    let cfg = config_with_default("w", "writer", &[("w", "http://127.0.0.1:1".into())]);
+    let parse = |cfg: &serde_json::Value| Fleet::from_json(&serde_json::to_vec(cfg).unwrap());
+    let fleet = parse(&cfg).unwrap();
+    let service = "Bearer service-key";
+    let peer = "Bearer peer-key";
+    let explicit = "Bearer tenant-key";
+    for name in ["alpha", "beta"] {
+        assert!(fleet.authorize(service, Some(name), false).is_ok());
+        assert!(fleet.authorize(peer, Some(name), true).is_ok());
+        assert!(fleet.authorize(explicit, Some(name), false).is_err());
+        assert!(fleet.authorize(service, Some(name), true).is_err());
+        assert!(fleet.authorize(peer, Some(name), false).is_err());
+        assert!(fleet.authorize("Bearer unknown", Some(name), false).is_err());
+    }
+    let alpha = fleet.authorize(service, Some("alpha"), false).unwrap();
+    let beta = fleet.authorize(service, Some("beta"), false).unwrap();
+    let permit = fleet.admit(&alpha, true).unwrap();
+    assert!(fleet.admit(&beta, true).is_err());
+    assert!(fleet.admit(&fleet.tenants[0], true).is_ok());
+    drop(permit);
+    assert!(fleet.admit(&beta, true).is_ok());
+    assert!(fleet.authorize(explicit, None, false).is_ok());
+    assert!(fleet.authorize(service, Some("t"), false).is_err());
+    for requested in [None, Some(""), Some("../escape")] {
+        assert!(fleet.authorize(service, requested, false).is_err());
+        assert!(fleet.authorize(peer, requested, true).is_err());
+    }
+    for (field, value) in [
+        ("token", json!("peer-key")),
+        ("token", json!("tenant-key")),
+        ("id", json!("catch-all")),
+        ("writers", json!(["unknown"])),
+        ("archive_owners", json!(["w"])),
+    ] {
+        let mut bad = cfg.clone();
+        bad["default_tenant"][field] = value;
+        assert!(parse(&bad).is_err(), "{bad}");
+    }
+    let mut only_default = cfg;
+    only_default.as_object_mut().unwrap().remove("tenants");
+    let fleet = parse(&only_default).unwrap();
+    assert_eq!(fleet.local_tenants().count(), 0);
+    assert!(fleet.authorize(service, Some("alpha"), false).is_ok());
 }
 
 #[test]
@@ -208,8 +266,12 @@ fn gateway_ownership_live_query_and_spoof_rejection_over_http() {
     )];
     let writer = db(bucket.clone(), &dir, "w");
     let gateway = db(bucket, &dir, "g");
-    let wf = Fleet::from_json(&config("w", "writer", &members)).unwrap();
-    let gf = Fleet::from_json(&config("g", "gateway", &members)).unwrap();
+    let configured = |node, role| {
+        let cfg = config_with_default(node, role, &members);
+        Fleet::from_json(&serde_json::to_vec(&cfg).unwrap()).unwrap()
+    };
+    let wf = configured("w", "writer");
+    let gf = configured("g", "gateway");
     let w = crate::server::HttpServer::new(writer.clone())
         .with_fleet(wf)
         .unwrap();
@@ -218,7 +280,7 @@ fn gateway_ownership_live_query_and_spoof_rejection_over_http() {
         .unwrap();
     let url = format!("http://{}", gateway_listener.local_addr().unwrap());
     let wh = std::thread::spawn(move || w.serve_listener(writer_listener, Some(1)).unwrap());
-    let gh = std::thread::spawn(move || g.serve_listener(gateway_listener, Some(1)).unwrap());
+    let gh = std::thread::spawn(move || g.serve_listener(gateway_listener, Some(2)).unwrap());
     let client = Client::new(&url, Duration::from_millis(300)).unwrap();
     let auth = [("Authorization", "Bearer tenant-key")];
     let r = client
@@ -256,6 +318,27 @@ fn gateway_ownership_live_query_and_spoof_rejection_over_http() {
         .unwrap();
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     assert!(String::from_utf8_lossy(&r.body).contains("\"7\""));
+    let service = |name| [
+        ("Authorization", "Bearer service-key"),
+        ("X-Scope-OrgID", name),
+    ];
+    for (name, n) in [("alpha", 11), ("beta", 22)] {
+        let body = serde_json::json!({"series":[{"labels":{"__name__":"up"},"samples":[{"t":1000,"v":n}]}]});
+        let resp = client.request(
+            "POST", "/v1/metrics/write", &service(name),
+            &serde_json::to_vec(&body).unwrap(), 1 << 20, false,
+        ).unwrap();
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    }
+    for (name, n) in [("alpha", 11), ("beta", 22)] {
+        assert_eq!(writer.metrics.select(name, 0, 1000, &[]).unwrap()[0].samples[0].v, n as f64);
+        let resp = client.request(
+            "GET", "/api/v1/query?query=up&time=1", &service(name), b"", 1 << 20, true,
+        ).unwrap();
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["data"]["result"][0]["value"], serde_json::json!([1, n.to_string()]));
+    }
     let r = client
         .request(
             "GET",
@@ -270,6 +353,12 @@ fn gateway_ownership_live_query_and_spoof_rejection_over_http() {
         )
         .unwrap();
     assert_eq!(r.status, 403);
+    let r = client.request(
+        "GET", "/api/v1/query?query=up",
+        &[("Authorization", "Bearer service-key"), ("X-Scope-OrgID", "alpha"), ("X-Tenant", "beta")],
+        b"", 1 << 20, true,
+    ).unwrap();
+    assert_eq!(r.status, 400);
     drop(client);
     gh.join().unwrap();
     drop(gf);

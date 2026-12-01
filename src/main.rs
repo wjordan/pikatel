@@ -442,7 +442,7 @@ fn main() {
             let db = open_configured_db(&dir, &db_args, use_wal);
             if let Some(fleet) = &fleet {
                 if !fleet.gateway {
-                    for tenant in fleet.local_tenants() { db.register_tenant(tenant).unwrap_or_else(|e| { eprintln!("fleet startup: {e}"); std::process::exit(2); }); }
+                    fleet.register_local_tenants(&db).unwrap_or_else(|e| { eprintln!("fleet startup: {e}"); std::process::exit(2); });
                 }
             }
             let _syncer = db.wal().and_then(|wal| {
