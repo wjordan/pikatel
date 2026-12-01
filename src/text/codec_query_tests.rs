@@ -564,55 +564,43 @@ use super::super::*;
     }
 
     #[test]
-    fn sql_filters_and_projections_agree_before_and_after_compaction() {
-        let _blocks = super::super::ingest_raw::test_block_bytes(1024);
-        let mut streams = BTreeMap::from([("T".to_string(), (0..24).map(|i| {
-            let mut entry = row(i, if i % 2 == 0 { "r0" } else { "r1" });
-            entry.actor = if i % 5 == 0 { b"override".to_vec() } else { b"writer".to_vec() };
-            let note = if i % 2 == 0 { "needle" } else { "needles" };
-            let text = if i % 6 == 0 { "" } else { "Zoë\\n日本" };
-            entry.msg = if i == 23 {
-                b"plain needle".to_vec()
-            } else {
-                format!(r#"{{"repo":{{"name":"r{}"}},"actor":{{"login":"writer"}},"note":"{note}","n":{i}.25,"wide":18446744073709551615,"text":"{text}"}}"#, i % 2).into_bytes()
-            };
-            entry
-        }).collect())]);
+    fn raw_and_compacted_objects_preserve_log_fields() {
+        use crate::logs::{LogQuery, LogsStore, NumCmpOp};
+        use crate::storage::{EngineConfig, MemBucket};
+
+        let mut first = row(1, "r0");
+        first.actor = b"override".to_vec();
+        first.msg = br#"{"actor":"writer","n":0.25,"wide":18446744073709551615,"text":""}"#.to_vec();
+        let mut second = row(2, "r1");
+        second.actor = b"writer".to_vec();
+        second.msg = r#"{"actor":"writer","n":10.25,"wide":-9223372036854775807,"text":"Zoë\n日本"}"#.as_bytes().to_vec();
+        let mut streams = BTreeMap::from([("T".to_string(), vec![first, second])]);
         let mut rows = spool_rows(&mut streams.clone());
         let raw = encode_raw_object(&mut rows, &mut BlockEncoder::new(1), true, true).unwrap().unwrap().data;
         let (compressed, ..) = encode_tslog_object(&mut streams, "", true, RowOrder::Time, 1).unwrap();
-        let paths = ["raw", "compressed"].map(|kind| std::env::temp_dir().join(format!("tsdb-sql-codec-{}-{kind}.tslog", std::process::id())));
-        for (path, bytes) in paths.iter().zip([raw, compressed]) {
-            fs::write(path, bytes).unwrap();
-        }
-        let compare = |sql: &str| {
-            let a = run_sql_query(&paths[0], sql, false).unwrap();
-            let b = run_sql_query(&paths[1], sql, false).unwrap();
-            assert_eq!(a.columns, b.columns, "{sql}");
-            assert_eq!(a.matched_rows, b.matched_rows, "{sql}");
-            assert_eq!(a.rows, b.rows, "{sql}");
-            b
-        };
-        for (predicate, count) in [
-            ("WORD('needle')", 13),
-            ("CONTAINS('needle')", 24),
-            ("NOT WORD('needle')", 11),
-            ("WORD('absent') OR actor = 'override'", 5),
-            ("WORD('needle') AND $.n >= 10.25", 7),
-            ("$.n < 3.5", 4),
-            ("$.text = ''", 4),
-            ("$.note LIKE 'needl%'", 23),
-            ("repo IN ('r0', 'r1')", 24),
-        ] {
-            let sql = format!("SELECT COUNT(*) FROM logs WHERE {predicate}");
-            assert_eq!(compare(&sql).matched_rows, count, "{sql}");
-        }
-        let projected = compare("SELECT $.n, $.wide, $.text, actor FROM logs WHERE $.n < 1 LIMIT 10");
-        assert_eq!(projected.rows, vec![vec!["0.25", "18446744073709551615", "", "override"]]);
-        compare("SELECT $.text, COUNT(*) FROM logs GROUP BY $.text LIMIT 10");
-        compare("SELECT repo, actor, $.note, $.text FROM logs WHERE WORD('needle') LIMIT 5");
-        for path in paths {
-            fs::remove_file(path).unwrap();
+
+        let store = LogsStore::new(MemBucket::new(), EngineConfig::default(), 1 << 20);
+        for (tenant, data) in [("raw", raw), ("compressed", compressed)] {
+            store.engine().write_object(tenant, "raw", &data, 1, 2).unwrap();
+            let streams = store.query(tenant, &LogQuery::default()).unwrap();
+            let [stream] = streams.as_slice() else { panic!("expected one stream in {tenant}") };
+            let [first, second] = stream.entries.as_slice() else { panic!("expected two rows in {tenant}") };
+            assert_eq!(first.fields.get("actor"), Some("override"));
+            assert_eq!(first.fields.get("text"), Some(""));
+            assert_eq!(first.fields.get("n"), Some("0.25"));
+            assert_eq!(first.fields.get("wide"), Some("18446744073709551615"));
+            assert_eq!(second.fields.get("wide"), Some("-9223372036854775807"));
+            assert_eq!(second.fields.get("text"), Some("Zoë\n日本"));
+
+            let query = LogQuery {
+                field_num_cmp: vec![("n".into(), NumCmpOp::Lt, 1.0)],
+                project: vec!["repo".into(), "wide".into()],
+                ..Default::default()
+            };
+            let selected = store.query(tenant, &query).unwrap();
+            let fields: Vec<_> = selected.iter().flat_map(|s| &s.entries)
+                .map(|e| (e.fields.get("repo"), e.fields.get("wide"))).collect();
+            assert_eq!(fields, [(Some("r0"), Some("18446744073709551615"))], "{tenant}");
         }
     }
 

@@ -8,7 +8,7 @@ use crate::otlp::{push_js, push_kvs};
 use crate::logs::{LogEntry, LogQuery, NumCmpOp, StreamData};
 use crate::metrics::{LabelMatcher, Labels, labels_key};
 use crate::server::{Body, BodySink, Resp, parse_form_params, parse_prom_timestamp_ms, parse_promql_selector, url_decode_str};
-use crate::sql::UnifiedDb;
+use crate::db::UnifiedDb;
 use crate::traces::{
     ATTR_PREFIX, F_DURATION, F_KIND, F_STATUS, F_TRACE_ID, MatchedSpan, MatchedSpans, Span, StatusCode, Trace, TraceSummary,
 };

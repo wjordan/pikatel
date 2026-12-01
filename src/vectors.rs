@@ -4,7 +4,7 @@
 
 pub use crate::text::{
     BYOV_TAIL_COMPACT_THRESHOLD, ByovNamespaceStore, ByovRecordInput, CmpOp, Model2VecWeights,
-    QuantizedVecEntry, SafetensorDtype, SqlExpr, TombstoneIndex, init_model2vec_bundle,
+    QuantizedVecEntry, SafetensorDtype, VectorFilter, TombstoneIndex, init_model2vec_bundle,
 };
 use crate::storage::ObjectStore;
 
@@ -319,7 +319,7 @@ impl VectorStore {
         query_vec: &[f32],
         top_k: usize,
         nprobe: usize,
-        filter: Option<&SqlExpr>,
+        filter: Option<&VectorFilter>,
     ) -> Result<Vec<VectorSearchHit>, String> {
         let (t, ns) = Self::resolve_tenant_and_namespace(DEFAULT_TENANT, namespace);
         self.query_ann_for_tenant(&t, &ns, query_vec, top_k, nprobe, filter)
@@ -332,7 +332,7 @@ impl VectorStore {
         query_vec: &[f32],
         top_k: usize,
         nprobe: usize,
-        filter: Option<&SqlExpr>,
+        filter: Option<&VectorFilter>,
     ) -> Result<Vec<VectorSearchHit>, String> {
         let ns_arc =
             self.get_or_create_tenant_namespace(tenant, namespace, query_vec.len().max(4))?;
@@ -356,7 +356,7 @@ impl VectorStore {
         namespace: &str,
         query_str: &str,
         top_k: usize,
-        filter: Option<&SqlExpr>,
+        filter: Option<&VectorFilter>,
     ) -> Result<Vec<VectorSearchHit>, String> {
         let ns_arc = self.get_or_create_tenant_namespace(tenant, namespace, 128)?;
         let ns = ns_arc.lock().unwrap();
@@ -611,7 +611,7 @@ mod tests {
         assert_eq!(del, 1);
         assert_eq!(vstore.active_rows("code").unwrap(), 2);
 
-        let filter = SqlExpr::CmpStr {
+        let filter = VectorFilter::CmpStr {
             col: "lang".into(),
             op: CmpOp::Eq,
             val: "rust".into(),
@@ -673,7 +673,7 @@ mod tests {
         // Query an evicted tenant ("tenant_0") -> transparently reloads from BYV2 on disk!
         let mut q = vec![0.0f32; 8];
         q[0] = 1.0;
-        let filter = SqlExpr::CmpStr {
+        let filter = VectorFilter::CmpStr {
             col: "env".into(),
             op: CmpOp::Eq,
             val: "prod".into(),

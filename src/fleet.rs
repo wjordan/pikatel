@@ -5,7 +5,7 @@
 use crate::text::{JsonVal, parse_json_val};
 use crate::resources::{Budget, Reservation};
 use crate::storage::{self, Conn, Endpoint, ManifestDoc, ObjMeta};
-use crate::{logs::StreamData, metrics::SeriesData, sql::UnifiedDb};
+use crate::{logs::StreamData, metrics::SeriesData, db::UnifiedDb};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Write};
 use std::sync::{

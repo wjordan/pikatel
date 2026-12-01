@@ -130,7 +130,7 @@ fn compact_empty_and_singleton_chunks_preserve_all_bits() {
 
 #[test]
 fn wal_replay_preserves_float_bits() {
-    use crate::sql::UnifiedDb;
+    use crate::db::UnifiedDb;
     let dir = std::env::temp_dir().join(format!("tsdb-metrics-v2-wal-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let bucket = MemBucket::new();

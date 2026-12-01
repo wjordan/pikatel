@@ -35,7 +35,7 @@ Compression belongs to zform.
 `sql-datafusion` adds DataFusion and its runtime only when selected at compile time.
 `sql_addon` owns the interface gate and result envelope; `datafusion_sql` owns table
 providers and execution. Native signal APIs call the existing readers directly.
-The addon also scans those readers, with time pruning and projected log fields.
+The addon pushes time and message filters to native readers. Its search table functions call the tenant-scoped log and vector rankers.
 See [SQL experiment scope](sql-datafusion.md) for schemas and resource limits.
 
 ## structured text
@@ -46,8 +46,7 @@ Database object consumers use `log-object` interfaces:
 `store_view::NativeView`, object encoders, indexes, and selective decoding.
 Its zform adapter embeds message data and index regions and translates missing byte
 ranges into the host's cache and batched fetch protocol. All compaction writes zform
-messages. Standalone SQL uses the same codec matching and
-field APIs. Ranking uses a codec-independent vocabulary
+messages. Offline ranked search uses a codec-independent vocabulary
 index with row postings, block upper bounds and IVF vector probing.
 
 Logs and traces share bounded WAL row batches; recovery does not use database object decoders.
@@ -66,7 +65,7 @@ handles command-line output.
 
 The normal binary dispatches database and profile commands. The library's
 `text::run_native_cli` in `src/text/cli.rs` dispatches fixture queries, offline
-search/index commands, and server/SQL benchmarks.
+search/index commands, and vector benchmarks.
 
 Ranking sidecars are database vocabulary/row indexes, compressed by zform. The engine
 retains mappings with `Arc` and publishes replacements by rename, so active readers

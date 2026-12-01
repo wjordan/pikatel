@@ -2376,24 +2376,6 @@ impl<C: SignalCodec> Engine<C> {
         Ok(())
     }
 
-    /// Plans objects overlapping `[min_t, max_t]` and also returns `(overlapping_total, pruned_by_bloom)`
-    /// so queries can expose exact Bloom pruning telemetry.
-    pub fn plan_objects_with_stats(
-        &self,
-        tenant: &str,
-        min_t: i64,
-        max_t: i64,
-        eq_matchers: &[(&str, &str)],
-    ) -> Result<(Vec<ObjMeta>, usize, usize), StoreError> {
-        let mut all = self.plan_objects(tenant, min_t, max_t, &[])?;
-        let total_overlapping = all.len();
-        if !eq_matchers.is_empty() {
-            all.retain(|o| !o.pruned_by(eq_matchers));
-        }
-        let pruned = total_overlapping.saturating_sub(all.len());
-        Ok((all, total_overlapping, pruned))
-    }
-
     /// Returns a snapshot of all live objects for `tenant` (loading the manifest if needed).
     pub fn list_objects(&self, tenant: &str) -> Result<Vec<ObjMeta>, StoreError> {
         self.ensure_loaded(tenant)?;

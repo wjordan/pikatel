@@ -1,364 +1,14 @@
-//! Unified Multi-Signal SQL & Turbopuffer Query Engine (`SELECT ... FROM logs | metrics | traces | <namespace>`).
+//! Multi-signal database, WAL recovery and background maintenance.
 
-pub use crate::text::{
-    CmpOp, OrderBySpec, SelectItem, SqlExpr, SqlQueryPlan, SqlQueryResult, parse_sql_query,
-    parse_where_expr, run_sql_query, run_tpuf_query,
-};
-
-use crate::logs::{LogEntry, LogQuery, LogsStore, NumCmpOp, StreamData};
-use crate::metrics::{LabelMatcher, MatchOp, MetricsStore, SeriesData, decode_metrics_budgeted};
+use crate::logs::{LogsStore, StreamData};
+use crate::metrics::{MetricsStore, SeriesData, decode_metrics_budgeted};
 use crate::storage::{EngineConfig, ObjMeta, ObjectStore, SegmentedWal, StoreError};
-use crate::traces::{SearchRequest, Span, TracesStore, entry_to_span};
+use crate::traces::{Span, TracesStore, entry_to_span};
 use crate::vectors::VectorStore;
-use std::collections::{BTreeMap, BinaryHeap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
-#[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Instant;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SqlAggKind {
-    Sum,
-    Avg,
-    Min,
-    Max,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SqlSelectItem {
-    Column(String),
-    CountStar,
-    Agg { kind: SqlAggKind, col: String },
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum SqlOrderBy {
-    None,
-    CountDesc,
-    FieldAsc(String),
-    FieldDesc(String),
-    Bm25(String),
-    Hybrid(String),
-    Ann(Vec<f32>),
-}
-
-#[derive(Clone, Debug)]
-pub struct SqlQuery {
-    pub select: Vec<SqlSelectItem>,
-    pub from_table: String,
-    pub filter: Option<SqlExpr>,
-    pub group_by: Option<String>,
-    pub order_by: SqlOrderBy,
-    pub limit: usize,
-}
-
-pub fn parse_unified_sql(sql: &str) -> Result<SqlQuery, String> {
-    let s = sql.trim().trim_end_matches(';').trim();
-    let upper = s.to_ascii_uppercase();
-    if !upper.starts_with("SELECT ") {
-        return Err("SQL must start with SELECT".into());
-    }
-    let from_pos = find_kw(&upper, " FROM ").ok_or("SQL missing FROM clause")?;
-    let select_str = s[7..from_pos].trim();
-    let mut select = Vec::new();
-    for part in select_str.split(',') {
-        let p = part.trim();
-        let pu = p.to_ascii_uppercase();
-        if pu == "COUNT(*)" || pu.starts_with("COUNT(*)") {
-            select.push(SqlSelectItem::CountStar);
-        } else if let Some(inner) = strip_func(&pu, p, "SUM(") {
-            select.push(SqlSelectItem::Agg {
-                kind: SqlAggKind::Sum,
-                col: inner,
-            });
-        } else if let Some(inner) = strip_func(&pu, p, "AVG(") {
-            select.push(SqlSelectItem::Agg {
-                kind: SqlAggKind::Avg,
-                col: inner,
-            });
-        } else if let Some(inner) = strip_func(&pu, p, "MIN(") {
-            select.push(SqlSelectItem::Agg {
-                kind: SqlAggKind::Min,
-                col: inner,
-            });
-        } else if let Some(inner) = strip_func(&pu, p, "MAX(") {
-            select.push(SqlSelectItem::Agg {
-                kind: SqlAggKind::Max,
-                col: inner,
-            });
-        } else {
-            let col = p
-                .split_whitespace()
-                .next()
-                .unwrap_or(p)
-                .trim_matches('"')
-                .trim_matches('`')
-                .to_string();
-            select.push(SqlSelectItem::Column(col));
-        }
-    }
-
-    let rest = &s[from_pos + 6..];
-    let rest_upper = rest.to_ascii_uppercase();
-
-    let where_pos = find_kw(&rest_upper, " WHERE ");
-    let group_pos = find_kw(&rest_upper, " GROUP BY ");
-    let order_pos = find_kw(&rest_upper, " ORDER BY ");
-    let limit_pos = find_kw(&rest_upper, " LIMIT ");
-
-    let table_end = [where_pos, group_pos, order_pos, limit_pos]
-        .into_iter()
-        .flatten()
-        .min()
-        .unwrap_or(rest.len());
-    let from_table = rest[..table_end]
-        .trim()
-        .trim_matches('"')
-        .trim_matches('`')
-        .to_string();
-
-    let filter = if let Some(wp) = where_pos {
-        let w_end = [group_pos, order_pos, limit_pos]
-            .into_iter()
-            .flatten()
-            .filter(|&x| x > wp)
-            .min()
-            .unwrap_or(rest.len());
-        let w_str = rest[wp + 7..w_end].trim();
-        Some(parse_where_expr(w_str)?)
-    } else {
-        None
-    };
-
-    let group_by = if let Some(gp) = group_pos {
-        let g_end = [order_pos, limit_pos]
-            .into_iter()
-            .flatten()
-            .filter(|&x| x > gp)
-            .min()
-            .unwrap_or(rest.len());
-        Some(
-            rest[gp + 10..g_end]
-                .trim()
-                .trim_matches('"')
-                .trim_matches('`')
-                .to_string(),
-        )
-    } else {
-        None
-    };
-
-    let order_by = if let Some(op) = order_pos {
-        let o_end = limit_pos
-            .filter(|&x| x > op)
-            .unwrap_or(rest.len());
-        let o_str = rest[op + 10..o_end].trim();
-        parse_order_by_clause(o_str)?
-    } else {
-        SqlOrderBy::None
-    };
-
-    let limit = if let Some(lp) = limit_pos {
-        rest[lp + 7..]
-            .trim()
-            .split_whitespace()
-            .next()
-            .unwrap_or("10")
-            .parse::<usize>()
-            .unwrap_or(10)
-    } else {
-        100
-    };
-
-    Ok(SqlQuery {
-        select,
-        from_table,
-        filter,
-        group_by,
-        order_by,
-        limit,
-    })
-}
-
-fn find_kw(upper: &str, kw: &str) -> Option<usize> {
-    let bytes = upper.as_bytes();
-    let kw_b = kw.as_bytes();
-    let mut in_quote = false;
-    let mut i = 0usize;
-    while i + kw_b.len() <= bytes.len() {
-        if bytes[i] == b'\'' {
-            in_quote = !in_quote;
-        } else if !in_quote && &bytes[i..i + kw_b.len()] == kw_b {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn strip_func(pu: &str, orig: &str, prefix: &str) -> Option<String> {
-    if pu.starts_with(prefix) {
-        let close = orig.find(')')?;
-        Some(
-            orig[prefix.len()..close]
-                .trim()
-                .trim_matches('"')
-                .trim_matches('`')
-                .to_string(),
-        )
-    } else {
-        None
-    }
-}
-
-fn parse_order_by_clause(s: &str) -> Result<SqlOrderBy, String> {
-    let su = s.to_ascii_uppercase();
-    if let Some(q) = strip_func(&su, s, "BM25(") {
-        return Ok(SqlOrderBy::Bm25(q.trim_matches('\'').trim_matches('"').to_string()));
-    }
-    if let Some(q) = strip_func(&su, s, "HYBRID(") {
-        return Ok(SqlOrderBy::Hybrid(
-            q.trim_matches('\'').trim_matches('"').to_string(),
-        ));
-    }
-    if let Some(vec_str) = strip_func(&su, s, "ANN(").or_else(|| strip_func(&su, s, "VECTOR_SIM(")) {
-        let inner = vec_str.trim().trim_start_matches('[').trim_end_matches(']');
-        let mut vec = Vec::new();
-        for p in inner.split(',') {
-            let pt = p.trim();
-            if !pt.is_empty() {
-                vec.push(pt.parse::<f32>().map_err(|e| e.to_string())?);
-            }
-        }
-        return Ok(SqlOrderBy::Ann(vec));
-    }
-    if su.starts_with("COUNT") {
-        return Ok(SqlOrderBy::CountDesc);
-    }
-    let parts: Vec<&str> = s.split_whitespace().collect();
-    let col = parts.first().copied().unwrap_or("").to_string();
-    let desc = parts
-        .get(1)
-        .map(|d| d.eq_ignore_ascii_case("DESC"))
-        .unwrap_or(false);
-    if desc {
-        Ok(SqlOrderBy::FieldDesc(col))
-    } else {
-        Ok(SqlOrderBy::FieldAsc(col))
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct SqlQueryTelemetry {
-    pub objects_total: usize,
-    pub objects_pruned_by_bloom: usize,
-    pub objects_scanned: usize,
-    pub cache_hits: u64,
-    pub cache_misses: u64,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct SqlResultTable {
-    pub columns: Vec<String>,
-    pub rows: Vec<Vec<String>>,
-    pub matched_rows: usize,
-    pub wall_ms: f64,
-    pub telemetry: SqlQueryTelemetry,
-}
-
-/// Owns scratch reservations until the caller finishes or abandons transmission.
-pub struct PreparedSqlResponse {
-    prefix: String,
-    rows: crate::resources::SpillBuffer,
-    suffix: String,
-}
-impl PreparedSqlResponse {
-    pub fn content_length(&self) -> u64 { self.prefix.len() as u64 + self.rows.len() + self.suffix.len() as u64 }
-    pub fn is_spilled(&self) -> bool { self.rows.is_spilled() }
-    pub fn write_to(&mut self, out: &mut impl std::io::Write) -> std::io::Result<()> {
-        out.write_all(self.prefix.as_bytes())?;
-        self.rows.copy_to(out)?;
-        out.write_all(self.suffix.as_bytes())
-    }
-}
-
-impl SqlResultTable {
-    pub fn to_json(&self) -> String {
-        // Debug formatting would emit Rust's `\u{..}` escapes, which are not JSON.
-        let quote = |s: &String| {
-            let mut o = String::new();
-            crate::api_loki::json_str(&mut o, s);
-            o
-        };
-        let cols_json: Vec<String> = self.columns.iter().map(quote).collect();
-        let rows_json: Vec<String> =
-            self.rows.iter().map(|r| format!("[{}]", r.iter().map(quote).collect::<Vec<_>>().join(","))).collect();
-        format!(
-            "{{\"columns\":[{}],\"rows\":[{}],\"matched_rows\":{},\"wall_ms\":{:.4},\"telemetry\":{{\"objects_total\":{},\"objects_pruned_by_bloom\":{},\"objects_scanned\":{},\"cache_hits\":{},\"cache_misses\":{}}}}}",
-            cols_json.join(","),
-            rows_json.join(","),
-            self.matched_rows,
-            self.wall_ms,
-            self.telemetry.objects_total,
-            self.telemetry.objects_pruned_by_bloom,
-            self.telemetry.objects_scanned,
-            self.telemetry.cache_hits,
-            self.telemetry.cache_misses,
-        )
-    }
-
-    pub fn format_ascii_table(&self) -> String {
-        let mut widths: Vec<usize> = self.columns.iter().map(|c| c.len().max(4)).collect();
-        for r in &self.rows {
-            for (i, cell) in r.iter().enumerate() {
-                if i < widths.len() {
-                    widths[i] = widths[i].max(cell.len().min(60));
-                }
-            }
-        }
-        let mut out = String::new();
-        let sep: String = widths
-            .iter()
-            .map(|w| "-".repeat(*w + 2))
-            .collect::<Vec<_>>()
-            .join("+");
-        let border = format!("+{}+\n", sep);
-        out.push_str(&border);
-        out.push('|');
-        for (i, col) in self.columns.iter().enumerate() {
-            out.push_str(&format!(" {:width$} |", col, width = widths[i]));
-        }
-        out.push('\n');
-        out.push_str(&border);
-        for r in &self.rows {
-            out.push('|');
-            for (i, cell) in r.iter().enumerate() {
-                if i < widths.len() {
-                    let disp = if cell.len() > 60 {
-                        format!("{}...", &cell[..57])
-                    } else {
-                        cell.clone()
-                    };
-                    out.push_str(&format!(" {:width$} |", disp, width = widths[i]));
-                }
-            }
-            out.push('\n');
-        }
-        out.push_str(&border);
-        out.push_str(&format!(
-            "{} rows matched in {:.2} ms (objects: {} total, {} pruned by Bloom, {} scanned | cache: +{} hits / +{} misses)\n",
-            self.matched_rows,
-            self.wall_ms,
-            self.telemetry.objects_total,
-            self.telemetry.objects_pruned_by_bloom,
-            self.telemetry.objects_scanned,
-            self.telemetry.cache_hits,
-            self.telemetry.cache_misses,
-        ));
-        out
-    }
-}
 
 pub const WAL_TAG_METRICS: u8 = 1;
 pub const WAL_TAG_LOGS: u8 = 2;
@@ -394,8 +44,6 @@ pub struct UnifiedDb {
     #[cfg(feature = "sql-datafusion")]
     pub(crate) datafusion_runtime: Arc<std::sync::OnceLock<Result<Arc<crate::datafusion_sql::SqlRuntime>, String>>>,
     wal: Option<Arc<SegmentedWal>>,
-    scratch: crate::resources::ScratchPool,
-    scratch_dir: std::path::PathBuf,
     resources: Arc<crate::resources::RuntimeResources>,
     /// Writers share the gate across WAL append and head publication; `flush_all` takes it
     /// exclusively only to cut the WAL and detach heads, so each record is either in a
@@ -504,8 +152,6 @@ impl UnifiedDb {
         l_cfg.ext = ".tslog".into();
 
         let resources = base_cfg.resources.clone();
-        let scratch = resources.scratch().clone();
-        let scratch_dir = base_cfg.spool_dir.clone();
         let mut t_cfg = base_cfg;
         t_cfg.root = "traces".into();
         t_cfg.ext = ".tspan".into();
@@ -525,7 +171,7 @@ impl UnifiedDb {
             wal: None,
             #[cfg(feature = "sql-datafusion")]
             datafusion_runtime: Default::default(),
-            scratch, scratch_dir, resources,
+            resources,
             checkpoint_gate: Arc::default(),
             flush_cycle: Mutex::new(()),
             detached: Arc::default(),
@@ -644,7 +290,7 @@ impl UnifiedDb {
             traces: Arc::new(TracesStore::from_inner(self.traces.logs_store().query_view(tenant, traces.unwrap_or_default(), snapshot.traces))),
             #[cfg(feature = "sql-datafusion")]
             datafusion_runtime: self.datafusion_runtime.clone(),
-            vectors: self.vectors.clone(), wal: None, scratch: self.scratch.clone(), scratch_dir: self.scratch_dir.clone(), resources: self.resources.clone(),
+            vectors: self.vectors.clone(), wal: None, resources: self.resources.clone(),
             checkpoint_gate: Arc::default(), flush_cycle: Mutex::new(()), detached: Arc::default(),
             admission: Arc::new(crate::ingestion::Admission::new(Default::default())), _view_charges: charges,
         }
@@ -1134,915 +780,16 @@ impl UnifiedDb {
         }
         BackgroundWorker { stop, handles: Mutex::new(handles) }
     }
-
-    /// Executes a SQL query across `logs`, `metrics`, `traces`, or any `<namespace>` (or `<tenant>.<namespace>`) vector table!
-    pub fn execute_sql(&self, tenant: &str, sql_str: &str) -> Result<SqlResultTable, String> {
-        let t0 = Instant::now();
-        let q = parse_unified_sql(sql_str)?;
-        let table = q.from_table.to_ascii_lowercase();
-        let mut res = match table.as_str() {
-            "logs" => self.exec_sql_logs(tenant, &q)?,
-            "metrics" => self.exec_sql_metrics(tenant, &q)?,
-            "traces" => self.exec_sql_traces(tenant, &q)?,
-            ns => self.exec_sql_vectors(tenant, ns, &q)?,
-        };
-        res.wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        Ok(res)
-    }
-
-    /// Prepares a spill-backed JSON response for unordered log projections and global
-    /// aggregates. Ordering and grouping hold unbudgeted intermediate state, so they return
-    /// None for the caller to run through `execute_sql`.
-    pub fn prepare_sql_stream(&self, tenant: &str, q: &SqlQuery) -> Result<Option<PreparedSqlResponse>, String> {
-        if !q.from_table.eq_ignore_ascii_case("logs") || q.group_by.is_some() || q.order_by != SqlOrderBy::None {
-            return Ok(None);
-        }
-        let t0 = Instant::now();
-        let mut rows = crate::resources::SpillBuffer::new(self.scratch.clone(), 1 << 20);
-        let scratch_error = |e: std::io::Error| {
-            if e.kind() == std::io::ErrorKind::WouldBlock { format!("resource exhausted: query scratch: {e}") }
-            else { format!("query scratch: {e}") }
-        };
-        let mut first = true;
-        let mut write_row = |values: &[String]| -> Result<(), String> {
-            use std::io::Write;
-            let mut out = rows.writer(&self.scratch_dir);
-            (|| {
-                if !first { out.write_all(b",")?; }
-                out.write_all(b"[")?;
-                for (i, value) in values.iter().enumerate() {
-                    if i > 0 { out.write_all(b",")?; }
-                    crate::api_loki::write_json_str(&mut out, value)?;
-                }
-                out.write_all(b"]")
-            })().map_err(scratch_error)?;
-            first = false;
-            Ok(())
-        };
-        // Projections stream through the sink; a global aggregate returns its single row.
-        let mut table = self.exec_sql_logs_with_sink(tenant, q, Some(&mut |row| write_row(&row)))?;
-        for row in std::mem::take(&mut table.rows) { write_row(&row)?; }
-        rows.finish().map_err(scratch_error)?;
-        table.wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let envelope = table.to_json();
-        let (prefix, suffix) = envelope.split_once("\"rows\":[]").ok_or("missing SQL response rows")?;
-        Ok(Some(PreparedSqlResponse { prefix: format!("{prefix}\"rows\":["),
-            rows, suffix: format!("]{suffix}") }))
-    }
-
-    fn exec_sql_logs(&self, tenant: &str, q: &SqlQuery) -> Result<SqlResultTable, String> {
-        self.exec_sql_logs_with_sink(tenant, q, None)
-    }
-
-    fn exec_sql_logs_with_sink(&self, tenant: &str, q: &SqlQuery,
-        mut sink: Option<&mut dyn FnMut(Vec<String>) -> Result<(), String>>,
-    ) -> Result<SqlResultTable, String> {
-        let mut lq = LogQuery {
-            min_t: i64::MIN,
-            max_t: i64::MAX,
-            limit: 0,
-            ..Default::default()
-        };
-        if let Some(ref expr) = q.filter {
-            extract_log_predicates(expr, &mut lq);
-        }
-
-        let eq_pairs: Vec<(&str, &str)> = lq
-            .matchers
-            .iter()
-            .filter(|m| m.op == MatchOp::Eq && !m.value.is_empty())
-            .map(|m| (m.name.as_str(), m.value.as_str()))
-            .collect();
-        let (planned, total_objs, pruned_objs) = self
-            .logs
-            .engine()
-            .plan_objects_with_stats(tenant, lq.min_t, lq.max_t, &eq_pairs)
-            .unwrap_or_default();
-        let st_before = self.logs.cache().stats();
-
-        let finalize_telemetry = |mut tbl: SqlResultTable| -> SqlResultTable {
-            let st_after = self.logs.cache().stats();
-            tbl.telemetry = SqlQueryTelemetry {
-                objects_total: total_objs,
-                objects_pruned_by_bloom: pruned_objs,
-                objects_scanned: planned.len(),
-                cache_hits: st_after.hits.saturating_sub(st_before.hits),
-                cache_misses: st_after.misses.saturating_sub(st_before.misses),
-            };
-            tbl
-        };
-
-        // Check for ORDER BY BM25('...') or ORDER BY HYBRID('...')
-        match &q.order_by {
-            SqlOrderBy::Bm25(text) => {
-                let hits = self
-                    .logs
-                    .bm25_search(
-                        tenant,
-                        text,
-                        lq.min_t,
-                        lq.max_t,
-                        &lq.matchers,
-                        q.limit.max(10),
-                    )
-                    .map_err(|e| e.to_string())?;
-                return Ok(finalize_telemetry(format_scored_log_hits(q, &hits)));
-            }
-            SqlOrderBy::Hybrid(text) => {
-                let hits = self
-                    .logs
-                    .hybrid_search(
-                        tenant,
-                        text,
-                        lq.min_t,
-                        lq.max_t,
-                        &lq.matchers,
-                        q.limit.max(10),
-                    )
-                    .map_err(|e| e.to_string())?;
-                return Ok(finalize_telemetry(format_scored_log_hits(q, &hits)));
-            }
-            _ => {}
-        }
-
-        let has_agg = q.group_by.is_some() || q.select.iter().any(|s| !matches!(s, SqlSelectItem::Column(_)));
-        let mut groups: BTreeMap<String, (usize, Vec<RunningAgg>)> = BTreeMap::new();
-        if has_agg && q.group_by.is_none() {
-            groups.insert(String::new(), (0, vec![RunningAgg::default(); q.select.len()]));
-        }
-        let ordered = matches!(q.order_by, SqlOrderBy::FieldAsc(_) | SqlOrderBy::FieldDesc(_));
-        let descending = matches!(q.order_by, SqlOrderBy::FieldDesc(_));
-        let mut selected: Vec<RankedLogRow> = Vec::new();
-        let mut top_rows: BinaryHeap<RankedLogRow> = BinaryHeap::new();
-        let mut matched_rows = 0;
-        let mut emitted = 0;
-        let mut visit = |labels: &[(String, String)], e: &LogEntry| -> Result<(), String> {
-            if q.filter.as_ref().is_some_and(|expr| !eval_sql_expr_on_log(expr, labels, e)) { return Ok(()); }
-            matched_rows += 1;
-            if has_agg {
-                let key = q.group_by.as_ref().map_or_else(String::new, |col| resolve_log_col(col, labels, e));
-                let state = groups.entry(key).or_insert_with(|| (0, vec![RunningAgg::default(); q.select.len()]));
-                state.0 += 1;
-                for (item, agg) in q.select.iter().zip(&mut state.1) {
-                    if let SqlSelectItem::Agg { col, .. } = item {
-                        if let Ok(v) = resolve_log_col(col, labels, e).parse::<f64>() { agg.add(v); }
-                    }
-                }
-            } else {
-                let row = q.select.iter().filter_map(|item| match item {
-                    SqlSelectItem::Column(col) => Some(resolve_log_col(col, labels, e)), _ => None,
-                }).collect();
-                let key = match &q.order_by {
-                    SqlOrderBy::FieldAsc(col) | SqlOrderBy::FieldDesc(col) => resolve_log_col(col, labels, e),
-                    _ => String::new(),
-                };
-                let candidate = RankedLogRow { key, row, sequence: matched_rows, descending };
-                if ordered && q.limit > 0 {
-                    if top_rows.len() < q.limit {
-                        top_rows.push(candidate);
-                    } else if top_rows.peek().is_some_and(|worst| candidate < *worst) {
-                        *top_rows.peek_mut().unwrap() = candidate;
-                    }
-                } else if q.limit == 0 || emitted < q.limit {
-                    if let Some(sink) = &mut sink { sink(candidate.row)?; }
-                    else { selected.push(candidate); }
-                    emitted += 1;
-                }
-            }
-            Ok(())
-        };
-        let fields = sql_log_fields(q);
-        let fields: Option<Vec<&str>> = fields.as_ref().map(|f| f.iter().map(String::as_str).collect());
-        let mut plan = self.logs.plan_blocks(tenant, &lq).map_err(|e| e.to_string())?;
-        for i in 0..plan.blocks.len() {
-            let labels = plan.blocks[i].labels.clone();
-            for e in self.logs.read_block_fields(&mut plan, i, fields.as_deref())? { visit(&labels, &e)?; }
-        }
-        let mut error = None;
-        self.logs.visit_head(tenant, &lq, |labels, entry| {
-            if error.is_none() { error = visit(labels, entry).err(); }
-        });
-        if let Some(error) = error { return Err(error); }
-        let columns: Vec<String> = q.select.iter().map(select_item_header).collect();
-        let mut out_rows: Vec<Vec<String>> = if has_agg {
-            groups.into_iter().map(|(key, (count, aggs))| {
-                q.select.iter().zip(aggs).map(|(item, agg)| match item {
-                    SqlSelectItem::Column(_) => key.clone(),
-                    SqlSelectItem::CountStar => count.to_string(),
-                    SqlSelectItem::Agg { kind, .. } => format_num(agg.value(*kind)),
-                }).collect()
-            }).collect()
-        } else {
-            if ordered && q.limit > 0 {
-                selected = top_rows.into_sorted_vec();
-            } else if ordered {
-                selected.sort();
-            }
-            selected.into_iter().map(|candidate| candidate.row).collect()
-        };
-        if has_agg {
-            let order = match &q.order_by {
-                SqlOrderBy::CountDesc => columns.iter().position(|c| c == "count").map(|i| (i, true)),
-                SqlOrderBy::FieldAsc(col) => columns.iter().position(|c| c.eq_ignore_ascii_case(col)).map(|i| (i, false)),
-                SqlOrderBy::FieldDesc(col) => columns.iter().position(|c| c.eq_ignore_ascii_case(col)).map(|i| (i, true)),
-                _ => None,
-            };
-            if let Some((i, desc)) = order {
-                out_rows.sort_by(|a, b| { let ord = compare_sql_value(&a[i], &b[i]); if desc { ord.reverse() } else { ord } });
-            }
-            if q.limit > 0 { out_rows.truncate(q.limit); }
-        }
-        Ok(finalize_telemetry(SqlResultTable {
-            columns, rows: out_rows, matched_rows, wall_ms: 0.0,
-            telemetry: SqlQueryTelemetry::default(),
-        }))
-    }
-
-    fn exec_sql_metrics(&self, tenant: &str, q: &SqlQuery) -> Result<SqlResultTable, String> {
-        let mut matchers = Vec::new();
-        if let Some(ref expr) = q.filter {
-            extract_label_matchers(expr, &mut matchers);
-        }
-        let eq_pairs: Vec<(&str, &str)> = matchers
-            .iter()
-            .filter(|m| m.op == MatchOp::Eq && !m.value.is_empty())
-            .map(|m| (m.name.as_str(), m.value.as_str()))
-            .collect();
-        let (planned, total_objs, pruned_objs) = self
-            .metrics
-            .engine()
-            .plan_objects_with_stats(tenant, i64::MIN, i64::MAX, &eq_pairs)
-            .unwrap_or_default();
-        let st_before = self.metrics.cache().stats();
-
-        let series = self
-            .metrics
-            .select(tenant, i64::MIN, i64::MAX, &matchers)
-            .map_err(|e| e.to_string())?;
-        let st_after = self.metrics.cache().stats();
-        let telemetry = SqlQueryTelemetry {
-            objects_total: total_objs,
-            objects_pruned_by_bloom: pruned_objs,
-            objects_scanned: planned.len(),
-            cache_hits: st_after.hits.saturating_sub(st_before.hits),
-            cache_misses: st_after.misses.saturating_sub(st_before.misses),
-        };
-
-        let mut samples = Vec::new();
-        for sd in &series {
-            for smp in &sd.samples {
-                if let Some(ref expr) = q.filter {
-                    if !eval_sql_expr_on_metric(expr, &sd.labels, smp.t, smp.v) {
-                        continue;
-                    }
-                }
-                samples.push((sd.labels.clone(), smp.t, smp.v));
-            }
-        }
-        let matched_rows = samples.len();
-        let has_agg = q.select.iter().any(|s| !matches!(s, SqlSelectItem::Column(_)));
-        let columns: Vec<String> = q.select.iter().map(select_item_header).collect();
-
-        if has_agg || q.group_by.is_some() {
-            let mut groups: BTreeMap<String, Vec<&(Vec<(String, String)>, i64, f64)>> =
-                BTreeMap::new();
-            for row in &samples {
-                let gkey = if let Some(ref gb_col) = q.group_by {
-                    resolve_metric_col(gb_col, &row.0, row.1, row.2)
-                } else {
-                    String::new()
-                };
-                groups.entry(gkey).or_default().push(row);
-            }
-            let mut out_rows = Vec::new();
-            for (gval, members) in groups {
-                let mut r = Vec::new();
-                for item in &q.select {
-                    match item {
-                        SqlSelectItem::Column(_) => r.push(gval.clone()),
-                        SqlSelectItem::CountStar => r.push(members.len().to_string()),
-                        SqlSelectItem::Agg { kind, col } => {
-                            let vals: Vec<f64> = members
-                                .iter()
-                                .filter_map(|m| {
-                                    resolve_metric_col(col, &m.0, m.1, m.2).parse::<f64>().ok()
-                                })
-                                .collect();
-                            r.push(format_num(eval_agg_slice(*kind, &vals)));
-                        }
-                    }
-                }
-                out_rows.push(r);
-            }
-            sort_and_limit_rows(&mut out_rows, &q.order_by, q.limit);
-            return Ok(SqlResultTable {
-                columns,
-                rows: out_rows,
-                matched_rows,
-                wall_ms: 0.0,
-                telemetry,
-            });
-        }
-
-        let mut out_rows = Vec::new();
-        for (lbls, t, v) in &samples {
-            let mut r = Vec::new();
-            for item in &q.select {
-                if let SqlSelectItem::Column(col) = item {
-                    r.push(resolve_metric_col(col, lbls, *t, *v));
-                }
-            }
-            out_rows.push(r);
-            if q.limit > 0 && out_rows.len() >= q.limit {
-                break;
-            }
-        }
-        Ok(SqlResultTable {
-            columns,
-            rows: out_rows,
-            matched_rows,
-            wall_ms: 0.0,
-            telemetry,
-        })
-    }
-
-    fn exec_sql_traces(&self, tenant: &str, q: &SqlQuery) -> Result<SqlResultTable, String> {
-        let mut req = SearchRequest {
-            limit: q.limit.max(50),
-            ..Default::default()
-        };
-        if let Some(ref expr) = q.filter {
-            extract_trace_search_req(expr, &mut req);
-        }
-        let st_before = self.traces.logs_store().cache().stats();
-        let total_objs = self
-            .traces
-            .logs_store()
-            .engine()
-            .list_objects(tenant)
-            .map(|v| v.len())
-            .unwrap_or(0);
-        let summaries = self.traces.search(tenant, &req).map_err(|e| e.to_string())?;
-        let st_after = self.traces.logs_store().cache().stats();
-        let matched_rows = summaries.len();
-        let columns: Vec<String> = q.select.iter().map(select_item_header).collect();
-        let mut rows = Vec::new();
-        for s in summaries.iter().take(q.limit.max(20)) {
-            let mut r = Vec::new();
-            for item in &q.select {
-                match item {
-                    SqlSelectItem::CountStar => r.push(matched_rows.to_string()),
-                    SqlSelectItem::Column(c) => {
-                        let val = match c.as_str() {
-                            "trace_id" => s.trace_id.clone(),
-                            "service" | "root_service" | "service.name" => s.root_service.clone(),
-                            "name" | "root_name" => s.root_name.clone(),
-                            "duration" | "duration_ns" => s.duration_ns.to_string(),
-                            "span_count" => s.span_count.to_string(),
-                            "start" | "start_ns" => s.start_ns.to_string(),
-                            _ => String::new(),
-                        };
-                        r.push(val);
-                    }
-                    SqlSelectItem::Agg { .. } => r.push("0".into()),
-                }
-            }
-            rows.push(r);
-        }
-        Ok(SqlResultTable {
-            columns,
-            rows,
-            matched_rows,
-            wall_ms: 0.0,
-            telemetry: SqlQueryTelemetry {
-                objects_total: total_objs,
-                objects_pruned_by_bloom: 0,
-                objects_scanned: total_objs,
-                cache_hits: st_after.hits.saturating_sub(st_before.hits),
-                cache_misses: st_after.misses.saturating_sub(st_before.misses),
-            },
-        })
-    }
-
-    fn exec_sql_vectors(
-        &self,
-        tenant: &str,
-        namespace: &str,
-        q: &SqlQuery,
-    ) -> Result<SqlResultTable, String> {
-        let columns: Vec<String> = q.select.iter().map(select_item_header).collect();
-        let (resolved_tenant, resolved_ns) =
-            VectorStore::resolve_tenant_and_namespace(tenant, namespace);
-        let eff_tenant = if self
-            .vectors
-            .list_namespaces(&resolved_tenant)
-            .contains(&resolved_ns)
-            || !self
-                .vectors
-                .list_namespaces(crate::vectors::DEFAULT_TENANT)
-                .contains(&resolved_ns)
-        {
-            resolved_tenant
-        } else {
-            crate::vectors::DEFAULT_TENANT.to_string()
-        };
-
-        let hits = match &q.order_by {
-            SqlOrderBy::Ann(qvec) => self.vectors.query_ann_for_tenant(
-                &eff_tenant,
-                &resolved_ns,
-                qvec,
-                q.limit.max(10),
-                8,
-                q.filter.as_ref(),
-            )?,
-            SqlOrderBy::Bm25(text) | SqlOrderBy::Hybrid(text) => self
-                .vectors
-                .query_bm25_for_tenant(&eff_tenant, &resolved_ns, text, q.limit.max(10), q.filter.as_ref())?,
-            _ => {
-                return Err(format!(
-                    "vector namespace '{}' query requires ORDER BY ANN([...]) or ORDER BY BM25('...')",
-                    namespace
-                ));
-            }
-        };
-
-        let matched_rows = hits.len();
-        let mut rows = Vec::with_capacity(hits.len());
-        for h in hits {
-            let mut r = Vec::with_capacity(q.select.len());
-            for item in &q.select {
-                if let SqlSelectItem::Column(c) = item {
-                    let val = match c.as_str() {
-                        "id" => h.id.clone(),
-                        "_score" | "score" => format!("{:.4}", h.score),
-                        "text" | "_msg" => h.text.clone(),
-                        other => h.attributes.get(other).cloned().unwrap_or_default(),
-                    };
-                    r.push(val);
-                }
-            }
-            rows.push(r);
-        }
-        Ok(SqlResultTable {
-            columns,
-            rows,
-            matched_rows,
-            wall_ms: 0.0,
-            telemetry: SqlQueryTelemetry::default(),
-        })
-    }
-}
-
-fn format_scored_log_hits(q: &SqlQuery, hits: &[crate::logs::ScoredLogHit]) -> SqlResultTable {
-    let columns: Vec<String> = q.select.iter().map(select_item_header).collect();
-    let mut rows = Vec::with_capacity(hits.len());
-    for h in hits.iter().take(q.limit.max(10)) {
-        let mut r = Vec::with_capacity(q.select.len());
-        for item in &q.select {
-            if let SqlSelectItem::Column(c) = item {
-                if c == "_score" || c == "score" {
-                    r.push(format!("{:.4}", h.score));
-                } else {
-                    r.push(resolve_log_col(c, &h.labels, &h.entry));
-                }
-            }
-        }
-        rows.push(r);
-    }
-    SqlResultTable {
-        columns,
-        rows,
-        matched_rows: hits.len(),
-        wall_ms: 0.0,
-        telemetry: SqlQueryTelemetry::default(),
-    }
-}
-
-fn select_item_header(item: &SqlSelectItem) -> String {
-    match item {
-        SqlSelectItem::Column(c) => c.clone(),
-        SqlSelectItem::CountStar => "count".to_string(),
-        SqlSelectItem::Agg { kind, col } => format!("{:?}({})", kind, col).to_lowercase(),
-    }
-}
-
-/// The fields a logs query reads beyond time and labels; None when it reads the line.
-fn sql_log_fields(q: &SqlQuery) -> Option<Vec<String>> {
-    fn expr_cols<'a>(e: &'a SqlExpr, out: &mut Vec<&'a str>) -> Option<()> {
-        match e {
-            SqlExpr::And(xs) | SqlExpr::Or(xs) => xs.iter().try_for_each(|x| expr_cols(x, out)),
-            SqlExpr::Not(x) => expr_cols(x, out),
-            SqlExpr::CmpStr { col, .. } | SqlExpr::CmpNum { col, .. } | SqlExpr::InList { col, .. }
-            | SqlExpr::Like { col, .. } | SqlExpr::Regex { col, .. } => Some(out.push(col)),
-            SqlExpr::Word(_) | SqlExpr::Contains(_) => None,
-        }
-    }
-    let mut cols: Vec<&str> = q.group_by.iter().map(String::as_str).collect();
-    for item in &q.select {
-        match item {
-            SqlSelectItem::Column(c) | SqlSelectItem::Agg { col: c, .. } => cols.push(c),
-            SqlSelectItem::CountStar => {}
-        }
-    }
-    if let SqlOrderBy::FieldAsc(c) | SqlOrderBy::FieldDesc(c) = &q.order_by {
-        cols.push(c);
-    }
-    if let Some(e) = &q.filter {
-        expr_cols(e, &mut cols)?;
-    }
-    if cols.iter().any(|c| matches!(*c, "_msg" | "line" | "message")) {
-        return None;
-    }
-    cols.retain(|c| !is_log_time_col(c));
-    cols.sort_unstable();
-    cols.dedup();
-    Some(cols.into_iter().map(String::from).collect())
-}
-
-fn resolve_log_col(
-    col: &str,
-    labels: &[(String, String)],
-    e: &crate::logs::LogEntry,
-) -> String {
-    if col == "_msg" || col == "line" || col == "message" {
-        return e.line.clone();
-    }
-    if col == "_time" {
-        return crate::logs::format_rfc3339_ns(e.t);
-    }
-    if is_log_time_col(col) {
-        return e.t.to_string();
-    }
-    if let Some((_, v)) = labels.iter().find(|(k, _)| k == col) {
-        return v.clone();
-    }
-    if let Some(v) = e.fields.get(col) {
-        return v.to_string();
-    }
-    String::new()
-}
-
-fn resolve_metric_col(
-    col: &str,
-    labels: &[(String, String)],
-    t: i64,
-    v: f64,
-) -> String {
-    match col {
-        "value" | "v" => format_num(v),
-        "timestamp" | "t" | "time" => t.to_string(),
-        "name" | "__name__" => labels
-            .iter()
-            .find(|(k, _)| k == "__name__")
-            .map(|(_, val)| val.clone())
-            .unwrap_or_default(),
-        other => labels
-            .iter()
-            .find(|(k, _)| k == other)
-            .map(|(_, val)| val.clone())
-            .unwrap_or_default(),
-    }
-}
-
-// The heap root is the worst retained row; arrival order breaks ties so LIMIT
-// returns the same rows as a stable full sort.
-struct RankedLogRow {
-    key: String,
-    row: Vec<String>,
-    sequence: usize,
-    descending: bool,
-}
-
-impl Ord for RankedLogRow {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.descending.cmp(&other.descending).then_with(|| {
-            let order = compare_sql_value(&self.key, &other.key);
-            if self.descending { order.reverse() } else { order }
-        }).then_with(|| self.sequence.cmp(&other.sequence))
-    }
-}
-impl PartialOrd for RankedLogRow {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) }
-}
-impl PartialEq for RankedLogRow {
-    fn eq(&self, other: &Self) -> bool { self.cmp(other).is_eq() }
-}
-impl Eq for RankedLogRow {}
-
-// A numeric/non-numeric pair needs a fixed type order: lexical fallback would
-// make values such as 2, 10 and 15a form a comparison cycle.
-fn compare_sql_value(a: &str, b: &str) -> std::cmp::Ordering {
-    match (a.parse::<f64>(), b.parse::<f64>()) {
-        (Ok(a), Ok(b)) => a.total_cmp(&b),
-        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
-        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
-        (Err(_), Err(_)) => a.cmp(b),
-    }
-}
-
-#[derive(Clone)]
-struct RunningAgg { count: usize, sum: f64, min: f64, max: f64 }
-impl Default for RunningAgg {
-    fn default() -> Self { Self { count: 0, sum: 0.0, min: f64::INFINITY, max: f64::NEG_INFINITY } }
-}
-impl RunningAgg {
-    fn add(&mut self, v: f64) {
-        self.count += 1; self.sum += v; self.min = self.min.min(v); self.max = self.max.max(v);
-    }
-    fn value(&self, kind: SqlAggKind) -> f64 {
-        if self.count == 0 { return 0.0; }
-        match kind { SqlAggKind::Sum => self.sum, SqlAggKind::Avg => self.sum / self.count as f64,
-            SqlAggKind::Min => self.min, SqlAggKind::Max => self.max }
-    }
-}
-
-fn eval_agg_slice(kind: SqlAggKind, vals: &[f64]) -> f64 {
-    if vals.is_empty() {
-        return 0.0;
-    }
-    match kind {
-        SqlAggKind::Sum => vals.iter().sum(),
-        SqlAggKind::Avg => vals.iter().sum::<f64>() / (vals.len() as f64),
-        SqlAggKind::Min => vals.iter().copied().fold(f64::INFINITY, f64::min),
-        SqlAggKind::Max => vals.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-    }
-}
-
-fn format_num(v: f64) -> String {
-    if (v.round() - v).abs() < 1e-9 {
-        format!("{}", v.round() as i64)
-    } else {
-        format!("{:.4}", v)
-    }
-}
-
-fn sort_and_limit_rows(rows: &mut Vec<Vec<String>>, order_by: &SqlOrderBy, limit: usize) {
-    if matches!(order_by, SqlOrderBy::CountDesc | SqlOrderBy::FieldDesc(_)) {
-        rows.sort_by(|a, b| {
-            let ca = a.last().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-            let cb = b.last().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-            cb.partial_cmp(&ca)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.first().cmp(&b.first()))
-        });
-    }
-    if limit > 0 && rows.len() > limit {
-        rows.truncate(limit);
-    }
-}
-
-/// Log time columns: `t`/`timestamp`/`time` render as integer nanoseconds, `_time` as RFC3339.
-fn is_log_time_col(col: &str) -> bool {
-    matches!(col, "_time" | "t" | "timestamp" | "time")
-}
-
-/// Right-hand side of a time predicate in nanoseconds; literals of any unit are normalized.
-fn log_time_rhs(expr: &SqlExpr) -> Option<(CmpOp, i64)> {
-    match expr {
-        SqlExpr::CmpNum { col, op, val } if is_log_time_col(col) => {
-            Some((*op, crate::logs::normalize_ts_ns_f64(*val)))
-        }
-        SqlExpr::CmpStr { col, op, val } if is_log_time_col(col) => {
-            crate::logs::parse_ts_ns(val).map(|v| (*op, v))
-        }
-        _ => None,
-    }
-}
-
-fn cmp_i64(lhs: i64, op: CmpOp, rhs: i64) -> bool {
-    match op {
-        CmpOp::Eq => lhs == rhs,
-        CmpOp::Ne => lhs != rhs,
-        CmpOp::Gt => lhs > rhs,
-        CmpOp::Ge => lhs >= rhs,
-        CmpOp::Lt => lhs < rhs,
-        CmpOp::Le => lhs <= rhs,
-    }
-}
-
-fn extract_log_predicates(expr: &SqlExpr, lq: &mut LogQuery) {
-    if let Some((op, v)) = log_time_rhs(expr) {
-        match op {
-            CmpOp::Gt => lq.min_t = lq.min_t.max(v.saturating_add(1)),
-            CmpOp::Ge => lq.min_t = lq.min_t.max(v),
-            CmpOp::Lt => lq.max_t = lq.max_t.min(v.saturating_sub(1)),
-            CmpOp::Le => lq.max_t = lq.max_t.min(v),
-            CmpOp::Eq => {
-                lq.min_t = lq.min_t.max(v);
-                lq.max_t = lq.max_t.min(v);
-            }
-            CmpOp::Ne => {}
-        }
-        return;
-    }
-    match expr {
-        SqlExpr::And(items) => {
-            for item in items {
-                extract_log_predicates(item, lq);
-            }
-        }
-        SqlExpr::CmpStr {
-            col,
-            op: CmpOp::Eq,
-            val,
-        } => {
-            if col == "_msg" || col == "line" {
-                lq.line_contains.push(val.clone());
-            }
-        }
-        SqlExpr::Word(w) => {
-            if !w.is_empty() && w.bytes().all(crate::text::is_word_byte) {
-                lq.line_words.push(w.clone());
-            } else {
-                lq.line_contains.push(w.clone());
-            }
-        }
-        SqlExpr::Contains(w) => {
-            lq.line_contains.push(w.clone());
-        }
-        _ => {}
-    }
-}
-
-fn eval_sql_expr_on_log(
-    expr: &SqlExpr,
-    labels: &[(String, String)],
-    e: &crate::logs::LogEntry,
-) -> bool {
-    if let Some((op, v)) = log_time_rhs(expr) {
-        return cmp_i64(e.t, op, v);
-    }
-    match expr {
-        SqlExpr::And(items) => items.iter().all(|x| eval_sql_expr_on_log(x, labels, e)),
-        SqlExpr::Or(items) => items.iter().any(|x| eval_sql_expr_on_log(x, labels, e)),
-        SqlExpr::Not(x) => !eval_sql_expr_on_log(x, labels, e),
-        SqlExpr::CmpStr { col, op, val } => {
-            let actual = resolve_log_col(col, labels, e);
-            match op {
-                CmpOp::Eq => &actual == val,
-                CmpOp::Ne => &actual != val,
-                CmpOp::Gt => actual > *val,
-                CmpOp::Ge => actual >= *val,
-                CmpOp::Lt => actual < *val,
-                CmpOp::Le => actual <= *val,
-            }
-        }
-        SqlExpr::CmpNum { col, op, val } => {
-            let actual_str = resolve_log_col(col, labels, e);
-            let Ok(lhs) = actual_str.parse::<f64>() else {
-                return false;
-            };
-            NumCmpOp::from_cmp(*op).eval(lhs, *val)
-        }
-        SqlExpr::InList { col, vals } => {
-            let actual = resolve_log_col(col, labels, e);
-            vals.iter().any(|v| v == &actual)
-        }
-        SqlExpr::Like { col, pattern } => {
-            let actual = resolve_log_col(col, labels, e);
-            sql_like_match(&actual, pattern)
-        }
-        SqlExpr::Regex { col, pattern } => {
-            let actual = resolve_log_col(col, labels, e);
-            actual.contains(pattern)
-        }
-        SqlExpr::Word(w) | SqlExpr::Contains(w) => {
-            e.line.to_ascii_lowercase().contains(&w.to_ascii_lowercase())
-        }
-    }
-}
-
-fn extract_label_matchers(expr: &SqlExpr, out: &mut Vec<LabelMatcher>) {
-    match expr {
-        SqlExpr::And(items) => {
-            for item in items {
-                extract_label_matchers(item, out);
-            }
-        }
-        SqlExpr::CmpStr {
-            col,
-            op: CmpOp::Eq,
-            val,
-        } if col != "value" && col != "v" && col != "t" && col != "timestamp" => {
-            let name = if col == "name" {
-                "__name__".to_string()
-            } else {
-                col.clone()
-            };
-            out.push(LabelMatcher {
-                name,
-                op: MatchOp::Eq,
-                value: val.clone(),
-            });
-        }
-        _ => {}
-    }
-}
-
-fn eval_sql_expr_on_metric(
-    expr: &SqlExpr,
-    labels: &[(String, String)],
-    t: i64,
-    v: f64,
-) -> bool {
-    match expr {
-        SqlExpr::And(items) => items.iter().all(|x| eval_sql_expr_on_metric(x, labels, t, v)),
-        SqlExpr::Or(items) => items.iter().any(|x| eval_sql_expr_on_metric(x, labels, t, v)),
-        SqlExpr::Not(x) => !eval_sql_expr_on_metric(x, labels, t, v),
-        SqlExpr::CmpStr { col, op, val } => {
-            let actual = resolve_metric_col(col, labels, t, v);
-            match op {
-                CmpOp::Eq => &actual == val,
-                CmpOp::Ne => &actual != val,
-                _ => false,
-            }
-        }
-        SqlExpr::Like { col, pattern } => {
-            let actual = resolve_metric_col(col, labels, t, v);
-            sql_like_match(&actual, pattern)
-        }
-        SqlExpr::CmpNum { col, op, val } => {
-            let lhs = match col.as_str() {
-                "value" | "v" => v,
-                "t" | "timestamp" | "time" => t as f64,
-                _ => return false,
-            };
-            NumCmpOp::from_cmp(*op).eval(lhs, *val)
-        }
-        _ => true,
-    }
-}
-
-impl NumCmpOp {
-    fn from_cmp(op: CmpOp) -> Self {
-        match op {
-            CmpOp::Eq => NumCmpOp::Eq,
-            CmpOp::Ne => NumCmpOp::NotEq,
-            CmpOp::Gt => NumCmpOp::Gt,
-            CmpOp::Ge => NumCmpOp::Gte,
-            CmpOp::Lt => NumCmpOp::Lt,
-            CmpOp::Le => NumCmpOp::Lte,
-        }
-    }
-}
-
-fn extract_trace_search_req(expr: &SqlExpr, req: &mut SearchRequest) {
-    match expr {
-        SqlExpr::And(items) => {
-            for item in items {
-                extract_trace_search_req(item, req);
-            }
-        }
-        SqlExpr::CmpStr {
-            col,
-            op: CmpOp::Eq,
-            val,
-        } => match col.as_str() {
-            "service" | "service.name" | "root_service" => req.service = val.clone(),
-            "name" | "root_name" => req.name = val.clone(),
-            "status" => req.status = val.clone(),
-            other => req
-                .attributes
-                .push((other.trim_start_matches('.').to_string(), val.clone())),
-        },
-        SqlExpr::CmpNum { col, op, val } => {
-            if col == "duration" || col == "duration_ns" {
-                match op {
-                    CmpOp::Gt | CmpOp::Ge => req.min_duration_ns = *val as i64,
-                    CmpOp::Lt | CmpOp::Le => req.max_duration_ns = *val as i64,
-                    _ => {}
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn sql_like_match(text: &str, pat: &str) -> bool {
-    let trimmed = pat.trim_matches('%');
-    if pat.starts_with('%') && pat.ends_with('%') {
-        text.contains(trimmed)
-    } else if pat.starts_with('%') {
-        text.ends_with(trimmed)
-    } else if pat.ends_with('%') {
-        text.starts_with(trimmed)
-    } else {
-        text == pat
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logs::{LogEntry, StreamData};
-    use crate::metrics::{Sample, SeriesData};
+    use crate::logs::{LogEntry, LogQuery};
+    use crate::metrics::{LabelMatcher, Sample};
     use crate::storage::MemBucket;
-    use crate::traces::{Span, SpanKind, StatusCode};
-    use crate::vectors::ByovRecordInput;
-    use std::collections::HashMap;
     use std::fs;
-    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn text_parse_pressure_rejects_without_partial_ingestion() {
@@ -2097,162 +844,6 @@ mod tests {
         assert_eq!(cfg.resources.memory().used(), 0);
     }
 
-    fn stream(db: &UnifiedDb, sql: &str) -> Result<Option<PreparedSqlResponse>, String> {
-        db.prepare_sql_stream("t", &parse_unified_sql(sql)?)
-    }
-
-    #[test]
-    fn spill_response_matches_materialized_scan_and_releases_budget() {
-        let dir = std::env::temp_dir().join(format!("sql-spill-{}", std::process::id()));
-        let cfg = EngineConfig { spool_dir: dir.clone(), ..Default::default() }
-            .with_resource_limits(crate::resources::ResourceLimits {
-                scratch_memory_bytes: 0, scratch_disk_bytes: 1 << 20, ..Default::default()
-            });
-        let pool = cfg.resources.scratch().clone();
-        let db = UnifiedDb::new_with_base_config(MemBucket::new(), dir.join("vectors"), cfg, 1 << 20).unwrap();
-        for batch in 0..2 {
-            db.logs.append("t", &[StreamData { labels: vec![("service".into(), "a".into())],
-                entries: (0..10).map(|i| LogEntry { t: batch * 10 + i,
-                    line: format!("line {i} \" café\n"), fields: Default::default() }).collect() }]);
-            if batch == 0 { db.logs.flush("t").unwrap(); }
-        }
-        for sql in ["SELECT service, _msg FROM logs", "SELECT _msg FROM logs LIMIT 3", "SELECT _msg FROM logs WHERE service = 'missing'"] {
-            let mut response = stream(&db, sql).unwrap().unwrap();
-            let table = db.execute_sql("t", sql).unwrap();
-            if !table.rows.is_empty() { assert!(response.is_spilled()); }
-            let mut out = Vec::new();
-            response.write_to(&mut out).unwrap();
-            assert_eq!(out.len() as u64, response.content_length());
-            let actual = String::from_utf8(out).unwrap();
-            let expected = table.to_json();
-            // Timing and cache counters differ between executions; rows and match count must agree.
-            assert_eq!(actual.split(",\"wall_ms\":").next(), expected.split(",\"wall_ms\":").next());
-            drop(response);
-            assert_eq!(pool.disk.used(), 0);
-            assert_eq!(pool.memory.used(), 0);
-        }
-        let response = stream(&db, "SELECT _msg FROM logs").unwrap().unwrap();
-        assert!(pool.disk.used() > 0);
-        drop(response);
-        assert_eq!(pool.disk.used(), 0);
-        for sql in ["SELECT _msg FROM logs ORDER BY BM25('abc')", "SELECT _msg FROM logs ORDER BY _msg",
-            "SELECT service, COUNT(*) FROM logs GROUP BY service"] {
-            assert!(stream(&db, sql).unwrap().is_none(), "{sql}");
-        }
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn streamed_global_aggregates_match_table_including_empty_input() {
-        let dir = std::env::temp_dir().join(format!("sql-groups-{}", std::process::id()));
-        let cfg = EngineConfig { spool_dir: dir.clone(), ..Default::default() }
-            .with_resource_limits(crate::resources::ResourceLimits {
-                scratch_memory_bytes: 32 << 10, scratch_disk_bytes: 4 << 20, ..Default::default()
-            });
-        let pool = cfg.resources.scratch().clone();
-        let db = UnifiedDb::new_with_base_config(MemBucket::new(), dir.join("vectors"), cfg, 0).unwrap();
-        for batch in 0..2 {
-            db.logs.append("t", &[StreamData { labels: vec![], entries: (0..100).map(|i| LogEntry {
-                t: batch * 100 + i, line: "line".into(), fields: crate::logs::Fields::from([
-                    ("group", if i < 5 { ["1", "1.0", "10", "2", "é"][i as usize].into() } else { format!("g{i}") }),
-                    ("v", if i % 11 == 0 { "bad".into() } else { (i as f64 / 3.0).to_string() }),
-                ]),
-            }).collect() }]);
-            if batch == 0 { db.logs.flush("t").unwrap(); }
-        }
-        for sql in ["SELECT COUNT(*), SUM(v), AVG(v), MIN(v), MAX(v) FROM logs", "SELECT COUNT(*), SUM(v) FROM logs WHERE group = 'missing'"] {
-            let expected = db.execute_sql("t", sql).unwrap().to_json();
-            let mut response = stream(&db, sql).unwrap().unwrap();
-            let mut bytes = Vec::new();
-            response.write_to(&mut bytes).unwrap();
-            let actual = String::from_utf8(bytes).unwrap();
-            assert_eq!(actual.split(",\"wall_ms\":").next(), expected.split(",\"wall_ms\":").next(), "{sql}");
-            drop(response);
-            assert_eq!(pool.memory.used(), 0);
-            assert_eq!(pool.disk.used(), 0);
-        }
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn spill_response_exhaustion_releases_partial_results() {
-        let dir = std::env::temp_dir().join(format!("sql-spill-full-{}", std::process::id()));
-        let cfg = EngineConfig { spool_dir: dir.clone(), ..Default::default() }
-            .with_resource_limits(crate::resources::ResourceLimits {
-                scratch_memory_bytes: 0, scratch_disk_bytes: 12, ..Default::default()
-            });
-        let pool = cfg.resources.scratch().clone();
-        let db = UnifiedDb::new_with_base_config(MemBucket::new(), dir.join("vectors"), cfg, 1 << 20).unwrap();
-        db.logs.append("t", &[StreamData { labels: vec![], entries: (0..10).map(|i| LogEntry {
-            t: i, line: "abc".into(), fields: Default::default() }).collect() }]);
-        let error = stream(&db, "SELECT _msg FROM logs").err().unwrap();
-        assert!(error.starts_with("resource exhausted:"), "{error}");
-        assert_eq!(pool.disk.used(), 0);
-        assert_eq!(db.logs.active_head_tenants(), vec!["t"]);
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn grouped_aggregate_order_is_case_insensitive() {
-        let dir = std::env::temp_dir().join(format!("sql_aggregate_order_{}", std::process::id()));
-        let db = UnifiedDb::new(MemBucket::new(), &dir, "w", 1 << 20).unwrap();
-        for (service, values) in [("a", [1, 3]), ("b", [9, 11]), ("c", [1, 8])] {
-            db.logs.append("t", &[StreamData {
-                labels: vec![("service".into(), service.into())],
-                entries: values.into_iter().enumerate().map(|(i, v)| LogEntry {
-                    t: i as i64, line: service.into(),
-                    fields: crate::logs::Fields::from([("v", v.to_string())]),
-                }).collect(),
-            }]);
-        }
-        db.logs.flush("t").unwrap();
-        for expression in ["SUM(v)", "sum(v)", "SuM(v)", "AVG(v)", "MAX(v)"] {
-            let sql = format!("SELECT service, SUM(v), AVG(v), MAX(v) FROM logs GROUP BY service ORDER BY {expression} DESC LIMIT 2");
-            let result = db.execute_sql("t", &sql).unwrap();
-            assert_eq!(result.rows.iter().map(|r| r[0].as_str()).collect::<Vec<_>>(), ["b", "c"], "{sql}");
-            assert_eq!(result.matched_rows, 6);
-        }
-        let result = db.execute_sql("t", "SELECT service, SUM(v) FROM logs GROUP BY service ORDER BY SUM(v) ASC").unwrap();
-        assert_eq!(result.rows, vec![vec!["a", "4"], vec!["c", "9"], vec!["b", "20"]]);
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn ordered_limit_matches_stable_full_sort_across_disk_and_head() {
-        let dir = std::env::temp_dir().join(format!("sql_topk_{}", std::process::id()));
-        let db = UnifiedDb::new(MemBucket::new(), &dir, "w", 1 << 20).unwrap();
-        for batch in 0..3 {
-            db.logs.append("t", &[StreamData {
-                labels: vec![],
-                entries: (0..83).map(|j| {
-                    let i = batch * 83 + j;
-                    LogEntry {
-                        t: i as i64, line: format!("row-{i}"),
-                        fields: crate::logs::Fields::from([("v", ((i * 97) % 37 - 18).to_string())]),
-                    }
-                }).collect(),
-            }]);
-            if batch < 2 { db.logs.flush("t").unwrap(); }
-        }
-        let original = db.execute_sql("t", "SELECT line, v FROM logs LIMIT 0").unwrap().rows;
-        for descending in [false, true] {
-            let mut expected = original.clone();
-            expected.sort_by_key(|r| {
-                let v = r[1].parse::<i64>().unwrap();
-                if descending { -v } else { v }
-            });
-            for limit in [0, 1, 7, 128, 512] {
-                let direction = if descending { "DESC" } else { "ASC" };
-                // Sort keys need not appear in the projection.
-                let result = db.execute_sql("t", &format!("SELECT line FROM logs ORDER BY v {direction} LIMIT {limit}")).unwrap();
-                let take = if limit == 0 { expected.len() } else { limit.min(expected.len()) };
-                assert_eq!(result.rows, expected[..take].iter().map(|r| vec![r[0].clone()]).collect::<Vec<_>>());
-                assert_eq!(result.matched_rows, original.len());
-            }
-        }
-        let _ = fs::remove_dir_all(dir);
-    }
-
     #[test]
     fn non_ascii_json_fields_survive_head_raw_and_planned_objects() {
         const H: i64 = 3_600 * 1_000_000_000;
@@ -2269,17 +860,21 @@ mod tests {
         let entries: Vec<LogEntry> = lines.iter().cloned().chain(pad).enumerate()
             .map(|(i, line)| LogEntry { t: base + i as i64 * 1_000_000, line, fields: Default::default() })
             .collect();
-        let dir = std::env::temp_dir().join(format!("sql_utf8_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("logs_utf8_{}", std::process::id()));
         let bucket = MemBucket::new();
         let db = UnifiedDb::new(bucket.clone(), &dir, "w", 8 << 20).unwrap();
         db.logs.set_train_policy(Some(crate::text::profile_store::TrainPolicy {
             min_live_bytes: 32 << 10,
             ..Default::default()
         }));
-        let want = vec![vec!["Zoë", msg], vec!["Zoë", msg], vec!["ascii", "plain"]];
         let check = |stage: &str| {
-            let r = db.execute_sql("t", "SELECT actor.login, msg FROM logs WHERE id IN ('0', '1', '2') ORDER BY id").unwrap();
-            assert_eq!(r.rows, want, "{stage}");
+            let mut rows = Vec::new();
+            db.logs.scan_fields_line_eq("t", &LogQuery::default(), None, &["id", "actor.login", "msg"], Some(("id", &["0", "1", "2"])), &mut |_, _, values| {
+                rows.push(values.iter().map(|v| String::from_utf8(v.to_vec()).unwrap()).collect::<Vec<_>>());
+                true
+            }).unwrap();
+            rows.sort();
+            assert_eq!(rows, [["0", "Zoë", msg], ["1", "Zoë", msg], ["2", "ascii", "plain"]], "{stage}");
         };
         for es in entries.chunks(750) {
             db.logs.append("t", &[StreamData { labels: vec![("app".into(), "gh".into())], entries: es.to_vec() }]);
@@ -2292,179 +887,7 @@ mod tests {
         let ps = crate::text::profile_store::ProfileStore::new(bucket.as_ref(), &db.logs.engine().keys().root);
         assert!(ps.load_current("t").unwrap().is_some(), "compaction trained no profile");
         check("planned object");
-        // ZWJ and soft hyphen are chars Rust's Debug escapes; the JSON output must keep them.
-        let tbl = SqlResultTable { columns: vec!["c".into()], rows: vec![vec!["Zoë\u{200d}\u{ad}\u{1b}\"".into()]], matched_rows: 1, wall_ms: 0.0, telemetry: Default::default() };
-        let v = crate::text::parse_json_val(tbl.to_json().as_bytes(), &mut 0).unwrap();
-        let got = v.as_obj().unwrap()["rows"].as_arr().unwrap()[0].as_arr().unwrap()[0].as_str().map(str::to_string);
-        assert_eq!(got.as_deref(), Some(tbl.rows[0][0].as_str()));
         let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn numeric_and_text_order_forms_a_total_order() {
-        let values = ["", "-1", "2", "02", "10", "15a", "NaN", "z"];
-        for a in values {
-            for b in values {
-                for c in values {
-                    if compare_sql_value(a, b).is_le() && compare_sql_value(b, c).is_le() {
-                        assert!(compare_sql_value(a, c).is_le(), "{a}, {b}, {c}");
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn streaming_sql_combines_disk_and_head() {
-        let dir = std::env::temp_dir().join(format!("sql_stream_{}", std::process::id()));
-        let db = UnifiedDb::new(MemBucket::new(), &dir, "w", 1 << 20).unwrap();
-        for batch in 0..3 {
-            db.logs.append("t", &[StreamData {
-                labels: vec![("service".into(), "api".into())],
-                entries: (0..4).map(|i| LogEntry {
-                    t: (batch * 4 + i) as i64,
-                    line: "line".into(),
-                    fields: crate::logs::Fields::from([("value", (batch * 4 + i).to_string())]),
-                }).collect(),
-            }]);
-            if batch < 2 { db.logs.flush("t").unwrap(); }
-        }
-        let r = db.execute_sql("t", "SELECT service, COUNT(*), SUM(value), AVG(value), MIN(value), MAX(value) FROM logs GROUP BY service").unwrap();
-        assert_eq!(r.rows, vec![vec!["api", "12", "66", "5.5000", "0", "11"]]);
-        assert_eq!(r.matched_rows, 12);
-        let r = db.execute_sql("t", "SELECT value FROM logs ORDER BY value DESC LIMIT 3").unwrap();
-        assert_eq!(r.rows, vec![vec!["11"], vec!["10"], vec!["9"]]);
-        assert_eq!(r.matched_rows, 12);
-        let r = db.execute_sql("empty", "SELECT COUNT(*) FROM logs").unwrap();
-        assert_eq!(r.rows, vec![vec!["0"]]);
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn test_unified_sql_across_logs_metrics_traces_and_vectors() {
-        let dir = PathBuf::from(format!("/tmp/pikatel_sql_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let bucket = MemBucket::new();
-        let db = UnifiedDb::new(bucket, &dir, "w1", 8 << 20).unwrap();
-
-        // 1. Ingest Logs
-        db.logs.append(
-            "t1",
-            &[StreamData {
-                labels: vec![("service".into(), "api".into())],
-                entries: vec![
-                    LogEntry {
-                        t: 1000,
-                        line: "clickhouse query completed".into(),
-                        fields: crate::logs::Fields::from([
-                            ("type", "QueryEvent"),
-                            ("repo", "ClickHouse/ClickHouse"),
-                        ]),
-                    },
-                    LogEntry {
-                        t: 2000,
-                        line: "clickhouse merge started".into(),
-                        fields: crate::logs::Fields::from([
-                            ("type", "QueryEvent"),
-                            ("repo", "ClickHouse/ClickHouse"),
-                        ]),
-                    },
-                ],
-            }],
-        );
-
-        // 2. Ingest Metrics
-        db.metrics.append(
-            "t1",
-            &[SeriesData {
-                labels: vec![
-                    ("__name__".into(), "cpu_usage".into()),
-                    ("host".into(), "node-1".into()),
-                ],
-                samples: vec![Sample { t: 1000, v: 75.0 }, Sample { t: 2000, v: 85.0 }],
-            }],
-        );
-
-        // 3. Ingest Traces
-        db.traces.append_spans(
-            "t1",
-            &[Span {
-                trace_id: "tr-100".into(),
-                span_id: "sp-1".into(),
-                parent_span_id: String::new(),
-                name: "GET /orders".into(),
-                kind: SpanKind::Server,
-                start_ns: 1_000_000,
-                end_ns: 25_000_000,
-                status: StatusCode::Error,
-                status_message: String::new(),
-                scope: "http".into(),
-                resource: vec![("service.name".into(), "orders-api".into())],
-                attributes: Vec::new(),
-                events: Vec::new(),
-                links: Vec::new(),
-            }],
-        );
-
-        // 4. Upsert Vectors
-        db.vectors
-            .upsert(
-                "docs",
-                vec![ByovRecordInput {
-                    id: "vec-1".into(),
-                    vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
-                    text: "columnar storage engine".into(),
-                    attributes: HashMap::from([("topic".into(), "storage".into())]),
-                }],
-            )
-            .unwrap();
-
-        db.flush_all("t1").unwrap();
-
-        // SQL on logs
-        let log_res = db
-            .execute_sql(
-                "t1",
-                "SELECT repo, COUNT(*) FROM logs WHERE type = 'QueryEvent' GROUP BY repo ORDER BY count DESC LIMIT 5",
-            )
-            .unwrap();
-        assert_eq!(log_res.rows, vec![vec!["ClickHouse/ClickHouse", "2"]]);
-
-        // SQL on metrics
-        let met_res = db
-            .execute_sql(
-                "t1",
-                "SELECT host, AVG(value) FROM metrics WHERE name = 'cpu_usage' GROUP BY host",
-            )
-            .unwrap();
-        assert_eq!(met_res.rows, vec![vec!["node-1", "80"]]);
-
-        // SQL on traces
-        let tr_res = db
-            .execute_sql(
-                "t1",
-                "SELECT trace_id, root_service, span_count FROM traces WHERE status = 'error' LIMIT 5",
-            )
-            .unwrap();
-        assert_eq!(tr_res.rows, vec![vec!["tr-100", "orders-api", "1"]]);
-
-        // SQL on vector namespace
-        let vec_res = db
-            .execute_sql(
-                "t1",
-                "SELECT id, text FROM docs WHERE topic = 'storage' ORDER BY ANN([1.0, 0.0, 0.0, 0.0]) DESC LIMIT 5",
-            )
-            .unwrap();
-        assert_eq!(vec_res.rows, vec![vec!["vec-1", "columnar storage engine"]]);
-
-        // Verify query telemetry & ASCII formatting
-        assert_eq!(log_res.telemetry.objects_total, 1);
-        assert_eq!(log_res.telemetry.objects_scanned, 1);
-        let ascii = log_res.format_ascii_table();
-        assert!(ascii.contains("ClickHouse/ClickHouse"));
-        assert!(ascii.contains("pruned by Bloom"));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2480,8 +903,10 @@ mod tests {
         }
         let (db, replayed) = UnifiedDb::new_with_wal(bucket, dir.join("vec"), dir.join("wal"), "w", 1 << 20).unwrap();
         assert_eq!(replayed, 2);
-        let result = db.execute_sql("t", "SELECT _msg, key FROM logs ORDER BY _time").unwrap();
-        assert_eq!(result.rows, vec![vec!["first", "value"], vec!["new", "value"]]);
+        let streams = db.logs.head_streams("t", &LogQuery::default());
+        let rows: Vec<_> = streams.iter().flat_map(|s| &s.entries)
+            .map(|e| (e.t, e.line.as_str(), e.fields.get("key"))).collect();
+        assert_eq!(rows, [(1, "first", Some("value")), (2, "new", Some("value"))]);
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2559,9 +984,7 @@ mod tests {
         let progressed = done_rx.recv_timeout(Duration::from_secs(5));
         let snapshot = db.owned_snapshot("t", [0;3], 2, &crate::fleet::HeadFilter::default(), 1 << 20).unwrap();
         let view = db.query_view("t", snapshot);
-        let mut visible = view.execute_sql("t", "SELECT _msg FROM logs").unwrap().rows;
-        visible.sort();
-        assert_eq!(visible, vec![vec!["first"], vec!["second"]], "pending upload must remain visible exactly once");
+        assert_eq!(sorted_msgs(&view, "t"), ["first", "second"], "pending upload must remain visible exactly once");
         // The flush runs detached; a checkpoint must wait for it instead of retiring its record.
         let (checkpointed_tx, checkpointed_rx) = mpsc::channel();
         let checkpoint = { let db = db.clone(); std::thread::spawn(move || { db.flush_all("t").unwrap(); checkpointed_tx.send(()).unwrap(); }) };
@@ -2575,9 +998,7 @@ mod tests {
         drop(db);
         let (db, replayed) = UnifiedDb::new_with_wal_and_config(bucket, dir.join("vec"), dir.join("wal"), cfg, 1 << 20).unwrap();
         assert_eq!(replayed, 0);
-        let mut rows = db.execute_sql("t", "SELECT _msg FROM logs").unwrap().rows;
-        rows.sort();
-        assert_eq!(rows, vec![vec!["first"], vec!["second"]]);
+        assert_eq!(sorted_msgs(&db, "t"), ["first", "second"]);
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2627,10 +1048,14 @@ mod tests {
             entries: vec![LogEntry { t: 1, line: line.into(), fields: Default::default() }] }]
     }
 
-    fn sorted_msgs(db: &UnifiedDb, tenant: &str) -> Vec<Vec<String>> {
-        let mut rows = db.execute_sql(tenant, "SELECT _msg FROM logs").unwrap().rows;
-        rows.sort();
-        rows
+    fn sorted_msgs(db: &UnifiedDb, tenant: &str) -> Vec<String> {
+        let mut messages = Vec::new();
+        db.logs.scan_field(tenant, &LogQuery::default(), "_msg", &mut |_, _, line| {
+            messages.push(String::from_utf8(line.to_vec()).unwrap());
+            true
+        }).unwrap();
+        messages.sort();
+        messages
     }
 
     #[test]
@@ -2654,7 +1079,8 @@ mod tests {
         drop(db);
         let (db, replayed) = open(bucket);
         assert_eq!(replayed, 0);
-        assert_eq!((sorted_msgs(&db, "t1"), sorted_msgs(&db, "t2")), (vec![vec!["a".to_string()]], vec![vec!["b".to_string()]]));
+        assert_eq!(sorted_msgs(&db, "t1"), ["a"]);
+        assert_eq!(sorted_msgs(&db, "t2"), ["b"]);
         drop(db);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -2685,11 +1111,11 @@ mod tests {
         flusher.join().unwrap().unwrap();
         assert!(progressed.is_ok(), "ingest waited for an in-progress flush");
         assert!(db.wal().unwrap().active_bytes() > 0, "the post-cut record was deleted");
-        assert_eq!(sorted_msgs(&db, "t"), vec![vec!["before".to_string()], vec!["during".to_string()]]);
+        assert_eq!(sorted_msgs(&db, "t"), ["before", "during"]);
         // Reopen the WAL as it was mid-put against a bucket the put never reached.
         let (crashed, replayed) = UnifiedDb::new_with_wal_and_config(MemBucket::new(), dir.join("crash/vec"), dir.join("crash/wal"), cfg, 1 << 20).unwrap();
         assert_eq!(replayed, 2);
-        assert_eq!(sorted_msgs(&crashed, "t"), vec![vec!["before".to_string()], vec!["during".to_string()]]);
+        assert_eq!(sorted_msgs(&crashed, "t"), ["before", "during"]);
         drop((db, crashed));
         fs::remove_dir_all(dir).unwrap();
     }
@@ -2715,7 +1141,7 @@ mod tests {
         bucket.fail.store(false, Ordering::SeqCst);
         db.flush_all("t").unwrap();
         assert_eq!(db.wal().unwrap().active_bytes(), 0);
-        assert_eq!(sorted_msgs(&db, "t"), vec![vec!["a".to_string()]]);
+        assert_eq!(sorted_msgs(&db, "t"), ["a"]);
         drop(db);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -2766,7 +1192,7 @@ mod tests {
         let after_startup = bucket.stats().list;
         assert_eq!(restarted.background_tenants(true), vec!["idle", "tail"]);
         assert_eq!(bucket.stats().list, after_startup);
-        assert_eq!(sorted_msgs(&restarted, "tail"), vec![vec!["pending manifest"]]);
+        assert_eq!(sorted_msgs(&restarted, "tail"), ["pending manifest"]);
         drop(restarted);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -2800,7 +1226,7 @@ mod tests {
         assert!(db.logs.active_head_tenants().is_empty());
         assert_eq!(db.ingest_retained_bytes(), 0);
         assert_eq!(db.wal().unwrap().active_bytes(), 0);
-        assert_eq!(sorted_msgs(&db, "t"), vec![vec!["first".to_owned()], vec!["second".to_owned()]]);
+        assert_eq!(sorted_msgs(&db, "t"), ["first", "second"]);
         drop(db);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -2822,7 +1248,7 @@ mod tests {
         release.send(()).unwrap();
         flusher.join().unwrap().unwrap();
         assert!(db.logs.active_head_tenants().is_empty());
-        assert_eq!(sorted_msgs(&db, "t"), vec![vec!["a".to_string()]]);
+        assert_eq!(sorted_msgs(&db, "t"), ["a"]);
         drop(db);
         let _ = fs::remove_dir_all(dir);
     }
@@ -2851,7 +1277,7 @@ mod tests {
         assert!(db.append_logs_owned("t",log_row("x")).unwrap_err().contains("resource exhausted"));
         assert_eq!(db.wal().unwrap().active_bytes(), 0);
         assert_eq!(db.ingest_retained_bytes(), 0);
-        assert!(db.execute_sql("t","SELECT _msg FROM logs").unwrap().rows.is_empty());
+        assert!(sorted_msgs(&db, "t").is_empty());
         drop(db); std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2882,7 +1308,7 @@ mod tests {
         assert_eq!(db.logs.active_head_tenants(), vec!["bad".to_string()]);
         let levels: Vec<String> = db.logs.engine().list_objects("good").unwrap().into_iter().map(|o| o.level).collect();
         assert!(!levels.is_empty() && levels.iter().all(|l| l != "raw"), "maintain skipped tenant good: {levels:?}");
-        assert_eq!(sorted_msgs(&db, "good"), vec![vec!["y".to_string()], vec!["z".to_string()]]);
+        assert_eq!(sorted_msgs(&db, "good"), ["y", "z"]);
         drop(db);
         let _ = fs::remove_dir_all(dir);
     }
@@ -2942,7 +1368,7 @@ mod tests {
 
     #[test]
     fn test_unified_db_wal_crash_recovery_and_background_worker() {
-        let dir = PathBuf::from(format!("/tmp/pikatel_wal_sql_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pikatel_wal_worker_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let bucket = MemBucket::new();
         let wal_dir = dir.join("wal");
@@ -2986,18 +1412,18 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(80));
         worker.stop();
 
-        let res = db2
-            .execute_sql("t1", "SELECT line FROM logs WHERE service = 'auth'")
-            .unwrap();
-        assert_eq!(res.rows, vec![vec!["login succeeded"]]);
+        let query = LogQuery { matchers: vec![LabelMatcher::eq("service", "auth")], ..Default::default() };
+        let streams = db2.logs.query("t1", &query).unwrap();
+        let lines: Vec<_> = streams.iter().flat_map(|s| &s.entries).map(|e| e.line.as_str()).collect();
+        assert_eq!(lines, ["login succeeded"]);
         assert_eq!(db2.wal().unwrap().active_bytes(), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn log_ingest_paths_store_ns_and_sql_time_columns() {
-        let dir = std::env::temp_dir().join(format!("pikatel_sql_ns_{}", std::process::id()));
+    fn log_ingest_paths_store_nanoseconds() {
+        let dir = std::env::temp_dir().join(format!("pikatel_log_ns_{}", std::process::id()));
         let db = UnifiedDb::new(MemBucket::new(), &dir, "w1", 8 << 20).unwrap();
         let post = |path: &str, q: &str, body: &str| {
             let r = crate::server::dispatch(&db, "POST", path, q, "t1", "", body.as_bytes());
@@ -3021,26 +1447,19 @@ mod tests {
             r#"{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"otlp"}}]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"0","observedTimeUnixNano":"1700000004000000000","body":{"stringValue":"observed"}}]}]}]}"#,
         );
 
-        let mut rows = db.execute_sql("t1", "SELECT service, t, _time FROM logs").unwrap().rows;
-        rows.sort();
-        let want = [
-            ("json", "1700000001000000000", "2023-11-14T22:13:21.000000000Z"),
-            ("loki", "1700000003000000000", "2023-11-14T22:13:23.000000000Z"),
-            ("nd", "1700000002500000000", "2023-11-14T22:13:22.500000000Z"),
-            ("otlp", "1700000004000000000", "2023-11-14T22:13:24.000000000Z"),
-        ];
-        assert_eq!(rows, want.map(|(a, b, c)| vec![a.to_string(), b.to_string(), c.to_string()]));
-
-        // Time predicates take literals in any unit or RFC3339 and compare exactly in ns.
-        for (pred, n) in [
-            ("_time >= '2023-11-14T22:13:22Z' AND t < 1700000004", "2"),
-            ("t > 1700000003000000000", "1"),
-            ("timestamp <= 1700000001000", "1"),
-            ("t = 1700000002.5", "1"),
-        ] {
-            let res = db.execute_sql("t1", &format!("SELECT COUNT(*) FROM logs WHERE {pred}")).unwrap();
-            assert_eq!(res.rows, vec![vec![n.to_string()]], "{pred}");
+        let streams = db.logs.query("t1", &LogQuery::default()).unwrap();
+        let mut rows = Vec::new();
+        for stream in &streams {
+            let (_, service) = stream.labels.iter().find(|(k, _)| k == "service").unwrap();
+            rows.extend(stream.entries.iter().map(|e| (service.as_str(), e.t)));
         }
+        rows.sort_unstable();
+        assert_eq!(rows, [
+            ("json", 1_700_000_001_000_000_000),
+            ("loki", 1_700_000_003_000_000_000),
+            ("nd", 1_700_000_002_500_000_000),
+            ("otlp", 1_700_000_004_000_000_000),
+        ]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

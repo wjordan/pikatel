@@ -1,7 +1,7 @@
 //! Read-only MCP tools over the same tenant-scoped query engine as HTTP.
 use crate::text::{JsonVal, parse_json_val};
 use crate::server::Resp;
-use crate::sql::UnifiedDb;
+use crate::db::UnifiedDb;
 
 fn quote(s: &str) -> String {
     let mut out = String::from("\"");

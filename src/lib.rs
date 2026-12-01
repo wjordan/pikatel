@@ -24,7 +24,7 @@ pub mod promql;
 mod promql_batch;
 mod query_parallel;
 pub mod server;
-pub mod sql;
+pub mod db;
 pub mod sql_addon;
 #[cfg(feature = "sql-datafusion")]
 mod datafusion_sql;

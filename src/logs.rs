@@ -338,11 +338,17 @@ pub(crate) fn parse_derived_json_lexeme(raw: &[u8]) -> Option<String> {
 
 /// A JSON scalar's text as a derived field; None for values no field is derived from.
 fn json_field_text(v: &crate::text::JsonVal) -> Option<String> {
+    if matches!(v, crate::text::JsonVal::Str(s) if s.len() > 256) { return None; }
+    json_scalar_text(v)
+}
+
+fn json_scalar_text(v: &crate::text::JsonVal) -> Option<String> {
+    use crate::text::JsonVal;
     match v {
-        crate::text::JsonVal::Str(s) if s.len() <= 256 => Some(s.clone()),
-        crate::text::JsonVal::Num(si, _, n) if (n.round() - n).abs() < 1e-9 => Some(si.to_string()),
-        crate::text::JsonVal::Num(_, _, n) => Some(n.to_string()),
-        crate::text::JsonVal::Bool(b) => Some(b.to_string()),
+        JsonVal::Str(s) => Some(s.clone()),
+        JsonVal::Num(i, u, n) if n.fract() == 0.0 => Some(if *i < 0 { i.to_string() } else { u.to_string() }),
+        JsonVal::Num(_, _, n) => Some(n.to_string()),
+        JsonVal::Bool(b) => Some(b.to_string()),
         _ => None,
     }
 }
@@ -1556,41 +1562,13 @@ fn parse_ndjson_general(line_trim: &str, now_ns: i64) -> Option<(Labels, LogEntr
                 if let crate::text::JsonVal::Obj(sub) = v {
                     for (sk, sv) in sub {
                         let dotted = format!("{}.{}", k, sk);
-                        let sub_str = match sv {
-                            crate::text::JsonVal::Str(s) => Some(s.clone()),
-                            crate::text::JsonVal::Num(si, _, n) => {
-                                if (n.round() - n).abs() < 1e-9 {
-                                    Some(si.to_string())
-                                } else {
-                                    Some(n.to_string())
-                                }
-                            }
-                            crate::text::JsonVal::Bool(b) => {
-                                Some(if *b { "true".into() } else { "false".into() })
-                            }
-                            _ => None,
-                        };
-                        if let Some(vs) = sub_str {
+                        if let Some(vs) = json_scalar_text(sv) {
                             fields.insert(dotted, vs);
                         }
                     }
                     continue;
                 }
-                let val_str = match v {
-                    crate::text::JsonVal::Str(s) => Some(s.clone()),
-                    crate::text::JsonVal::Num(si, _, n) => {
-                        if (n.round() - n).abs() < 1e-9 {
-                            Some(si.to_string())
-                        } else {
-                            Some(n.to_string())
-                        }
-                    }
-                    crate::text::JsonVal::Bool(b) => {
-                        Some(if *b { "true".into() } else { "false".into() })
-                    }
-                    _ => None,
-                };
-                if let Some(vs) = val_str {
+                if let Some(vs) = json_scalar_text(v) {
                     if matches!(
                         k.as_str(),
                         "service"
@@ -1630,12 +1608,9 @@ fn parse_ndjson_general(line_trim: &str, now_ns: i64) -> Option<(Labels, LogEntr
 
 /// A JSON scalar's field text, as structured lines store it.
 fn json_scalar(v: crate::text::JsonVal) -> Option<String> {
-    use crate::text::JsonVal;
     match v {
-        JsonVal::Str(s) => Some(s),
-        JsonVal::Num(i, _, f) => Some(if (f.round() - f).abs() < 1e-9 { i.to_string() } else { f.to_string() }),
-        JsonVal::Bool(b) => Some(b.to_string()),
-        _ => None,
+        crate::text::JsonVal::Str(s) => Some(s),
+        _ => json_scalar_text(&v),
     }
 }
 
@@ -3109,7 +3084,7 @@ impl LogsStore {
     }
 
     /// `scan_fields` additionally constrained to entries whose exact `_msg` line equals `line_eq`
-    /// and, given `set`, whose field holds one of its values, pruning as `scan_fields_in` does.
+    /// and, given `set`, whose field holds one of its values.
     pub(crate) fn scan_fields_line_eq(
         &self,
         tenant: &str,
@@ -3121,7 +3096,10 @@ impl LogsStore {
     ) -> Result<ScanStats, StoreError> {
         let eq_pairs = eq_matchers(&q.matchers);
         let mut planned = self.engine.plan_objects(tenant, q.min_t, q.max_t, &eq_pairs)?;
-        if let Some((field, values)) = set {
+        // The manifest Bloom only covers configured summary fields and stream labels.
+        if let Some((field, values)) = set
+            && self.engine.codec().summary_fields.iter().any(|s| s == field)
+        {
             planned.retain(|o| values.iter().any(|v| !o.pruned_by(&[(field, v)])));
         }
         let vals: Vec<&[u8]> = set.iter().flat_map(|(_, vs)| vs.iter().map(|v| v.as_bytes())).collect();
@@ -3145,26 +3123,7 @@ impl LogsStore {
         self.scan_planned(tenant, q, fields, planned, None, f)
     }
 
-    /// `scan_fields` narrowed to the rows whose `field`, stored or derived, holds one of `values`;
-    /// objects, blocks and rows are pruned by the set as `field_eq` prunes by one value.
-    pub fn scan_fields_in(
-        &self,
-        tenant: &str,
-        q: &LogQuery,
-        fields: &[&str],
-        field: &str,
-        values: &[&str],
-        f: &mut dyn FnMut(&Labels, i64, &[&[u8]]) -> bool,
-    ) -> Result<ScanStats, StoreError> {
-        let eq_pairs = eq_matchers(&q.matchers);
-        let mut planned = self.engine.plan_objects(tenant, q.min_t, q.max_t, &eq_pairs)?;
-        planned.retain(|o| values.iter().any(|v| !o.pruned_by(&[(field, v)])));
-        planned.sort_by(|a, b| a.min_t.cmp(&b.min_t).then_with(|| a.key.cmp(&b.key)));
-        let vals: Vec<&[u8]> = values.iter().map(|v| v.as_bytes()).collect();
-        self.scan_planned(tenant, q, fields, planned, Some((field, &vals)), f)
-    }
-
-    /// Batch variant of `scan_fields_in` over `planned` objects and, with `head`, the head buffer,
+    /// Batch field scan over `planned` objects and, with `head`, the head buffer,
     /// passing compressed `BlockCol` columns per block where `fields_stored` holds and falling back
     /// to `ColumnBatch::Row` for head or derived-field blocks. No `set` reads every row.
     pub(crate) fn scan_columns_in(
@@ -3443,42 +3402,70 @@ impl LogsStore {
     fn scan_score(
         &self,
         tenant: &str,
-        objects: Vec<(&ObjMeta, NativeView)>,
-        scan: &Scan,
-        score: &dyn Fn(&LogEntry) -> f32,
-        hits: &mut Vec<ScoredLogHit>,
-    ) -> Result<(), StoreError> {
+        min_t: i64,
+        max_t: i64,
+        matchers: &[LabelMatcher],
+        top_k: usize,
+        score: impl Fn(&LogEntry) -> f32,
+    ) -> Result<Vec<ScoredLogHit>, StoreError> {
+        use std::borrow::Cow;
+        if top_k == 0 { return Ok(Vec::new()); }
+
+        let keep_best = |hits: &mut Vec<ScoredLogHit>| {
+            // Stable sorting retains earlier hits at a tied cutoff across objects and head rows.
+            hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+            hits.truncate(top_k);
+        };
+        let cut_at = top_k.saturating_mul(2);
+        let consider = |hits: &mut Vec<ScoredLogHit>, floor: &mut f32, labels: &Labels, entry: Cow<'_, LogEntry>| {
+            if entry.t < min_t || entry.t > max_t { return; }
+            let score = score(&entry);
+            if score > *floor {
+                hits.push(ScoredLogHit { score, labels: labels.clone(), entry: entry.into_owned() });
+                if hits.len() == cut_at {
+                    keep_best(hits);
+                    *floor = hits[top_k - 1].score;
+                }
+            }
+        };
+
+        let eq = eq_matchers(matchers);
+        let plan = || self.engine.plan_read_objects(tenant, min_t, max_t, &eq);
+        let revision = self.engine.revision(tenant);
+        let mut planned = plan()?;
+        let mut buffered = Vec::new();
+        {
+            let head = self.head.lock().unwrap();
+            // A flush publishes its object and removes its pending head under this lock.
+            // Re-plan if it published while we were loading the manifest.
+            if self.engine.revision(tenant) != revision { planned = plan()?; }
+            let pending = self.pending.lock().unwrap();
+            let heads = pending.get(tenant).into_iter().flatten().map(Arc::as_ref).chain(head.get(tenant));
+            let mut floor = 0.0;
+            for sd in heads.flat_map(|h| h.streams.values()) {
+                if matchers.iter().all(|m| m.matches_labels(&sd.labels)) {
+                    for e in &sd.entries { consider(&mut buffered, &mut floor, &sd.labels, Cow::Borrowed(e)); }
+                }
+            }
+        }
+        keep_best(&mut buffered);
+        let scan = Scan { min_t, max_t, matchers, needles: &[], any: &[], words: &[], literals: &[], field_eq: &[], field_num_cmp: &[], project: &[], lines_only: false };
         let mut stats = ScanStats::default();
-        for (om, opened) in objects {
-            let mut on_block = |labels: &Labels, block: Vec<LogEntry>| {
-                for e in block {
-                    if e.t < scan.min_t || e.t > scan.max_t {
-                        continue;
-                    }
-                    let s = score(&e);
-                    if s > 0.0 {
-                        hits.push(ScoredLogHit { score: s, labels: labels.clone(), entry: e });
-                    }
-                }
+        let mut hits = Vec::new();
+        let mut floor = 0.0;
+        for om in planned {
+            let opened = self.open_object(&om).map_err(|e| {
+                if e.contains("resource exhausted:") { StoreError::ResourceExhausted(e) }
+                else { StoreError::Corrupt(format!("{}: {e}", om.key)) }
+            })?;
+            self.scan_object(&om, opened, &scan, &mut stats, &mut |labels, block| {
+                for e in block { consider(&mut hits, &mut floor, labels, Cow::Owned(e)); }
                 true
-            };
-            if let Err(e) = self.scan_object(om, opened, scan, &mut stats, &mut on_block) {
-                return Err(StoreError::Corrupt(format!("{}: {e}", om.key)));
-            }
+            }).map_err(|e| StoreError::Corrupt(format!("{}: {e}", om.key)))?;
         }
-        let g = self.head.lock().unwrap();
-        for sd in g.get(tenant).into_iter().flat_map(|h| h.streams.values()) {
-            if !scan.matchers.iter().all(|m| m.matches_labels(&sd.labels)) {
-                continue;
-            }
-            for e in sd.entries.iter().filter(|e| e.t >= scan.min_t && e.t <= scan.max_t) {
-                let s = score(e);
-                if s > 0.0 {
-                    hits.push(ScoredLogHit { score: s, labels: sd.labels.clone(), entry: e.clone() });
-                }
-            }
-        }
-        Ok(())
+        hits.extend(buffered);
+        keep_best(&mut hits);
+        Ok(hits)
     }
 
     /// Scores messages and stored fields in time- and label-pruned blocks.
@@ -3492,24 +3479,8 @@ impl LogsStore {
         top_k: usize,
     ) -> Result<Vec<ScoredLogHit>, StoreError> {
         let terms = tokenize_terms(query_text);
-        if terms.is_empty() || top_k == 0 {
-            return Ok(Vec::new());
-        }
-        let planned = self.engine.plan_objects(tenant, min_t, max_t, &eq_matchers(matchers))?;
-        let mut hits = Vec::new();
-        let mut rest = Vec::new();
-        for om in &planned {
-            let opened = self.open_object(om).map_err(|e| {
-                if e.contains("resource exhausted:") { StoreError::ResourceExhausted(e) }
-                else { StoreError::Corrupt(format!("{}: {e}", om.key)) }
-            })?;
-            rest.push((om, opened));
-        }
-        let scan = Scan { min_t, max_t, matchers, needles: &[], any: &[], words: &[], literals: &[], field_eq: &[], field_num_cmp: &[], project: &[], lines_only: false };
-        self.scan_score(tenant, rest, &scan, &|e| score_entry_bm25_on_the_fly(e, &terms), &mut hits)?;
-        hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-        hits.truncate(top_k);
-        Ok(hits)
+        if terms.is_empty() { return Ok(Vec::new()); }
+        self.scan_score(tenant, min_t, max_t, matchers, top_k, |e| score_entry_bm25_on_the_fly(e, &terms))
     }
 
     /// Embeds time- and label-pruned rows on demand for semantic search.
@@ -3523,21 +3494,7 @@ impl LogsStore {
         top_k: usize,
     ) -> Result<Vec<ScoredLogHit>, StoreError> {
         let qvec = embed_query_vec64(query_text);
-        let planned = self.engine.plan_objects(tenant, min_t, max_t, &eq_matchers(matchers))?;
-        let mut hits = Vec::new();
-        let mut rest = Vec::new();
-        for om in &planned {
-            let opened = self.open_object(om).map_err(|e| {
-                if e.contains("resource exhausted:") { StoreError::ResourceExhausted(e) }
-                else { StoreError::Corrupt(format!("{}: {e}", om.key)) }
-            })?;
-            rest.push((om, opened));
-        }
-        let scan = Scan { min_t, max_t, matchers, needles: &[], any: &[], words: &[], literals: &[], field_eq: &[], field_num_cmp: &[], project: &[], lines_only: false };
-        self.scan_score(tenant, rest, &scan, &|e| dot_i8_64(&qvec, &embed_entry_vec64(e)), &mut hits)?;
-        hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-        hits.truncate(top_k);
-        Ok(hits)
+        self.scan_score(tenant, min_t, max_t, matchers, top_k, |e| dot_i8_64(&qvec, &embed_entry_vec64(e)))
     }
 
     /// Hybrid Reciprocal Rank Fusion (`RRF k=60`) combining `bm25_search` + `vector_search`.
@@ -3550,7 +3507,7 @@ impl LogsStore {
         matchers: &[LabelMatcher],
         top_k: usize,
     ) -> Result<Vec<ScoredLogHit>, StoreError> {
-        let cand_k = (top_k * 4).max(32);
+        let cand_k = top_k.saturating_mul(4).max(32);
         let bm25_hits = self.bm25_search(tenant, query_text, min_t, max_t, matchers, cand_k)?;
         let vec_hits = self.vector_search(tenant, query_text, min_t, max_t, matchers, cand_k)?;
 
@@ -3608,6 +3565,32 @@ fn score_entry_bm25_on_the_fly(e: &LogEntry, query_terms: &[String]) -> f32 {
 mod tests {
     use super::*;
     use crate::storage::{LEVEL_1D, MemBucket};
+
+    #[test]
+    fn ranked_cutoff_keeps_ties_across_objects_and_flushing_heads() {
+        let store = LogsStore::new(MemBucket::new(), EngineConfig::default(), 1 << 20);
+        let append = |start| store.append("t", &[StreamData {
+            labels: vec![],
+            entries: (start..start + 5).map(|t| LogEntry {
+                t, line: if t == 12 { "timeout timeout" } else { "timeout" }.into(),
+                fields: Fields::default(),
+            }).collect(),
+        }]);
+        append(0);
+        store.flush("t").unwrap();
+        append(5);
+        let pending = store.detach("t", false).unwrap();
+        append(10);
+        let times = |k| store.bm25_search("t", "timeout", 0, 15, &[], k).unwrap()
+            .into_iter().map(|h| h.entry.t).collect::<Vec<_>>();
+        let before = times(usize::MAX);
+        assert_eq!(before.len(), 15);
+        assert_eq!(before[0], 12);
+        assert!(before[1..5].iter().all(|t| *t < 5), "{before:?}");
+        for k in [1, 2, 4, 5, 8] { assert_eq!(times(k), before[..k]); }
+        store.persist("t", pending).unwrap();
+        assert_eq!(times(usize::MAX), before);
+    }
 
     #[test]
     fn test_logs_store_tiering_compaction_bm25_and_hybrid() {
@@ -4993,7 +4976,7 @@ mod tests {
         // The IN field is not an output field; it still participates in projection and filtering.
         for q in [all.clone(), LogQuery { line_contains: vec!["field-msg".into()], ..all.clone() }] {
             let mut got = Vec::new();
-            store.scan_fields_in("t1", &q, &["id"], "actor.name", &["user3", "override"], &mut |_, t, v| {
+            store.scan_fields_line_eq("t1", &q, None, &["id"], Some(("actor.name", &["user3", "override"])), &mut |_, t, v| {
                 got.push((t, v[0].to_vec())); true
             }).unwrap();
             got.sort();

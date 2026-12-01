@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use pikatel::text::ingest_raw::stream_gzip_bytes_lines;
 use pikatel::server::HttpServer;
-use pikatel::sql::UnifiedDb;
+use pikatel::db::UnifiedDb;
 use pikatel::storage::{EngineConfig, FsBucket, ObjectStore, S3Bucket, S3Config};
 
 #[cfg(all(feature = "jemalloc", target_os = "linux"))]

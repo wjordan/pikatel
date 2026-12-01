@@ -1,14 +1,9 @@
 use std::cmp::Ordering;
-use super::platform::{MmapBytes, BlockDecoder, cpu_seconds};
-use super::text_search::{bloom_may_contain, contains_subslice, contains_word_bytes, msg_bloom_may_match, xxh64};
+use super::platform::MmapBytes;
+use super::text_search::{contains_subslice, contains_word_bytes, xxh64};
 use super::wire::{read_string, read_uvarint};
 use super::catalog::{load_store_objects};
 use super::json::{JsonVal, parse_json_val};
-use super::object::{TslogObject};
-use super::columns::decode_any_column;
-use super::scan::block_needle_rows;
-use super::projection::{first_field_value};
-use super::queries::unquote_json_scalar;
 use super::search_ext::{HeapCandidate, VEC_DIM, embed_text_128d, project_hash_into_128f, run_bm25_query, run_hybrid_search, run_vector_search, score_text_bm25_terms, stem_ascii_word, tokenize_query_terms};
 use super::ingest_raw;
 use std::sync::{Mutex};
@@ -16,14 +11,6 @@ use std::collections::{BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Instant};
 use std::fs;
-
-// ---- RAG, SQL, RangeCache & HTTP Server Extensions (`rag_sql_server.rs`) -----
-//
-// Implements:
-//   1. Gap 1A: Zero-Dependency `Model2Vec` `.safetensors` + `tokenizer.json` Loader (`Model2VecWeights`)
-//   2. Gap 1B: Bring-Your-Own-Vectors (`COL_VECTOR` / `.byov`) + Primary-Key Upsert & Tombstones (`.tomb`)
-//   3. Gap 2:  Composable SQL + Turbopuffer JSON Query Planner with Dictionary-Domain Regex & Numeric Pushdown
-//   4. Gap 3/4: Two-Tier Range Cache (`RangeCache`) + Multi-Threaded HTTP/1.1 Server (`serve`)
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -418,108 +405,6 @@ pub fn init_model2vec_bundle(out_dir: &Path) -> Result<(PathBuf, PathBuf, usize,
     fs::write(&tok_path, tok_json).map_err(|e| e.to_string())?;
 
     Ok((st_path, tok_path, vocab_size, dim))
-}
-
-// ============================================================================
-// GAP 3: Two-Tier Range Cache (`RangeCache`) for Object Store Byte Ranges
-// ============================================================================
-
-pub struct RangeCache {
-    pub(super) cache_dir: PathBuf,
-    pub(super) mem_entries: Mutex<HashMap<(String, usize, usize), Arc<Vec<u8>>>>,
-    pub(super) mem_capacity_bytes: usize,
-    pub(super) mem_used_bytes: AtomicU64,
-    pub mem_hits: AtomicU64,
-    pub disk_hits: AtomicU64,
-    pub misses: AtomicU64,
-    pub bytes_fetched: AtomicU64,
-}
-
-impl RangeCache {
-    pub fn new(cache_dir: &Path, mem_capacity_bytes: usize) -> Result<Self, String> {
-        fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
-        Ok(Self {
-            cache_dir: cache_dir.to_path_buf(),
-            mem_entries: Mutex::new(HashMap::new()),
-            mem_capacity_bytes,
-            mem_used_bytes: AtomicU64::new(0),
-            mem_hits: AtomicU64::new(0),
-            disk_hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-            bytes_fetched: AtomicU64::new(0),
-        })
-    }
-
-    pub(super) fn disk_range_path(&self, key: &str, off: usize, len: usize) -> PathBuf {
-        let safe_key: String = key
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
-            .collect();
-        self.cache_dir
-            .join(format!("{}_{}_{}.range", safe_key, off, len))
-    }
-
-    pub fn get_or_fetch(&self, obj_path: &Path, off: usize, len: usize) -> Result<Arc<Vec<u8>>, String> {
-        let key = obj_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("obj")
-            .to_string();
-        let map_key = (key.clone(), off, len);
-
-        if let Some(hit) = self.mem_entries.lock().unwrap().get(&map_key).cloned() {
-            self.mem_hits.fetch_add(1, AtomicOrdering::Relaxed);
-            return Ok(hit);
-        }
-
-        let dpath = self.disk_range_path(&key, off, len);
-        if dpath.exists() {
-            if let Ok(bytes) = fs::read(&dpath) {
-                if bytes.len() == len {
-                    self.disk_hits.fetch_add(1, AtomicOrdering::Relaxed);
-                    let arc = Arc::new(bytes);
-                    self.insert_mem(map_key, arc.clone());
-                    return Ok(arc);
-                }
-            }
-        }
-
-        self.misses.fetch_add(1, AtomicOrdering::Relaxed);
-        self.bytes_fetched.fetch_add(len as u64, AtomicOrdering::Relaxed);
-        let mmap = MmapBytes::open(obj_path)?;
-        if off + len > mmap.len() {
-            return Err("range out of object bounds".into());
-        }
-        let slice = mmap[off..off + len].to_vec();
-        let _ = fs::write(&dpath, &slice);
-        let arc = Arc::new(slice);
-        self.insert_mem(map_key, arc.clone());
-        Ok(arc)
-    }
-
-    pub(super) fn insert_mem(&self, map_key: (String, usize, usize), val: Arc<Vec<u8>>) {
-        let mut guard = self.mem_entries.lock().unwrap();
-        let vlen = val.len() as u64;
-        if (self.mem_used_bytes.load(AtomicOrdering::Relaxed) + vlen) as usize > self.mem_capacity_bytes {
-            guard.clear();
-            self.mem_used_bytes.store(0, AtomicOrdering::Relaxed);
-        }
-        self.mem_used_bytes.fetch_add(vlen, AtomicOrdering::Relaxed);
-        guard.insert(map_key, val);
-    }
-
-    pub fn stats_json(&self) -> String {
-        let mh = self.mem_hits.load(AtomicOrdering::Relaxed);
-        let dh = self.disk_hits.load(AtomicOrdering::Relaxed);
-        let m = self.misses.load(AtomicOrdering::Relaxed);
-        let bf = self.bytes_fetched.load(AtomicOrdering::Relaxed);
-        let tot = (mh + dh + m).max(1);
-        let hit_rate = ((mh + dh) as f64) / (tot as f64);
-        format!(
-            "{{\"mem_hits\":{},\"disk_hits\":{},\"misses\":{},\"bytes_fetched\":{},\"hit_rate\":{:.4}}}",
-            mh, dh, m, bf, hit_rate
-        )
-    }
 }
 
 // ============================================================================
@@ -1354,11 +1239,11 @@ impl ByovNamespaceStore {
         })
     }
 
-    /// Resolves a `SqlExpr` predicate into a list of active (non-tombstoned) candidate `row_id`s,
+    /// Resolves a `VectorFilter` predicate into a list of active (non-tombstoned) candidate `row_id`s,
     /// accelerating equality and `IN` predicates via the `attr_index` inverted index.
-    pub fn resolve_filter_candidates(&self, expr: &SqlExpr) -> Vec<u32> {
+    pub fn resolve_filter_candidates(&self, expr: &VectorFilter) -> Vec<u32> {
         match expr {
-            SqlExpr::CmpStr {
+            VectorFilter::CmpStr {
                 col,
                 op: CmpOp::Eq,
                 val,
@@ -1376,7 +1261,7 @@ impl ByovNamespaceStore {
                     .filter(|&r| !self.tombstones.is_tombstoned(0, 0, r))
                     .collect()
             }
-            SqlExpr::InList { col, vals }
+            VectorFilter::InList { col, vals }
                 if col != "id" && col != "_id" && col != "_msg" && col != "text" =>
             {
                 let key = col.strip_prefix("$.").unwrap_or(col.as_str());
@@ -1398,7 +1283,7 @@ impl ByovNamespaceStore {
                 out.dedup();
                 out
             }
-            SqlExpr::And(children) if !children.is_empty() => {
+            VectorFilter::And(children) if !children.is_empty() => {
                 // Evaluate the first/most selective child and filter remaining clauses
                 let mut cands = self.resolve_filter_candidates(&children[0]);
                 for child in &children[1..] {
@@ -1426,8 +1311,9 @@ impl ByovNamespaceStore {
         query_vec: &[f32],
         top_k: usize,
         n_probe: usize,
-        pred: Option<&SqlExpr>,
+        pred: Option<&VectorFilter>,
     ) -> Vec<(usize, f32)> {
+        let top_k = top_k.min(self.ids.len());
         if self.vectors.is_empty() || top_k == 0 {
             return Vec::new();
         }
@@ -1548,8 +1434,9 @@ impl ByovNamespaceStore {
         &self,
         query_str: &str,
         top_k: usize,
-        pred: Option<&SqlExpr>,
+        pred: Option<&VectorFilter>,
     ) -> Vec<(usize, f32)> {
+        let top_k = top_k.min(self.ids.len());
         let terms = tokenize_query_terms(query_str);
         if terms.is_empty() || top_k == 0 {
             return Vec::new();
@@ -1622,7 +1509,7 @@ impl ByovNamespaceStore {
 }
 
 // ============================================================================
-// GAP 2: Composable SQL + Turbopuffer JSON Query Planner & Pushdown Engine
+// Vector namespace query filters
 // ============================================================================
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1636,10 +1523,10 @@ pub enum CmpOp {
 }
 
 #[derive(Clone, Debug)]
-pub enum SqlExpr {
-    And(Vec<SqlExpr>),
-    Or(Vec<SqlExpr>),
-    Not(Box<SqlExpr>),
+pub enum VectorFilter {
+    And(Vec<VectorFilter>),
+    Or(Vec<VectorFilter>),
+    Not(Box<VectorFilter>),
     CmpStr { col: String, op: CmpOp, val: String },
     CmpNum { col: String, op: CmpOp, val: f64 },
     InList { col: String, vals: Vec<String> },
@@ -1647,33 +1534,6 @@ pub enum SqlExpr {
     Regex { col: String, pattern: String },
     Word(String),
     Contains(String),
-}
-
-#[derive(Clone, Debug)]
-pub enum SelectItem {
-    CountStar,
-    Score,
-    Field(String),
-}
-
-#[derive(Clone, Debug)]
-pub enum OrderBySpec {
-    None,
-    CountDesc,
-    FieldAsc(String),
-    FieldDesc(String),
-    Bm25Desc(String),
-    VectorSimDesc(String),
-    HybridDesc(String),
-}
-
-#[derive(Clone, Debug)]
-pub struct SqlQueryPlan {
-    pub select: Vec<SelectItem>,
-    pub filter: Option<SqlExpr>,
-    pub group_by: Option<String>,
-    pub order_by: OrderBySpec,
-    pub limit: usize,
 }
 
 #[inline]
@@ -1749,18 +1609,8 @@ pub fn match_lightweight_regex_bytes(text: &[u8], pattern: &str) -> bool {
     match_wildcard_like_bytes(text, &like_pat)
 }
 
-#[inline]
-pub fn parse_fast_f64(raw: &[u8]) -> Option<f64> {
-    let s = unquote_json_scalar(raw);
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    trimmed.parse::<f64>().ok()
-}
-
 pub fn eval_pred_on_byov_row(
-    expr: &SqlExpr,
+    expr: &VectorFilter,
     id: &str,
     text: &str,
     attrs: &HashMap<String, String>,
@@ -1777,10 +1627,10 @@ pub fn eval_pred_on_byov_row(
     };
 
     match expr {
-        SqlExpr::And(list) => list.iter().all(|e| eval_pred_on_byov_row(e, id, text, attrs)),
-        SqlExpr::Or(list) => list.iter().any(|e| eval_pred_on_byov_row(e, id, text, attrs)),
-        SqlExpr::Not(inner) => !eval_pred_on_byov_row(inner, id, text, attrs),
-        SqlExpr::CmpStr { col, op, val } => {
+        VectorFilter::And(list) => list.iter().all(|e| eval_pred_on_byov_row(e, id, text, attrs)),
+        VectorFilter::Or(list) => list.iter().any(|e| eval_pred_on_byov_row(e, id, text, attrs)),
+        VectorFilter::Not(inner) => !eval_pred_on_byov_row(inner, id, text, attrs),
+        VectorFilter::CmpStr { col, op, val } => {
             let v = get_col(col);
             match op {
                 CmpOp::Eq => v == *val,
@@ -1791,7 +1641,7 @@ pub fn eval_pred_on_byov_row(
                 CmpOp::Le => v <= *val,
             }
         }
-        SqlExpr::CmpNum { col, op, val } => {
+        VectorFilter::CmpNum { col, op, val } => {
             let v = get_col(col);
             let Some(num) = v.trim().parse::<f64>().ok() else {
                 return false;
@@ -1805,715 +1655,36 @@ pub fn eval_pred_on_byov_row(
                 CmpOp::Le => num <= *val,
             }
         }
-        SqlExpr::InList { col, vals } => {
+        VectorFilter::InList { col, vals } => {
             let v = get_col(col);
             vals.iter().any(|x| x == &v)
         }
-        SqlExpr::Like { col, pattern } => {
+        VectorFilter::Like { col, pattern } => {
             let v = get_col(col);
             match_wildcard_like_bytes(v.as_bytes(), pattern.as_bytes())
         }
-        SqlExpr::Regex { col, pattern } => {
+        VectorFilter::Regex { col, pattern } => {
             let v = get_col(col);
             match_lightweight_regex_bytes(v.as_bytes(), pattern)
         }
-        SqlExpr::Word(w) => contains_word_bytes(text.as_bytes(), w.as_bytes()),
-        SqlExpr::Contains(s) => contains_subslice(text.as_bytes(), s.as_bytes()),
+        VectorFilter::Word(w) => contains_word_bytes(text.as_bytes(), w.as_bytes()),
+        VectorFilter::Contains(s) => contains_subslice(text.as_bytes(), s.as_bytes()),
     }
 }
 
-// ---- SQL Tokenizer & Recursive-Descent Parser -------------------------------
-
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum SqlTok {
-    Ident(String),
-    StrLit(String),
-    NumLit(f64),
-    Comma,
-    LParen,
-    RParen,
-    Star,
-    Eq,
-    Ne,
-    Gt,
-    Ge,
-    Lt,
-    Le,
-    Tilde,
-}
-
-pub(super) fn tokenize_sql(sql: &str) -> Result<Vec<SqlTok>, String> {
-    let mut out = Vec::new();
-    let bytes = sql.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c.is_ascii_whitespace() || c == b';' {
-            i += 1;
-            continue;
-        }
-        match c {
-            b',' => {
-                out.push(SqlTok::Comma);
-                i += 1;
-            }
-            b'(' => {
-                out.push(SqlTok::LParen);
-                i += 1;
-            }
-            b')' => {
-                out.push(SqlTok::RParen);
-                i += 1;
-            }
-            b'*' => {
-                out.push(SqlTok::Star);
-                i += 1;
-            }
-            b'=' => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                out.push(SqlTok::Eq);
-            }
-            b'!' => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
-                    out.push(SqlTok::Ne);
-                    i += 2;
-                } else {
-                    return Err("unexpected '!' in SQL".into());
-                }
-            }
-            b'>' => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
-                    out.push(SqlTok::Ge);
-                    i += 2;
-                } else {
-                    out.push(SqlTok::Gt);
-                    i += 1;
-                }
-            }
-            b'<' => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
-                    out.push(SqlTok::Le);
-                    i += 2;
-                } else if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
-                    out.push(SqlTok::Ne);
-                    i += 2;
-                } else {
-                    out.push(SqlTok::Lt);
-                    i += 1;
-                }
-            }
-            b'~' => {
-                out.push(SqlTok::Tilde);
-                i += 1;
-            }
-            b'\'' | b'"' => {
-                let quote = c;
-                i += 1;
-                let mut s = String::new();
-                while i < bytes.len() && bytes[i] != quote {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        i += 1;
-                    }
-                    s.push(bytes[i] as char);
-                    i += 1;
-                }
-                if i < bytes.len() {
-                    i += 1;
-                }
-                out.push(SqlTok::StrLit(s));
-            }
-            _ if c.is_ascii_digit() || (c == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit()) => {
-                let start = i;
-                i += 1;
-                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
-                    i += 1;
-                }
-                let s = std::str::from_utf8(&bytes[start..i]).map_err(|e| e.to_string())?;
-                let num = s.parse::<f64>().map_err(|e| e.to_string())?;
-                out.push(SqlTok::NumLit(num));
-            }
-            _ => {
-                let start = i;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric()
-                        || matches!(bytes[i], b'_' | b'$' | b'.' | b'-' | b'/'))
-                {
-                    i += 1;
-                }
-                if i == start {
-                    return Err(format!("unexpected character in SQL: {:?}", c as char));
-                }
-                let ident = std::str::from_utf8(&bytes[start..i]).unwrap().to_string();
-                out.push(SqlTok::Ident(ident));
-            }
-        }
-    }
-    Ok(out)
-}
-
-pub(super) fn is_kw(tok: Option<&SqlTok>, kw: &str) -> bool {
-    match tok {
-        Some(SqlTok::Ident(s)) => s.eq_ignore_ascii_case(kw),
-        _ => false,
-    }
-}
-
-pub(super) fn parse_sql_expr_or(toks: &[SqlTok], pos: &mut usize) -> Result<SqlExpr, String> {
-    let mut left = parse_sql_expr_and(toks, pos)?;
-    let mut list = vec![left];
-    while is_kw(toks.get(*pos), "OR") {
-        *pos += 1;
-        list.push(parse_sql_expr_and(toks, pos)?);
-    }
-    if list.len() == 1 {
-        Ok(list.pop().unwrap())
-    } else {
-        left = SqlExpr::Or(list);
-        Ok(left)
-    }
-}
-
-pub(super) fn parse_sql_expr_and(toks: &[SqlTok], pos: &mut usize) -> Result<SqlExpr, String> {
-    let left = parse_sql_expr_unary(toks, pos)?;
-    let mut list = vec![left];
-    while is_kw(toks.get(*pos), "AND") {
-        *pos += 1;
-        list.push(parse_sql_expr_unary(toks, pos)?);
-    }
-    if list.len() == 1 {
-        Ok(list.pop().unwrap())
-    } else {
-        Ok(SqlExpr::And(list))
-    }
-}
-
-pub(super) fn parse_sql_expr_unary(toks: &[SqlTok], pos: &mut usize) -> Result<SqlExpr, String> {
-    if is_kw(toks.get(*pos), "NOT") {
-        *pos += 1;
-        let inner = parse_sql_expr_unary(toks, pos)?;
-        return Ok(SqlExpr::Not(Box::new(inner)));
-    }
-    if toks.get(*pos) == Some(&SqlTok::LParen) {
-        *pos += 1;
-        let inner = parse_sql_expr_or(toks, pos)?;
-        if toks.get(*pos) == Some(&SqlTok::RParen) {
-            *pos += 1;
-        }
-        return Ok(inner);
-    }
-    parse_sql_expr_atom(toks, pos)
-}
-
-pub(super) fn parse_sql_expr_atom(toks: &[SqlTok], pos: &mut usize) -> Result<SqlExpr, String> {
-    let Some(SqlTok::Ident(col)) = toks.get(*pos).cloned() else {
-        return Err(format!("expected column or function in WHERE at token {:?}", toks.get(*pos)));
-    };
-    *pos += 1;
-
-    // Function predicates: WORD('...'), CONTAINS('...')
-    if toks.get(*pos) == Some(&SqlTok::LParen) {
-        *pos += 1;
-        let arg = match toks.get(*pos) {
-            Some(SqlTok::StrLit(s)) | Some(SqlTok::Ident(s)) => s.clone(),
-            _ => return Err("expected string literal in function predicate".into()),
-        };
-        *pos += 1;
-        if toks.get(*pos) == Some(&SqlTok::RParen) {
-            *pos += 1;
-        }
-        if col.eq_ignore_ascii_case("WORD") {
-            return Ok(SqlExpr::Word(arg));
-        } else if col.eq_ignore_ascii_case("CONTAINS") {
-            return Ok(SqlExpr::Contains(arg));
-        }
-        return Err(format!("unknown predicate function: {}", col));
-    }
-
-    if is_kw(toks.get(*pos), "LIKE") {
-        *pos += 1;
-        let pat = match toks.get(*pos) {
-            Some(SqlTok::StrLit(s)) => s.clone(),
-            _ => return Err("expected pattern string after LIKE".into()),
-        };
-        *pos += 1;
-        return Ok(SqlExpr::Like { col, pattern: pat });
-    }
-
-    if is_kw(toks.get(*pos), "REGEXP") || toks.get(*pos) == Some(&SqlTok::Tilde) {
-        *pos += 1;
-        let pat = match toks.get(*pos) {
-            Some(SqlTok::StrLit(s)) => s.clone(),
-            _ => return Err("expected regex string after ~ / REGEXP".into()),
-        };
-        *pos += 1;
-        return Ok(SqlExpr::Regex { col, pattern: pat });
-    }
-
-    if is_kw(toks.get(*pos), "IN") {
-        *pos += 1;
-        if toks.get(*pos) != Some(&SqlTok::LParen) {
-            return Err("expected '(' after IN".into());
-        }
-        *pos += 1;
-        let mut vals = Vec::new();
-        while *pos < toks.len() && toks[*pos] != SqlTok::RParen {
-            match &toks[*pos] {
-                SqlTok::StrLit(s) | SqlTok::Ident(s) => vals.push(s.clone()),
-                SqlTok::NumLit(n) => vals.push(n.to_string()),
-                SqlTok::Comma => {}
-                other => return Err(format!("unexpected token in IN list: {:?}", other)),
-            }
-            *pos += 1;
-        }
-        if toks.get(*pos) == Some(&SqlTok::RParen) {
-            *pos += 1;
-        }
-        return Ok(SqlExpr::InList { col, vals });
-    }
-
-    let op = match toks.get(*pos) {
-        Some(SqlTok::Eq) => CmpOp::Eq,
-        Some(SqlTok::Ne) => CmpOp::Ne,
-        Some(SqlTok::Gt) => CmpOp::Gt,
-        Some(SqlTok::Ge) => CmpOp::Ge,
-        Some(SqlTok::Lt) => CmpOp::Lt,
-        Some(SqlTok::Le) => CmpOp::Le,
-        other => return Err(format!("expected comparison operator after {}, got {:?}", col, other)),
-    };
-    *pos += 1;
-
-    match toks.get(*pos) {
-        Some(SqlTok::StrLit(s)) => {
-            let val = s.clone();
-            *pos += 1;
-            Ok(SqlExpr::CmpStr { col, op, val })
-        }
-        Some(SqlTok::Ident(s)) => {
-            let val = s.clone();
-            *pos += 1;
-            Ok(SqlExpr::CmpStr { col, op, val })
-        }
-        Some(SqlTok::NumLit(n)) => {
-            let val = *n;
-            *pos += 1;
-            Ok(SqlExpr::CmpNum { col, op, val })
-        }
-        other => Err(format!("expected literal value after operator, got {:?}", other)),
-    }
-}
-
-pub fn parse_where_expr(sql_where: &str) -> Result<SqlExpr, String> {
-    let toks = tokenize_sql(sql_where)?;
-    let mut pos = 0usize;
-    parse_sql_expr_or(&toks, &mut pos)
-}
-
-pub fn parse_sql_query(sql: &str) -> Result<SqlQueryPlan, String> {
-    let toks = tokenize_sql(sql)?;
-    let mut pos = 0usize;
-    if !is_kw(toks.get(pos), "SELECT") {
-        return Err("SQL must start with SELECT".into());
-    }
-    pos += 1;
-
-    let mut select = Vec::new();
-    while pos < toks.len() && !is_kw(toks.get(pos), "FROM") {
-        if toks[pos] == SqlTok::Comma {
-            pos += 1;
-            continue;
-        }
-        if is_kw(toks.get(pos), "COUNT") && toks.get(pos + 1) == Some(&SqlTok::LParen) {
-            pos += 2;
-            if toks.get(pos) == Some(&SqlTok::Star) {
-                pos += 1;
-            }
-            if toks.get(pos) == Some(&SqlTok::RParen) {
-                pos += 1;
-            }
-            if is_kw(toks.get(pos), "AS") {
-                pos += 2;
-            }
-            select.push(SelectItem::CountStar);
-        } else if let SqlTok::Ident(id) = &toks[pos] {
-            if id.eq_ignore_ascii_case("_score") || id.eq_ignore_ascii_case("score") {
-                select.push(SelectItem::Score);
-            } else {
-                select.push(SelectItem::Field(id.clone()));
-            }
-            pos += 1;
-            if is_kw(toks.get(pos), "AS") {
-                pos += 2;
-            }
-        } else if toks[pos] == SqlTok::Star {
-            select.push(SelectItem::Field("*".to_string()));
-            pos += 1;
-        } else {
-            return Err(format!("unexpected token in SELECT list: {:?}", toks[pos]));
-        }
-    }
-
-    if is_kw(toks.get(pos), "FROM") {
-        pos += 1;
-        if pos < toks.len() {
-            pos += 1; // table name (e.g. `logs`)
-        }
-    }
-
-    let filter = if is_kw(toks.get(pos), "WHERE") {
-        pos += 1;
-        Some(parse_sql_expr_or(&toks, &mut pos)?)
-    } else {
-        None
-    };
-
-    let group_by = if is_kw(toks.get(pos), "GROUP") && is_kw(toks.get(pos + 1), "BY") {
-        pos += 2;
-        match toks.get(pos) {
-            Some(SqlTok::Ident(g)) => {
-                pos += 1;
-                Some(g.clone())
-            }
-            _ => return Err("expected column/path after GROUP BY".into()),
-        }
-    } else {
-        None
-    };
-
-    let mut order_by = OrderBySpec::None;
-    if is_kw(toks.get(pos), "ORDER") && is_kw(toks.get(pos + 1), "BY") {
-        pos += 2;
-        if let Some(SqlTok::Ident(name)) = toks.get(pos).cloned() {
-            pos += 1;
-            if toks.get(pos) == Some(&SqlTok::LParen) {
-                pos += 1;
-                let q = match toks.get(pos) {
-                    Some(SqlTok::StrLit(s)) | Some(SqlTok::Ident(s)) => s.clone(),
-                    _ => String::new(),
-                };
-                pos += 1;
-                if toks.get(pos) == Some(&SqlTok::RParen) {
-                    pos += 1;
-                }
-                if is_kw(toks.get(pos), "DESC") || is_kw(toks.get(pos), "ASC") {
-                    pos += 1;
-                }
-                if name.eq_ignore_ascii_case("BM25") {
-                    order_by = OrderBySpec::Bm25Desc(q);
-                } else if name.eq_ignore_ascii_case("VECTOR_SIM") || name.eq_ignore_ascii_case("ANN") {
-                    order_by = OrderBySpec::VectorSimDesc(q);
-                } else if name.eq_ignore_ascii_case("HYBRID") {
-                    order_by = OrderBySpec::HybridDesc(q);
-                }
-            } else {
-                let mut desc = true;
-                if is_kw(toks.get(pos), "ASC") {
-                    desc = false;
-                    pos += 1;
-                } else if is_kw(toks.get(pos), "DESC") {
-                    desc = true;
-                    pos += 1;
-                }
-                if name.eq_ignore_ascii_case("count") {
-                    order_by = OrderBySpec::CountDesc;
-                } else if desc {
-                    order_by = OrderBySpec::FieldDesc(name);
-                } else {
-                    order_by = OrderBySpec::FieldAsc(name);
-                }
-            }
-        }
-    }
-
-    let mut limit = 20usize;
-    if is_kw(toks.get(pos), "LIMIT") {
-        pos += 1;
-        if let Some(SqlTok::NumLit(n)) = toks.get(pos) {
-            limit = (*n as usize).max(1);
-        }
-    }
-
-    Ok(SqlQueryPlan {
-        select,
-        filter,
-        group_by,
-        order_by,
-        limit,
-    })
-}
-
-// ---- Dictionary-Domain & Numeric Leaf Predicate Pushdown --------------------
-
-#[inline]
-pub(super) fn eval_scalar_predicate_bytes(raw: &[u8], expr: &SqlExpr) -> bool {
-    let clean = unquote_json_scalar(raw);
-    let cb = clean.as_bytes();
-    match expr {
-        SqlExpr::CmpStr { op, val, .. } => {
-            let vb = val.as_bytes();
-            match op {
-                CmpOp::Eq => cb == vb,
-                CmpOp::Ne => cb != vb,
-                CmpOp::Gt => cb > vb,
-                CmpOp::Ge => cb >= vb,
-                CmpOp::Lt => cb < vb,
-                CmpOp::Le => cb <= vb,
-            }
-        }
-        SqlExpr::CmpNum { op, val, .. } => {
-            let Some(num) = parse_fast_f64(raw) else {
-                return false;
-            };
-            match op {
-                CmpOp::Eq => (num - *val).abs() < 1e-9,
-                CmpOp::Ne => (num - *val).abs() >= 1e-9,
-                CmpOp::Gt => num > *val,
-                CmpOp::Ge => num >= *val,
-                CmpOp::Lt => num < *val,
-                CmpOp::Le => num <= *val,
-            }
-        }
-        SqlExpr::InList { vals, .. } => vals.iter().any(|x| x.as_bytes() == cb),
-        SqlExpr::Like { pattern, .. } => match_wildcard_like_bytes(cb, pattern.as_bytes()),
-        SqlExpr::Regex { pattern, .. } => match_lightweight_regex_bytes(cb, pattern),
-        _ => false,
-    }
-}
-
-
-pub(super) fn eval_column_predicate_mask(raw: &[u8], rows: usize, expr: &SqlExpr, _zdec: &mut BlockDecoder) -> Result<Vec<bool>, String> {
-    super::columns::predicate_mask(raw, rows, |value| eval_scalar_predicate_bytes(value, expr))
-}
-
-pub(super) fn project_json_path_vec(
-    json_path: &str,
-    b: usize,
-    obj: &mut TslogObject<'_>,
-    zdec: &mut BlockDecoder,
-) -> Result<Vec<Vec<u8>>, String> {
-    let rows = obj.entries[b].count;
-    let Some(cr) = obj.entries[b].col_ranges.get("_msg").copied() else {
-        return Ok(vec![Vec::new(); rows]);
-    };
-    if let Some(lines) = &obj.lines {
-        let mut values = Vec::with_capacity(rows);
-        lines.each_value(json_path, &lines.rows(b, None), |value| {
-            values.push(value.unwrap_or_default().to_vec());
-        })?;
-        return Ok(values);
-    }
-    let mut scratch = Vec::new();
-    let raw = obj.column(b, cr, &mut scratch)?;
-
-    let dense = decode_any_column(raw, rows, zdec)?;
-    let mut out = Vec::with_capacity(rows);
-    for v in &dense {
-        out.push(first_field_value(v, json_path).unwrap_or_default());
-    }
-    Ok(out)
-}
-
-pub(super) fn eval_sql_expr_on_block(
-    expr: &SqlExpr,
-    b: usize,
-    obj: &mut TslogObject<'_>,
-    zdec: &mut BlockDecoder,
-) -> Result<Option<Vec<bool>>, String> {
-    let rows = obj.entries[b].count;
-    match expr {
-        SqlExpr::And(list) => {
-            let mut mask: Option<Vec<bool>> = None;
-            for item in list {
-                let Some(sub_mask) = eval_sql_expr_on_block(item, b, obj, zdec)? else {
-                    return Ok(None);
-                };
-                if !sub_mask.iter().any(|&x| x) {
-                    return Ok(None);
-                }
-                if let Some(cur) = &mut mask {
-                    let mut any = false;
-                    for i in 0..rows {
-                        cur[i] = cur[i] && sub_mask[i];
-                        if cur[i] {
-                            any = true;
-                        }
-                    }
-                    if !any {
-                        return Ok(None);
-                    }
-                } else {
-                    mask = Some(sub_mask);
-                }
-            }
-            Ok(mask)
-        }
-        SqlExpr::Or(list) => {
-            let mut mask = vec![false; rows];
-            let mut any = false;
-            for item in list {
-                if let Some(sub_mask) = eval_sql_expr_on_block(item, b, obj, zdec)? {
-                    for i in 0..rows {
-                        if sub_mask[i] {
-                            mask[i] = true;
-                            any = true;
-                        }
-                    }
-                }
-            }
-            if any {
-                Ok(Some(mask))
-            } else {
-                Ok(None)
-            }
-        }
-        SqlExpr::Not(inner) => {
-            let sub = eval_sql_expr_on_block(inner, b, obj, zdec)?
-                .unwrap_or_else(|| vec![false; rows]);
-            let inv: Vec<bool> = sub.into_iter().map(|x| !x).collect();
-            if inv.iter().any(|&x| x) {
-                Ok(Some(inv))
-            } else {
-                Ok(None)
-            }
-        }
-        SqlExpr::Word(w) | SqlExpr::Contains(w) => {
-            let word_mode = matches!(expr, SqlExpr::Word(_));
-            let needle = w.as_bytes();
-            if let Some(bd) = &obj.bloom_dir {
-                if let Some((tok, tri)) = bd.get_blooms(obj.data, b, "_msg") {
-                    if !msg_bloom_may_match(tok, tri, needle, word_mode) {
-                        return Ok(None);
-                    }
-                }
-            }
-            let hits = block_needle_rows(
-                obj, b, needle, word_mode, false,
-                zdec, &mut Vec::new(),
-            )?;
-            if hits.is_empty() {
-                return Ok(None);
-            }
-            let mut mask = vec![false; rows];
-            for row in hits {
-                mask[row] = true;
-            }
-            Ok(Some(mask))
-        }
-        SqlExpr::CmpStr { col, .. }
-        | SqlExpr::CmpNum { col, .. }
-        | SqlExpr::InList { col, .. }
-        | SqlExpr::Like { col, .. }
-        | SqlExpr::Regex { col, .. } => {
-            if col == "type" {
-                let tl = obj.entries[b].type_label.as_bytes();
-                if eval_scalar_predicate_bytes(tl, expr) {
-                    return Ok(Some(vec![true; rows]));
-                } else {
-                    return Ok(None);
-                }
-            }
-            if col.starts_with("$.") {
-                let vals = project_json_path_vec(col, b, obj, zdec)?;
-                let mut mask = Vec::with_capacity(rows);
-                let mut any = false;
-                for v in &vals {
-                    let m = !v.is_empty() && eval_scalar_predicate_bytes(v, expr);
-                    if m {
-                        any = true;
-                    }
-                    mask.push(m);
-                }
-                return if any { Ok(Some(mask)) } else { Ok(None) };
-            }
-            // Promoted column (actor, repo, org, etc.)
-            if let SqlExpr::CmpStr {
-                op: CmpOp::Eq,
-                val,
-                ..
-            } = expr
-            {
-                if let Some(bd) = &obj.bloom_dir {
-                    if let Some((tok, _)) = bd.get_blooms(obj.data, b, col) {
-                        if !bloom_may_contain(tok, xxh64(val.as_bytes())) {
-                            return Ok(None);
-                        }
-                    } else {
-                        return Ok(None);
-                    }
-                }
-            }
-            let Some(cr) = obj.entries[b].col_ranges.get(col.as_str()).copied() else {
-                return Ok(None);
-            };
-            if let SqlExpr::CmpStr { op: CmpOp::Eq, val, .. } = expr {
-                if let Some(hits) = obj.line_term_rows(b, cr, val.as_bytes()) {
-                    let mut mask = vec![false; rows];
-                    for row in hits? {
-                        mask[row] = true;
-                    }
-                    return Ok(mask.iter().any(|&hit| hit).then_some(mask));
-                }
-            }
-            let mut scratch = Vec::new();
-            let raw = obj.column(b, cr, &mut scratch)?;
-            let mask = eval_column_predicate_mask(raw, rows, expr, zdec)?;
-            if mask.iter().any(|&x| x) {
-                Ok(Some(mask))
-            } else {
-                Ok(None)
-            }
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct SqlQueryResult {
-    pub sql: String,
-    pub columns: Vec<String>,
-    pub rows: Vec<Vec<String>>,
-    pub matched_rows: u64,
-    pub scanned_blocks: usize,
-    pub wall_ms: f64,
-    pub cpu_s: f64,
-}
-
-impl SqlQueryResult {
-    pub fn to_json(&self) -> String {
-        let cols_json: Vec<String> = self.columns.iter().map(|c| format!("{:?}", c)).collect();
-        let mut rows_json = Vec::with_capacity(self.rows.len());
-        for r in &self.rows {
-            let cells: Vec<String> = r.iter().map(|v| format!("{:?}", v)).collect();
-            rows_json.push(format!("[{}]", cells.join(",")));
-        }
-        format!(
-            "{{\"sql\":{:?},\"matched_rows\":{},\"scanned_blocks\":{},\"wall_ms\":{:.4},\"cpu_s\":{:.6},\"columns\":[{}],\"rows\":[{}]}}",
-            self.sql,
-            self.matched_rows,
-            self.scanned_blocks,
-            self.wall_ms,
-            self.cpu_s,
-            cols_json.join(","),
-            rows_json.join(",")
-        )
-    }
-}
-
-pub(super) fn extract_equality_filter(expr: &Option<SqlExpr>, target_col: &str) -> Option<String> {
+pub(super) fn extract_equality_filter(expr: &Option<VectorFilter>, target_col: &str) -> Option<String> {
     let Some(e) = expr else {
         return None;
     };
     match e {
-        SqlExpr::CmpStr {
+        VectorFilter::CmpStr {
             col,
             op: CmpOp::Eq,
             val,
         } if col == target_col => Some(val.clone()),
-        SqlExpr::And(list) => {
+        VectorFilter::And(list) => {
             for item in list {
-                if let SqlExpr::CmpStr {
+                if let VectorFilter::CmpStr {
                     col,
                     op: CmpOp::Eq,
                     val,
@@ -2530,247 +1701,9 @@ pub(super) fn extract_equality_filter(expr: &Option<SqlExpr>, target_col: &str) 
     }
 }
 
-pub(super) fn eval_field_for_block_rows(
-    col: &str,
-    b: usize,
-    obj: &mut TslogObject<'_>,
-    zdec: &mut BlockDecoder,
-) -> Result<Vec<String>, String> {
-    let rows = obj.entries[b].count;
-    if col == "type" {
-        return Ok(vec![obj.entries[b].type_label.clone(); rows]);
-    }
-    if col.starts_with("$.") {
-        let raw_vec = project_json_path_vec(col, b, obj, zdec)?;
-        return Ok(raw_vec
-            .into_iter()
-            .map(|v| unquote_json_scalar(&v))
-            .collect());
-    }
-    let Some(cr) = obj.entries[b].col_ranges.get(col).copied() else {
-        return Ok(vec![String::new(); rows]);
-    };
-    let mut scratch = Vec::new();
-    let raw = obj.column(b, cr, &mut scratch)?;
-    let vals = decode_any_column(raw, rows, zdec)?;
-    Ok(vals
-        .into_iter()
-        .map(|v| String::from_utf8_lossy(&v).into_owned())
-        .collect())
-}
-
-pub fn run_sql_query(
-    store_or_obj: &Path,
-    sql_str: &str,
-    only_1d: bool,
-) -> Result<SqlQueryResult, String> {
-    let c0 = cpu_seconds();
-    let t0 = Instant::now();
-    let plan = parse_sql_query(sql_str)?;
-    let objs = load_store_objects(store_or_obj, only_1d)?;
-
-    // Check if ORDER BY is BM25 / VECTOR_SIM / HYBRID ranking
-    match &plan.order_by {
-        OrderBySpec::Bm25Desc(q) | OrderBySpec::VectorSimDesc(q) | OrderBySpec::HybridDesc(q) => {
-            let tf = extract_equality_filter(&plan.filter, "type");
-            let rf = extract_equality_filter(&plan.filter, "repo");
-            let hits = match &plan.order_by {
-                OrderBySpec::Bm25Desc(_) => {
-                    run_bm25_query(&objs, q, plan.limit, tf.as_deref(), rf.as_deref())?.hits
-                }
-                OrderBySpec::VectorSimDesc(_) => {
-                    run_vector_search(&objs, q, plan.limit, 8, tf.as_deref(), rf.as_deref())?.hits
-                }
-                OrderBySpec::HybridDesc(_) => {
-                    run_hybrid_search(&objs, q, plan.limit, 8, tf.as_deref(), rf.as_deref())?.hits
-                }
-                _ => unreachable!(),
-            };
-            let mut cols = Vec::new();
-            for s in &plan.select {
-                match s {
-                    SelectItem::CountStar => cols.push("count".to_string()),
-                    SelectItem::Score => cols.push("_score".to_string()),
-                    SelectItem::Field(f) => cols.push(f.clone()),
-                }
-            }
-            let mut out_rows = Vec::with_capacity(hits.len());
-            let mut projections: HashMap<(usize, usize, String), Vec<String>> = HashMap::new();
-            let mut zdec = BlockDecoder::new();
-            for h in &hits {
-                let mut r = Vec::with_capacity(plan.select.len());
-                for s in &plan.select {
-                    match s {
-                        SelectItem::Score => r.push(format!("{:.5}", h.score)),
-                        SelectItem::Field(f) => {
-                            let key = (h.obj_idx, h.block_idx, f.clone());
-                            if !projections.contains_key(&key) {
-                                let data = MmapBytes::open(&objs[h.obj_idx].path)?;
-                                let mut obj = TslogObject::open(&data, &mut zdec)?;
-                                let values = eval_field_for_block_rows(f, h.block_idx, &mut obj, &mut zdec)?;
-                                projections.insert(key.clone(), values);
-                            }
-                            r.push(projections[&key].get(h.row_idx).cloned().unwrap_or_default());
-                        }
-                        SelectItem::CountStar => r.push("1".to_string()),
-                    }
-                }
-                out_rows.push(r);
-            }
-            return Ok(SqlQueryResult {
-                sql: sql_str.to_string(),
-                columns: cols,
-                matched_rows: out_rows.len() as u64,
-                scanned_blocks: objs.len(),
-                rows: out_rows,
-                wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                cpu_s: (cpu_seconds() - c0).max(0.0),
-            });
-        }
-        _ => {}
-    }
-
-    let mut zdec = BlockDecoder::new();
-    let mut matched_rows = 0u64;
-    let mut scanned_blocks = 0usize;
-    let mut group_counts: HashMap<String, u64> = HashMap::new();
-    let mut projected_rows: Vec<Vec<String>> = Vec::new();
-
-    let is_count_only =
-        plan.group_by.is_none() && plan.select.len() == 1 && matches!(plan.select[0], SelectItem::CountStar);
-
-    for (seg_idx, meta) in objs.iter().enumerate() {
-        let tomb = TombstoneIndex::load_or_default(&meta.path);
-        let has_tomb = tomb.total_tombstoned > 0;
-        let data = MmapBytes::open(&meta.path)?;
-        let mut obj = TslogObject::open(&data, &mut zdec)?;
-
-        for b in 0..obj.entries.len() {
-            let rows = obj.entries[b].count;
-            let mask_opt = if let Some(expr) = &plan.filter {
-                let Some(m) = eval_sql_expr_on_block(expr, b, &mut obj, &mut zdec)? else {
-                    continue;
-                };
-                Some(m)
-            } else {
-                None
-            };
-
-            scanned_blocks += 1;
-
-            if is_count_only {
-                if let Some(m) = &mask_opt {
-                    for (r, &hit) in m.iter().enumerate() {
-                        if hit && (!has_tomb || !tomb.is_tombstoned(seg_idx as u32, b as u32, r as u32)) {
-                            matched_rows += 1;
-                        }
-                    }
-                } else if !has_tomb {
-                    matched_rows += rows as u64;
-                } else {
-                    for r in 0..rows {
-                        if !tomb.is_tombstoned(seg_idx as u32, b as u32, r as u32) {
-                            matched_rows += 1;
-                        }
-                    }
-                }
-                continue;
-            }
-
-            if let Some(gcol) = &plan.group_by {
-                let gvals = eval_field_for_block_rows(gcol, b, &mut obj, &mut zdec)?;
-                for r in 0..rows {
-                    if let Some(m) = &mask_opt {
-                        if !m[r] {
-                            continue;
-                        }
-                    }
-                    if has_tomb && tomb.is_tombstoned(seg_idx as u32, b as u32, r as u32) {
-                        continue;
-                    }
-                    matched_rows += 1;
-                    let key = &gvals[r];
-                    if !key.is_empty() && key != "null" {
-                        *group_counts.entry(key.clone()).or_insert(0) += 1;
-                    }
-                }
-                continue;
-            }
-
-            // Tabular SELECT projection
-            let mut col_vecs: Vec<Vec<String>> = Vec::with_capacity(plan.select.len());
-            for item in &plan.select {
-                match item {
-                    SelectItem::Field(f) => {
-                        col_vecs.push(eval_field_for_block_rows(f, b, &mut obj, &mut zdec)?);
-                    }
-                    SelectItem::CountStar | SelectItem::Score => {
-                        col_vecs.push(Vec::new());
-                    }
-                }
-            }
-            for r in 0..rows {
-                if let Some(m) = &mask_opt {
-                    if !m[r] {
-                        continue;
-                    }
-                }
-                if has_tomb && tomb.is_tombstoned(seg_idx as u32, b as u32, r as u32) {
-                    continue;
-                }
-                matched_rows += 1;
-                if projected_rows.len() < plan.limit {
-                    let mut row_cells = Vec::with_capacity(plan.select.len());
-                    for (ci, item) in plan.select.iter().enumerate() {
-                        match item {
-                            SelectItem::Field(_) => row_cells.push(col_vecs[ci][r].clone()),
-                            SelectItem::CountStar => row_cells.push("1".to_string()),
-                            SelectItem::Score => row_cells.push("0.0".to_string()),
-                        }
-                    }
-                    projected_rows.push(row_cells);
-                }
-            }
-        }
-    }
-
-    let mut columns = Vec::new();
-    for s in &plan.select {
-        match s {
-            SelectItem::CountStar => columns.push("count".to_string()),
-            SelectItem::Score => columns.push("_score".to_string()),
-            SelectItem::Field(f) => columns.push(f.clone()),
-        }
-    }
-
-    let out_rows = if is_count_only {
-        vec![vec![matched_rows.to_string()]]
-    } else if plan.group_by.is_some() {
-        let mut pairs: Vec<(String, u64)> = group_counts.into_iter().collect();
-        pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        pairs.truncate(plan.limit);
-        pairs
-            .into_iter()
-            .map(|(k, c)| vec![k, c.to_string()])
-            .collect()
-    } else {
-        projected_rows
-    };
-
-    Ok(SqlQueryResult {
-        sql: sql_str.to_string(),
-        columns,
-        rows: out_rows,
-        matched_rows,
-        scanned_blocks,
-        wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        cpu_s: (cpu_seconds() - c0).max(0.0),
-    })
-}
-
 // ---- Turbopuffer-Compatible JSON Filter & Query Planner ---------------------
 
-pub fn parse_tpuf_filter_val(val: &JsonVal) -> Option<SqlExpr> {
+pub fn parse_tpuf_filter_val(val: &JsonVal) -> Option<VectorFilter> {
     let JsonVal::Arr(arr) = val else {
         return None;
     };
@@ -2780,23 +1713,23 @@ pub fn parse_tpuf_filter_val(val: &JsonVal) -> Option<SqlExpr> {
     let first = arr[0].as_str().unwrap_or("");
     if first.eq_ignore_ascii_case("And") {
         if let Some(JsonVal::Arr(children)) = arr.get(1) {
-            let list: Vec<SqlExpr> = children.iter().filter_map(parse_tpuf_filter_val).collect();
-            return Some(SqlExpr::And(list));
+            let list: Vec<VectorFilter> = children.iter().filter_map(parse_tpuf_filter_val).collect();
+            return Some(VectorFilter::And(list));
         }
-        let list: Vec<SqlExpr> = arr[1..].iter().filter_map(parse_tpuf_filter_val).collect();
-        return Some(SqlExpr::And(list));
+        let list: Vec<VectorFilter> = arr[1..].iter().filter_map(parse_tpuf_filter_val).collect();
+        return Some(VectorFilter::And(list));
     }
     if first.eq_ignore_ascii_case("Or") {
         if let Some(JsonVal::Arr(children)) = arr.get(1) {
-            let list: Vec<SqlExpr> = children.iter().filter_map(parse_tpuf_filter_val).collect();
-            return Some(SqlExpr::Or(list));
+            let list: Vec<VectorFilter> = children.iter().filter_map(parse_tpuf_filter_val).collect();
+            return Some(VectorFilter::Or(list));
         }
-        let list: Vec<SqlExpr> = arr[1..].iter().filter_map(parse_tpuf_filter_val).collect();
-        return Some(SqlExpr::Or(list));
+        let list: Vec<VectorFilter> = arr[1..].iter().filter_map(parse_tpuf_filter_val).collect();
+        return Some(VectorFilter::Or(list));
     }
     if first.eq_ignore_ascii_case("Not") {
         let inner = parse_tpuf_filter_val(&arr[1])?;
-        return Some(SqlExpr::Not(Box::new(inner)));
+        return Some(VectorFilter::Not(Box::new(inner)));
     }
     if arr.len() >= 3 {
         let col = first.to_string();
@@ -2808,16 +1741,16 @@ pub fn parse_tpuf_filter_val(val: &JsonVal) -> Option<SqlExpr> {
                     .iter()
                     .filter_map(|x| x.as_str().map(|s| s.to_string()))
                     .collect();
-                return Some(SqlExpr::InList { col, vals });
+                return Some(VectorFilter::InList { col, vals });
             }
         }
         if op_str.eq_ignore_ascii_case("Glob") || op_str.eq_ignore_ascii_case("Like") {
             let pat = rhs.as_str().unwrap_or("").replace('*', "%");
-            return Some(SqlExpr::Like { col, pattern: pat });
+            return Some(VectorFilter::Like { col, pattern: pat });
         }
         if op_str.eq_ignore_ascii_case("Regex") || op_str == "~" {
             let pat = rhs.as_str().unwrap_or("").to_string();
-            return Some(SqlExpr::Regex { col, pattern: pat });
+            return Some(VectorFilter::Regex { col, pattern: pat });
         }
         let op = match op_str {
             "Eq" | "=" | "==" => CmpOp::Eq,
@@ -2829,14 +1762,14 @@ pub fn parse_tpuf_filter_val(val: &JsonVal) -> Option<SqlExpr> {
             _ => CmpOp::Eq,
         };
         if let Some(s) = rhs.as_str() {
-            return Some(SqlExpr::CmpStr {
+            return Some(VectorFilter::CmpStr {
                 col,
                 op,
                 val: s.to_string(),
             });
         }
         if let Some(n) = rhs.as_i64() {
-            return Some(SqlExpr::CmpNum {
+            return Some(VectorFilter::CmpNum {
                 col,
                 op,
                 val: n as f64,
@@ -3075,7 +2008,6 @@ pub fn parse_tpuf_upsert_json(json_str: &str) -> Result<Vec<ByovRecordInput>, St
 pub struct ServerState {
     pub store_dir: PathBuf,
     pub ns_root: PathBuf,
-    pub range_cache: RangeCache,
     pub namespaces: Mutex<HashMap<String, ByovNamespaceStore>>,
     pub requests_served: AtomicU64,
 }
@@ -3083,13 +2015,10 @@ pub struct ServerState {
 impl ServerState {
     pub fn new(store_dir: &Path) -> Result<Arc<Self>, String> {
         let ns_root = store_dir.join("namespaces");
-        let cache_dir = store_dir.join("range_cache");
         fs::create_dir_all(&ns_root).map_err(|e| e.to_string())?;
-        let range_cache = RangeCache::new(&cache_dir, 64 << 20)?;
         Ok(Arc::new(Self {
             store_dir: store_dir.to_path_buf(),
             ns_root,
-            range_cache,
             namespaces: Mutex::new(HashMap::new()),
             requests_served: AtomicU64::new(0),
         }))
@@ -3175,36 +2104,12 @@ pub(super) fn dispatch_http_route(
             tomb += ns.tombstones.total_tombstoned;
         }
         let body = format!(
-            "{{\"status\":\"ok\",\"requests_served\":{},\"ns_active_rows\":{},\"ns_tombstoned_rows\":{},\"range_cache\":{}}}",
+            "{{\"status\":\"ok\",\"requests_served\":{},\"ns_active_rows\":{},\"ns_tombstoned_rows\":{}}}",
             reqs,
             active,
-            tomb,
-            state.range_cache.stats_json()
+            tomb
         );
         return ("200 OK", body);
-    }
-
-    if method == "POST" && path == "/v1/sql" {
-        let mut sql_str = body.trim().to_string();
-        if sql_str.starts_with('{') {
-            let mut pos = 0usize;
-            if let Ok(j) = parse_json_val(sql_str.as_bytes(), &mut pos) {
-                if let Some(s) = j.as_obj().and_then(|o| o.get("sql")).and_then(|v| v.as_str()) {
-                    sql_str = s.to_string();
-                }
-            }
-        }
-        // Populate range cache header check for first object in store
-        if let Ok(objs) = load_store_objects(&state.store_dir, true) {
-            if let Some(first) = objs.first() {
-                let len = (first.size as usize).min(4096);
-                let _ = state.range_cache.get_or_fetch(&first.path, 0, len);
-            }
-        }
-        match run_sql_query(&state.store_dir, &sql_str, true) {
-            Ok(res) => return ("200 OK", res.to_json()),
-            Err(e) => return ("400 Bad Request", format!("{{\"error\":{:?}}}", e)),
-        }
     }
 
     if method == "POST" && path.starts_with("/v1/namespaces/") {
@@ -3399,7 +2304,7 @@ pub fn run_full_product_benchmark(out_json_path: &Path, runs: usize) -> Result<(
     // Verify tombstone masking: none of deleted doc_300..doc_500 or old v1 of doc_0..doc_300 can appear!
     let mut q_vec = vec![0.5f32; vec_dim];
     q_vec[0] = 1.0;
-    let filter_rust = SqlExpr::CmpStr {
+    let filter_rust = VectorFilter::CmpStr {
         col: "lang".to_string(),
         op: CmpOp::Eq,
         val: "rust".to_string(),
@@ -3441,77 +2346,14 @@ pub fn run_full_product_benchmark(out_json_path: &Path, runs: usize) -> Result<(
         tomb_bytes / 1024
     );
 
-    // 3. Benchmark SQL Queries on 12-13 and 16-17
-    let stores = [
-        ("12-13", "/tmp/rust-native-exp4/planned-h12-12-13"),
-        ("16-17", "/tmp/rust-native-exp4/planned-h12-16-17"),
-    ];
-    let sql_queries = [
-        (
-            "sql_q1_group_watch_repo",
-            "SELECT repo, COUNT(*) FROM logs WHERE type = 'WatchEvent' GROUP BY repo ORDER BY count DESC LIMIT 10",
-        ),
-        (
-            "sql_q2_pr_lang_flutter_like",
-            "SELECT $.payload.pull_request.base.repo.language, COUNT(*) FROM logs WHERE type = 'PullRequestEvent' AND repo LIKE '%flutter%' GROUP BY $.payload.pull_request.base.repo.language LIMIT 10",
-        ),
-        (
-            "sql_q3_push_size_gt_5",
-            "SELECT COUNT(*) FROM logs WHERE type = 'PushEvent' AND $.payload.size > 5",
-        ),
-        (
-            "sql_q4_hybrid_issue_comment",
-            "SELECT repo, _score FROM logs WHERE type = 'IssueCommentEvent' ORDER BY HYBRID('clickhouse database') DESC LIMIT 5",
-        ),
-    ];
-
-    let mut sql_json_entries = Vec::new();
-    for (s_label, s_dir) in stores {
-        println!("=== SQL Benchmarks on Store {} ({}) ===", s_label, s_dir);
-        for (q_id, q_sql) in sql_queries {
-            // Warmup
-            let _ = run_sql_query(Path::new(s_dir), q_sql, true)?;
-            let mut times = Vec::new();
-            let mut last_res = None;
-            for _ in 0..runs {
-                let r = run_sql_query(Path::new(s_dir), q_sql, true)?;
-                times.push((r.wall_ms, r.cpu_s));
-                last_res = Some(r);
-            }
-            times.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-            let med = times[runs / 2];
-            let res = last_res.unwrap();
-            let first_row = res
-                .rows
-                .first()
-                .map(|r| r.join(":"))
-                .unwrap_or_else(|| "none".to_string());
-            println!(
-                "  {:28} | wall={:7.3}ms cpu={:7.4}s | matched={} blks={} top={}",
-                q_id, med.0, med.1, res.matched_rows, res.scanned_blocks, first_row
-            );
-            sql_json_entries.push(format!(
-                "    {{\n      \"store\": {:?},\n      \"query_id\": {:?},\n      \"sql\": {:?},\n      \"median_wall_ms\": {:.4},\n      \"median_cpu_s\": {:.6},\n      \"matched_rows\": {},\n      \"scanned_blocks\": {},\n      \"top_row\": {:?}\n    }}",
-                s_label, q_id, q_sql, med.0, med.1, res.matched_rows, res.scanned_blocks, first_row
-            ));
-        }
-    }
-
-    // 4. Live HTTP/1.1 Server Self-Test (`POST /v1/sql`, `POST /v1/namespaces/code/upsert`, `POST /v1/namespaces/code/query`, `GET /v1/stats`)
     let port = 18942u16;
     let srv_store = PathBuf::from("/tmp/rust-native-exp4/planned-h12-12-13");
     let srv_handle = std::thread::spawn(move || {
-        let _ = run_http_server(&srv_store, port, Some(4));
+        let _ = run_http_server(&srv_store, port, Some(3));
     });
     std::thread::sleep(std::time::Duration::from_millis(40));
 
     let t0_http = Instant::now();
-    let sql_resp = http_post_or_get(
-        port,
-        "POST",
-        "/v1/sql",
-        "{\"sql\":\"SELECT repo, COUNT(*) FROM logs WHERE type = 'WatchEvent' GROUP BY repo ORDER BY count DESC LIMIT 5\"}",
-    )?;
     let upsert_resp = http_post_or_get(
         port,
         "POST",
@@ -3529,16 +2371,15 @@ pub fn run_full_product_benchmark(out_json_path: &Path, runs: usize) -> Result<(
     let _ = srv_handle.join();
 
     println!(
-        "[4. Live HTTP Server] 4 requests completed in {:.2} ms\n  /v1/sql -> {} bytes\n  /v1/namespaces/code/upsert -> {}\n  /v1/namespaces/code/query -> {}\n  /v1/stats -> {}",
+        "[3. Live HTTP Server] 3 requests completed in {:.2} ms\n  /v1/namespaces/code/upsert -> {}\n  /v1/namespaces/code/query -> {}\n  /v1/stats -> {}",
         http_total_ms,
-        sql_resp.len(),
         upsert_resp,
         query_resp,
         stats_resp
     );
 
     let full_json = format!(
-        "{{\n  \"model2vec_safetensors\": {{\n    \"vocab_size\": {},\n    \"dim\": {},\n    \"safetensors_bytes\": {},\n    \"tokenizer_bytes\": {},\n    \"embed_count\": {},\n    \"wall_ms\": {:.4},\n    \"strings_per_sec\": {:.1}\n  }},\n  \"byov_384d_tombstones\": {{\n    \"vectors_upserted\": {},\n    \"dim\": {},\n    \"upsert_wall_ms\": {:.4},\n    \"upsert_vecs_per_sec\": {:.1},\n    \"tombstones_applied\": {},\n    \"tombstone_update_ms\": {:.4},\n    \"active_rows\": {},\n    \"filtered_ann_top10_ms\": {:.4},\n    \"byov_bytes\": {},\n    \"tomb_bytes\": {}\n  }},\n  \"sql_benchmarks\": [\n{}\n  ],\n  \"http_server_test\": {{\n    \"total_4req_wall_ms\": {:.4},\n    \"upsert_response\": {},\n    \"query_response\": {},\n    \"stats_response\": {}\n  }}\n}}\n",
+        "{{\n  \"model2vec_safetensors\": {{\n    \"vocab_size\": {},\n    \"dim\": {},\n    \"safetensors_bytes\": {},\n    \"tokenizer_bytes\": {},\n    \"embed_count\": {},\n    \"wall_ms\": {:.4},\n    \"strings_per_sec\": {:.1}\n  }},\n  \"byov_384d_tombstones\": {{\n    \"vectors_upserted\": {},\n    \"dim\": {},\n    \"upsert_wall_ms\": {:.4},\n    \"upsert_vecs_per_sec\": {:.1},\n    \"tombstones_applied\": {},\n    \"tombstone_update_ms\": {:.4},\n    \"active_rows\": {},\n    \"filtered_ann_top10_ms\": {:.4},\n    \"byov_bytes\": {},\n    \"tomb_bytes\": {}\n  }},\n  \"http_server_test\": {{\n    \"total_3req_wall_ms\": {:.4},\n    \"upsert_response\": {},\n    \"query_response\": {},\n    \"stats_response\": {}\n  }}\n}}\n",
         vocab_sz,
         dim,
         st_bytes,
@@ -3556,7 +2397,6 @@ pub fn run_full_product_benchmark(out_json_path: &Path, runs: usize) -> Result<(
         ann_med_ms,
         byov_bytes,
         tomb_bytes,
-        sql_json_entries.join(",\n"),
         http_total_ms,
         upsert_resp,
         query_resp,
@@ -3567,7 +2407,7 @@ pub fn run_full_product_benchmark(out_json_path: &Path, runs: usize) -> Result<(
     Ok(())
 }
 
-pub fn try_run_rag_sql_server_cli(args: &[String]) -> Option<Result<(), String>> {
+pub fn try_run_vector_cli(args: &[String]) -> Option<Result<(), String>> {
     if args.len() < 2 {
         return None;
     }
@@ -3590,21 +2430,6 @@ pub fn try_run_rag_sql_server_cli(args: &[String]) -> Option<Result<(), String>>
                     v[0]
                 );
                 Ok(())
-            });
-            Some(res)
-        }
-        "sql" => {
-            if args.len() < 4 {
-                return Some(Err(format!(
-                    "Usage: {} sql <store_or_tslog_path> \"<SQL>\" [--1d-only]",
-                    args[0]
-                )));
-            }
-            let path = Path::new(&args[2]);
-            let sql_str = &args[3];
-            let only_1d = args.iter().any(|a| a == "--1d-only");
-            let res = run_sql_query(path, sql_str, only_1d).map(|rep| {
-                println!("{}", rep.to_json());
             });
             Some(res)
         }

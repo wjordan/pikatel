@@ -5,7 +5,7 @@ use super::text_search::xxh64;
 use super::catalog::{ObjMeta, load_store_objects};
 use super::queries::{Q8M_WINDOW, Q8_WINDOW, run_full_decode, run_q1_hourly_bytes, run_q1_term, run_q2_volume, run_q3_watch_repos, run_q4_q5_scan, run_q4n_newest, run_q6_repo_fetch, run_q7_pr_languages, run_q8_time_range};
 use super::search_ext::{build_postings_from_existing_object, try_run_search_ext_cli};
-use super::rag_sql_server::{try_run_rag_sql_server_cli};
+use super::vector_namespace::{try_run_vector_cli};
 use super::rows::{IngestOpts, Target, write_manifest};
 use super::{ingest_raw, object_write, profile_store, rows, term_index};
 use std::path::{Path};
@@ -262,7 +262,7 @@ pub fn run_native_cli(args: &[String]) {
         }
         return;
     }
-    if let Some(res) = try_run_rag_sql_server_cli(&args) {
+    if let Some(res) = try_run_vector_cli(&args) {
         if let Err(e) = res {
             eprintln!("Error: {}", e);
             std::process::exit(1);
@@ -278,7 +278,7 @@ pub fn run_native_cli(args: &[String]) {
     }
     let cmd = &args[1];
     if (cmd.starts_with('q') || cmd == "bench") && !args.iter().any(|a| a == "--fixture=gharchive") {
-        eprintln!("q1–q8 and bench are the GH Archive fixture harness; pass --fixture=gharchive. Use sql for arbitrary telemetry.");
+        eprintln!("q1–q8 and bench are the GH Archive fixture harness; pass --fixture=gharchive. Use pikatel sql for arbitrary telemetry.");
         std::process::exit(1);
     }
     let path = Path::new(&args[2]);

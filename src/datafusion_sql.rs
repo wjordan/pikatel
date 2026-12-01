@@ -3,7 +3,7 @@ use crate::{
     logs::{BlockPlan, LogEntry, LogQuery, LogsStore},
     metrics::{LabelMatcher, MatchOp, MetricsStore, SeriesData},
     resources::QueryMemory,
-    sql::UnifiedDb,
+    db::UnifiedDb,
     sql_addon::{SqlError, SqlResponse},
     traces::entry_to_span,
 };
@@ -34,7 +34,7 @@ use datafusion::{
     },
     prelude::{SessionConfig, SessionContext},
     sql::sqlparser::{
-        ast::{self, visit_relations},
+        ast::{self, Visit, Visitor},
         dialect::GenericDialect,
         parser::Parser,
     },
@@ -51,6 +51,9 @@ use std::{
 
 const BATCH_ROWS: usize = 4096;
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+mod ranking;
+mod text_filter;
 
 fn error(status: u16, e: impl fmt::Display) -> SqlError {
     let message = e.to_string();
@@ -87,24 +90,44 @@ fn statement(sql: &str) -> Result<ast::Statement, SqlError> {
 
 /// Includes every signal referenced by joins, subqueries and CTEs in a fleet snapshot.
 pub(crate) fn signal_mask(sql: &str) -> Option<u8> {
-    let s = statement(sql).ok()?;
-    let mut mask = 0;
-    let _: ControlFlow<()> = visit_relations(&s, |r| {
-        mask |= match r
-            .0
-            .last()
-            .and_then(|p| p.as_ident())
-            .map(|i| i.value.to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("metrics") => 1,
-            Some("logs") => 2,
-            Some("traces") => 4,
-            _ => 0,
-        };
-        ControlFlow::Continue(())
-    });
-    Some(if mask == 0 { 7 } else { mask })
+    #[derive(Default)]
+    struct Signals(u8);
+    impl Visitor for Signals {
+        type Break = ();
+
+        fn pre_visit_table_factor(&mut self, table: &ast::TableFactor) -> ControlFlow<()> {
+            let (name, function) = match table {
+                ast::TableFactor::Table { name, args, .. } => (name, args.is_some()),
+                ast::TableFactor::Function { name, .. } => (name, true),
+                _ => return ControlFlow::Continue(()),
+            };
+            if function {
+                // Regular and LATERAL table functions resolve names through different
+                // planner paths. Vectors are outside the fleet's owner snapshots.
+                for part in &name.0 {
+                    if let Some(id) = part.as_ident() {
+                        if id.value.eq_ignore_ascii_case("search_vectors") {
+                            return ControlFlow::Break(());
+                        }
+                        if id.value.eq_ignore_ascii_case("search_logs") {
+                            self.0 |= 2;
+                        }
+                    }
+                }
+            } else if let Some(id) = name.0.last().and_then(|part| part.as_ident()) {
+                self.0 |= match id.value.to_ascii_lowercase().as_str() {
+                    "metrics" => 1,
+                    "logs" => 2,
+                    "traces" => 4,
+                    _ => 0,
+                };
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut signals = Signals::default();
+    statement(sql).ok()?.visit(&mut signals).continue_value()?;
+    Some(if signals.0 == 0 { 7 } else { signals.0 })
 }
 
 pub(crate) fn query(db: &UnifiedDb, tenant: &str, sql: &str) -> Result<SqlResponse, SqlError> {
@@ -155,6 +178,7 @@ pub(crate) fn query(db: &UnifiedDb, tenant: &str, sql: &str) -> Result<SqlRespon
             .with_window_functions(SessionStateDefaults::default_window_functions())
             .build();
         let ctx = SessionContext::new_with_state(state);
+        ranking::register(&ctx, db, tenant);
         let catalog = Arc::new(MemoryCatalogProvider::new());
         datafusion::catalog::CatalogProvider::register_schema(
             catalog.as_ref(),
@@ -171,6 +195,7 @@ pub(crate) fn query(db: &UnifiedDb, tenant: &str, sql: &str) -> Result<SqlRespon
         )
         .map_err(|e| error(500, e))?;
         ctx.register_catalog("datafusion", catalog);
+        ctx.register_udf(text_filter::has_word());
         let frame = ctx.sql(sql).await.map_err(|e| error(400, e))?;
         let columns = frame
             .schema()
@@ -183,7 +208,10 @@ pub(crate) fn query(db: &UnifiedDb, tenant: &str, sql: &str) -> Result<SqlRespon
         let memory = QueryMemory::new(db.memory_budget());
         let opts = FormatOptions::default();
         while let Some(batch) = stream.next().await {
-            let batch = batch.map_err(|e| error(500, e))?;
+            let batch = batch.map_err(|e| {
+                let status = if matches!(e.find_root(), DataFusionError::Plan(_)) { 400 } else { 500 };
+                error(status, e)
+            })?;
             let fs = batch
                 .columns()
                 .iter()
@@ -387,12 +415,10 @@ impl TableProvider for SignalTable {
     ) -> DfResult<Vec<TableProviderFilterPushDown>> {
         Ok(filters
             .iter()
-            .map(|e| {
-                if pushed(&self.source, e).is_some() {
-                    TableProviderFilterPushDown::Inexact
-                } else {
-                    TableProviderFilterPushDown::Unsupported
-                }
+            .map(|e| match pushed(&self.source, e) {
+                Some(Push::Word(_) | Push::Substring(_)) => TableProviderFilterPushDown::Exact,
+                Some(_) => TableProviderFilterPushDown::Inexact,
+                None => TableProviderFilterPushDown::Unsupported,
             })
             .collect())
     }
@@ -480,7 +506,7 @@ impl ExecutionPlan for SignalExec {
             source: self.source.clone(),
             tenant: self.tenant.clone(),
             schema: self.schema.clone(),
-            filters: self.filters.clone(),
+            query: native_query(&self.source, &self.filters),
             remaining: self.limit.unwrap_or(usize::MAX),
             plan: None,
             block: 0,
@@ -512,13 +538,17 @@ impl ExecutionPlan for SignalExec {
     }
 }
 
-// Inexact pushdown leaves DataFusion responsible for final predicate evaluation and NULL semantics.
 #[derive(Debug)]
 enum Push {
     Time(Operator, i64),
     Label(String, String),
+    Word(String),
+    Substring(String),
 }
 fn pushed(source: &Source, expr: &Expr) -> Option<Push> {
+    if let (Source::Logs(_), Expr::ScalarFunction(f)) = (source, expr) {
+        return text_filter::pushed(f);
+    }
     let Expr::BinaryExpr(b) = expr else {
         return None;
     };
@@ -558,30 +588,32 @@ fn pushed(source: &Source, expr: &Expr) -> Option<Push> {
     }
     None
 }
-fn bounds(source: &Source, filters: &[Expr]) -> (i64, i64, Vec<LabelMatcher>) {
-    let (mut lo, mut hi, mut labels) = (i64::MIN, i64::MAX, Vec::new());
+fn native_query(source: &Source, filters: &[Expr]) -> LogQuery {
+    let mut q = LogQuery { limit: 0, ..Default::default() };
     for f in filters {
         match pushed(source, f) {
             Some(Push::Time(op, t)) => match op {
                 Operator::Eq => {
-                    lo = lo.max(t);
-                    hi = hi.min(t);
+                    q.min_t = q.min_t.max(t);
+                    q.max_t = q.max_t.min(t);
                 }
-                Operator::Gt => lo = lo.max(t.saturating_add(1)),
-                Operator::GtEq => lo = lo.max(t),
-                Operator::Lt => hi = hi.min(t.saturating_sub(1)),
-                Operator::LtEq => hi = hi.min(t),
+                Operator::Gt => q.min_t = q.min_t.max(t.saturating_add(1)),
+                Operator::GtEq => q.min_t = q.min_t.max(t),
+                Operator::Lt => q.max_t = q.max_t.min(t.saturating_sub(1)),
+                Operator::LtEq => q.max_t = q.max_t.min(t),
                 _ => {}
             },
-            Some(Push::Label(name, value)) => labels.push(LabelMatcher {
+            Some(Push::Label(name, value)) => q.matchers.push(LabelMatcher {
                 name,
                 op: MatchOp::Eq,
                 value,
             }),
-            _ => {}
+            Some(Push::Word(needle)) => q.line_words.push(needle),
+            Some(Push::Substring(needle)) => q.line_contains.push(needle),
+            None => {}
         }
     }
-    (lo, hi, labels)
+    q
 }
 
 enum Row {
@@ -608,7 +640,7 @@ struct ScanState {
     source: Source,
     tenant: String,
     schema: SchemaRef,
-    filters: Vec<Expr>,
+    query: LogQuery,
     remaining: usize,
     plan: Option<BlockPlan>,
     block: usize,
@@ -687,16 +719,10 @@ impl ScanState {
             return Ok(None);
         }
         let fail = |e: String| DataFusionError::Execution(e);
-        let (lo, hi, matchers) = bounds(&self.source, &self.filters);
-        if lo > hi {
+        let q = &self.query;
+        if q.min_t > q.max_t {
             return Ok(None);
         }
-        let q = LogQuery {
-            min_t: lo,
-            max_t: hi,
-            limit: 0,
-            ..Default::default()
-        };
         let fields: Vec<_> = self
             .schema
             .fields()
@@ -715,7 +741,7 @@ impl ScanState {
             match &self.source {
                 Source::Metrics(store) => {
                     let series = store
-                        .select_accounted(&self.tenant, lo, hi, &matchers, &self.memory)
+                        .select_accounted(&self.tenant, q.min_t, q.max_t, &q.matchers, &self.memory)
                         .map_err(|e| fail(e.to_string()))?;
                     self.series
                         .extend(series.into_iter().map(|SeriesData { labels, samples }| {
@@ -727,7 +753,7 @@ impl ScanState {
                         self.source
                             .logs()
                             .unwrap()
-                            .plan_blocks(&self.tenant, &q)
+                            .plan_blocks(&self.tenant, q)
                             .map_err(|e| fail(e.to_string()))?,
                     )
                 }
@@ -764,7 +790,7 @@ impl ScanState {
                 self.head = true;
                 let mut failure = None;
                 let mut last_labels: Option<Arc<crate::metrics::Labels>> = None;
-                store.visit_head(&self.tenant, &q, |labels, e| {
+                store.visit_head(&self.tenant, q, |labels, e| {
                     if failure.is_some() || self.pending.len() >= self.remaining {
                         return;
                     }
@@ -870,7 +896,7 @@ mod tests {
         metrics::{Sample, SeriesData},
         storage::{EngineConfig, MemBucket},
     };
-    fn db(name: &str) -> (UnifiedDb, std::path::PathBuf) {
+    pub(super) fn db(name: &str) -> (UnifiedDb, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("df-sql-{name}-{}", std::process::id()));
         (
             UnifiedDb::new_with_base_config(
@@ -886,7 +912,7 @@ mod tests {
             dir,
         )
     }
-    fn rows(db: &UnifiedDb, sql: &str) -> Vec<Vec<Option<String>>> {
+    pub(super) fn rows(db: &UnifiedDb, sql: &str) -> Vec<Vec<Option<String>>> {
         db.query_sql("t", sql)
             .unwrap_or_else(|e| panic!("{sql}: {}", e.message))
             .rows
@@ -1267,6 +1293,75 @@ mod tests {
             ),
             vec![vec![Some("4.0".into())], vec![Some("9.0".into())]]
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ranked_logs_apply_native_bounds_before_k_and_sql_filters_after_k() {
+        let (db, dir) = db("ranked-logs");
+        for (tenant, service, t, line) in [
+            ("t", "api", 1, "timeout"),
+            ("t", "worker", 2, "timeout timeout"),
+            ("t", "api", 3, "timeout in database"),
+            ("other", "api", 3, "timeout on private host"),
+        ] {
+            db.append_logs_owned(tenant, vec![StreamData {
+                labels: vec![("service".into(), service.into()), ("zone".into(), "east".into())],
+                entries: vec![LogEntry { t, line: line.into(), fields: Default::default() }],
+            }]).unwrap();
+        }
+        for flush in [false, true] {
+            if flush { db.flush_all("t").unwrap(); }
+            let q = "SELECT line, attributes['zone'], score > 0 FROM search_logs('timeout', 1, 'bm25', 2, 3, 'api')";
+            assert_eq!(rows(&db, q), vec![vec![Some("timeout in database".into()), Some("east".into()), Some("true".into())]]);
+            assert_eq!(rows(&db, "SELECT COUNT(*) FROM search_logs('timeout', 100)"), vec![vec![Some("3".into())]]);
+            assert!(rows(&db, "SELECT line FROM search_logs('timeout', 1, 'hybrid', 1, 1) WHERE service = 'worker'").is_empty());
+        }
+        assert_eq!(signal_mask("WITH hits AS (SELECT * FROM search_logs('timeout', 1)) SELECT * FROM hits JOIN metrics ON true"), Some(3));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn vector_search_supports_numeric_arrays_words_and_scoped_top_k() {
+        use crate::vectors::ByovRecordInput;
+        let (db, dir) = db("ranked-vectors");
+        for (tenant, id, vec, env) in [
+            ("t", "aligned", [1., 0.], "prod"),
+            ("t", "perpendicular", [0., 1.], "dev"),
+            ("other", "private", [1., 0.], "prod"),
+        ] {
+            db.vectors.upsert_for_tenant(tenant, "docs", vec![ByovRecordInput {
+                id: id.into(), vector: Some(vec.to_vec()), text: "database timeout".into(),
+                attributes: HashMap::from([("env".into(), env.into())]),
+            }]).unwrap();
+        }
+        assert_eq!(rows(&db, "SELECT id, attributes['env'] FROM search_vectors('docs', ARRAY[1, 0], 1) ORDER BY score DESC"),
+                   vec![vec![Some("aligned".into()), Some("prod".into())]]);
+        assert_eq!(rows(&db, "SELECT id FROM search_vectors('docs', [1.0, 0.0], 1, 'env', 'dev')"),
+                   vec![vec![Some("perpendicular".into())]]);
+        assert_eq!(rows(&db, "SELECT COUNT(*) FROM search_vectors('docs', 'database', 9223372036854775807)"),
+                   vec![vec![Some("2".into())]]);
+        assert!(rows(&db, "SELECT id FROM search_vectors('docs', 'missingterm', 1)").is_empty());
+        let budget = db.memory_budget();
+        let held = budget.reserve(budget.limit() - budget.used() - 128).unwrap();
+        let count = "SELECT COUNT(*) FROM search_vectors('docs', 'database', 2)";
+        assert_eq!(db.query_sql("t", count).err().expect("ranked hits exceed budget").status, 503);
+        drop(held);
+        assert_eq!(rows(&db, count), vec![vec![Some("2".into())]]);
+        for q in [
+            "SELECT * FROM search_vectors('other.docs', 'database', 1)",
+            "SELECT * FROM search_vectors('unknown', [1, 0], 1)",
+            "SELECT * FROM search_vectors('docs', [1], 1)",
+            "SELECT * FROM search_vectors('docs', [1, NULL], 1)",
+            "SELECT * FROM search_vectors('docs', [CAST('NaN' AS REAL), 0], 1)",
+            "SELECT * FROM search_vectors('docs', [1, 0], -1)",
+        ] {
+            let err = db.query_sql("t", q).err().expect(q);
+            assert_eq!(err.status, 400, "{q}: {}", err.message);
+        }
+        assert_eq!(signal_mask("SELECT * FROM search_vectors('docs', [1, 0], 1)"), None);
+        assert_eq!(signal_mask("SELECT * FROM metrics, LATERAL search_vectors('docs', [1, 0], 1)"), None);
+        assert_eq!(signal_mask("WITH search_vectors AS (SELECT * FROM metrics) SELECT * FROM search_vectors"), Some(1));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

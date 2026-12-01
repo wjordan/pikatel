@@ -44,7 +44,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1.0.11"
-datafusion = { version = "55.0.0", default-features = false, features = ["sql", "recursive_protection", "datetime_expressions", "string_expressions", "unicode_expressions", "regex_expressions", "math_expressions"], optional = true }
+datafusion = { version = "55.0.0", default-features = false, features = ["sql", "recursive_protection", "datetime_expressions", "string_expressions", "unicode_expressions", "nested_expressions", "regex_expressions", "math_expressions"], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
 futures = { version = "0.3", optional = true }
 async-trait = { version = "0.1", optional = true }

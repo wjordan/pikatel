@@ -5,7 +5,7 @@ use crate::logs::{FieldsBuilder, LogEntry, StreamData};
 use crate::remote_write::{Field, MAX_DECODED, Pb, exhausted_status, snappy_decode_budgeted};
 use crate::resources::Budget;
 use crate::server::Resp;
-use crate::sql::UnifiedDb;
+use crate::db::UnifiedDb;
 use crate::traces::{Span, SpanEvent, SpanKind, SpanLink, StatusCode};
 use std::sync::Arc;
 

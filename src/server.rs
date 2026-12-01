@@ -13,9 +13,9 @@ use crate::otlp::{extract_otlp_any_value, extract_otlp_attributes, parse_otlp_ti
 use crate::logs::{FieldsBuilder, LogEntry, LogQuery, StreamData};
 use crate::metrics::{AggFunc, LabelMatcher, QueryAgg, Sample, SeriesData};
 use crate::text::{JsonVal, parse_json_val};
-use crate::sql::{CmpOp, SqlExpr, UnifiedDb};
+use crate::db::UnifiedDb;
 use crate::traces::{SearchRequest, Span, SpanKind, StatusCode};
-use crate::vectors::ByovRecordInput;
+use crate::vectors::{ByovRecordInput, CmpOp, VectorFilter};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -1293,7 +1293,7 @@ fn route_request(
                             if farr.len() == 3 {
                                 let col = farr[0].as_str().unwrap_or("").to_string();
                                 let val_s = farr[2].as_str().unwrap_or("").to_string();
-                                Some(SqlExpr::CmpStr {
+                                Some(VectorFilter::CmpStr {
                                     col,
                                     op: CmpOp::Eq,
                                     val: val_s,

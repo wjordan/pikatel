@@ -8,7 +8,7 @@ pub mod ingest_raw;
 pub mod object_write;
 pub mod profile_store;
 mod queries;
-mod rag_sql_server;
+mod vector_namespace;
 pub mod rows;
 mod search_ext;
 mod search_index;
@@ -16,7 +16,7 @@ pub mod term_index;
 pub use cli::*;
 #[cfg(test)]
 use queries::*;
-pub use rag_sql_server::*;
+pub use vector_namespace::*;
 pub use rows::{
     CompactOpts, CompactReport, IngestOpts, RawWriter, Row, Target, TimeUnit, compact, ingest_rows,
     read_manifest, read_rows, write_manifest,

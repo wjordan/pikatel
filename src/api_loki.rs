@@ -5,7 +5,7 @@
 use crate::logs::{BlockRef, Direction, LogEntry, LogQuery, NumCmpOp, ScanStats, StreamStat};
 use crate::metrics::{LabelMatcher, Labels, MatchOp};
 use crate::server::url_decode_str;
-use crate::sql::UnifiedDb;
+use crate::db::UnifiedDb;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
@@ -206,31 +206,6 @@ pub(crate) fn json_str(out: &mut String, s: &str) {
     }
     out.push_str(&s[start..]);
     out.push('"');
-}
-
-/// Emit ordinary UTF-8 runs directly; escapes use at most six stack bytes.
-pub(crate) fn write_json_str(out: &mut impl std::io::Write, value: &str) -> std::io::Result<()> {
-    out.write_all(b"\"")?;
-    let bytes = value.as_bytes();
-    let mut start = 0;
-    for (i, &byte) in bytes.iter().enumerate() {
-        if byte >= 0x20 && byte != b'"' && byte != b'\\' { continue; }
-        out.write_all(&bytes[start..i])?;
-        match byte {
-            b'"' => out.write_all(b"\\\"")?,
-            b'\\' => out.write_all(b"\\\\")?,
-            b'\n' => out.write_all(b"\\n")?,
-            b'\r' => out.write_all(b"\\r")?,
-            b'\t' => out.write_all(b"\\t")?,
-            byte => {
-                const HEX: &[u8] = b"0123456789abcdef";
-                out.write_all(&[b'\\', b'u', b'0', b'0', HEX[(byte >> 4) as usize], HEX[(byte & 15) as usize]])?;
-            }
-        }
-        start = i + 1;
-    }
-    out.write_all(&bytes[start..])?;
-    out.write_all(b"\"")
 }
 
 fn json_labels(out: &mut String, labels: &[(String, String)]) {
@@ -1535,32 +1510,9 @@ mod tests {
                 let text = format!("{}{special}{}", "a".repeat(at), "b".repeat(19 - at));
                 let mut fast = String::new();
                 json_str(&mut fast, &text);
-                let mut plain = Vec::new();
-                write_json_str(&mut plain, &text).unwrap();
-                assert_eq!(fast.as_bytes(), plain, "{text:?}");
+                assert_eq!(serde_json::from_str::<String>(&fast).unwrap(), text);
             }
         }
-    }
-
-    #[test]
-    fn json_serialization_streams_escaped_rows_with_no_memory_allowance() {
-        use crate::resources::{ScratchPool, SpillBuffer};
-        let dir = std::env::temp_dir();
-        let pool = ScratchPool::new(0, 1 << 20);
-        let mut data = SpillBuffer::new(pool.clone(), 0);
-        write_json_str(&mut data.writer(&dir), "é雪\"\\\n\r\t\0").unwrap();
-        let mut output = Vec::new();
-        data.copy_to(&mut output).unwrap();
-        assert_eq!(std::str::from_utf8(&output).unwrap(), r#""é雪\"\\\n\r\t\u0000""#);
-        assert_eq!(pool.memory.used(), 0);
-        drop(data);
-        assert_eq!(pool.disk.used(), 0);
-
-        let pool = ScratchPool::new(0, 4);
-        let mut data = SpillBuffer::new(pool.clone(), 0);
-        assert!(write_json_str(&mut data.writer(&dir), "too large").is_err());
-        drop(data);
-        assert_eq!(pool.disk.used(), 0);
     }
 
     fn db(name: &str) -> UnifiedDb {

@@ -4,7 +4,7 @@
 //! and dropped; samples go through `UnifiedDb::append_metrics` like the text path.
 
 use crate::metrics::{Sample, SeriesData};
-use crate::sql::UnifiedDb;
+use crate::db::UnifiedDb;
 use std::io::Write;
 
 /// Decoded-size cap; the declared length is checked before allocating.
