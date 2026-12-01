@@ -43,7 +43,7 @@ impl QueryMemory {
 
     pub(crate) fn charge(&self, bytes: usize) -> Result<(), String> {
         let take = |spare: u64| spare.checked_sub(bytes as u64);
-        if self.slab != 0 && self.retained.spare.fetch_update(Ordering::AcqRel, Ordering::Acquire, take).is_ok() { return Ok(()); }
+        if self.slab != 0 && self.retained.spare.try_update(Ordering::AcqRel, Ordering::Acquire, take).is_ok() { return Ok(()); }
         if let Some(slab) = (self.slab > bytes as u64).then(|| self.budget.reserve(self.slab).ok()).flatten() {
             self.retained.reservation.lock().unwrap().absorb(slab);
             self.retained.spare.fetch_add(self.slab - bytes as u64, Ordering::AcqRel);

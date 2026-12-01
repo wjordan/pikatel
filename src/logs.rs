@@ -1117,7 +1117,9 @@ impl Best {
         }
         if self.rows.len() > self.limit {
             self.rows.select_nth_unstable_by_key(self.limit - 1, |r| std::cmp::Reverse(r.rank));
-            self.rows.drain(self.limit..).for_each(|r| drop(self.held.remove(&r.id)));
+            for row in self.rows.drain(self.limit..) {
+                self.held.remove(&row.id);
+            }
         }
         self.floor = self.rows.iter().map(|r| r.rank).min();
     }

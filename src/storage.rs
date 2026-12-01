@@ -4614,7 +4614,7 @@ mod tests {
     struct CrashAt { inner: Arc<MemBucket>, left: AtomicUsize }
     impl CrashAt {
         fn step(&self) -> Result<(), StoreError> {
-            self.left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            self.left.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
                 .map(|_| ()).map_err(|_| StoreError::Io("crashed".into()))
         }
     }

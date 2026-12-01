@@ -75,7 +75,7 @@ impl Budget {
     pub fn limit(&self) -> u64 { self.limit }
     pub fn reserve(self: &Arc<Self>, bytes: u64) -> io::Result<Reservation> {
         // Charge this category first so a full child never inflates its ancestors.
-        let before = self.used.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+        let before = self.used.try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
             used.checked_add(bytes).filter(|&next| next <= self.limit)
         }).map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "resource budget exhausted"))?;
         if let Some(parent) = &self.parent {

@@ -9,7 +9,6 @@ description = "Log and span object layout, indexes and selective reads over zfor
 [dependencies]
 itoa = "1"
 resource-budget = { path = "../resource-budget" }
-telemetry-digest = { path = "../telemetry-digest" }
 zform.workspace = true
 
 [features]
