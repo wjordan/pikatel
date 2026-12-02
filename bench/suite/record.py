@@ -39,14 +39,24 @@ def rustc():
     return subprocess.run(["rustc", "--version"], capture_output=True, text=True).stdout.strip()
 
 
+def working_source():
+    metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--locked"],
+                                                  cwd=REPO))
+    codec = next(pkg for pkg in metadata["packages"] if pkg["name"] == "zform")
+    if codec["source"]:
+        zform = {"commit": codec["source"].split("#")[-1], "dirty": False}
+    else:
+        zform = source_state(Path(codec["manifest_path"]).parent)
+    return dict(source_state(REPO, "src", "crates", "Cargo.toml", "Cargo.lock", "build.rs"),
+                zform_commit=zform["commit"], zform_dirty=zform["dirty"])
+
+
 def engine_identity(engine, source=None):
     """`source` overrides the working-tree identity for binaries built elsewhere."""
     binary = Path(engine.binary)
     identity = {"name": engine.name, "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
                 "config": engine.config(), "rustc": rustc()}
-    zform = source_state(REPO.parent / "zform")
-    identity.update(source or dict(source_state(REPO, "src", "crates", "Cargo.toml", "Cargo.lock", "build.rs"),
-                                   zform_commit=zform["commit"], zform_dirty=zform["dirty"]))
+    identity.update(source or working_source())
     return identity
 
 

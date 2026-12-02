@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
@@ -66,8 +67,9 @@ def cmd_run(args):
         binary = Path(args.binary).resolve()
         source = {"commit": "", "dirty": True, "zform_commit": "", "rustc": ""}
     else:  # the working tree, built first so the binary is what the tree describes
-        subprocess.run(["cargo", "build", "--release", "--bin", "pikatel", "--manifest-path", str(REPO / "Cargo.toml")],
+        subprocess.run(["cargo", "build", "--release", "--bin", "pikatel"], cwd=REPO,
                        check=True, stdout=sys.stderr)
+        source = record.working_source()
         binary = REPO / "target/release/pikatel"
     host = record.host()
     commit = (source or record.source_state(REPO, "src", "crates", "Cargo.toml"))["commit"][:8]
@@ -242,27 +244,32 @@ def cmd_claims(args):
 def build(rev):
     """Builds the engine at a commit, with its pinned codec revision, from clean
     exports in a cache directory. Returns (binary, engine commit, zform commit)."""
-    zform = REPO.parent / "zform"
-    commit = record._git(REPO, "rev-parse", rev)
-    # Older engine commits predate the dependency pin.
-    pin = record._git(REPO, "show", f"{commit}:zform-commit") or "HEAD"
-    zcommit = record._git(zform, "rev-parse", "--verify", f"{pin}^{{commit}}")
-    if not commit or not zcommit:
-        sys.exit(f"unknown engine revision {rev} or unavailable codec revision {pin}")
-    compiler = record.rustc().split()[1]  # a new compiler is a different binary
-    root = out_root() / "build" / f"{commit[:12]}-{zcommit[:12]}-{compiler}"
-    manifest = root / "pikatel" / "Cargo.toml"
-    if not manifest.exists():
-        for repo, rev, name, paths in ((REPO, commit, "pikatel", ["Cargo.toml", "Cargo.lock", "build.rs", "src", "crates"]),
-                                       (zform, zcommit, "zform", [])):
-            dest = root / name
-            dest.mkdir(parents=True, exist_ok=True)
-            archive = subprocess.run(["git", "-C", str(repo), "archive", rev, *paths], capture_output=True, check=True)
-            subprocess.run(["tar", "-x", "-C", str(dest)], input=archive.stdout, check=True)
-    binary = root / "pikatel" / "target" / "release" / "pikatel"
+    commit = record._git(REPO, "rev-parse", "--verify", f"{rev}^{{commit}}")
+    if not commit:
+        sys.exit(f"unknown engine revision {rev}")
+    deps = tomllib.loads(record._git(REPO, "show", f"{commit}:Cargo.toml"))["workspace"]["dependencies"]
+    codec = deps["zform"]
+    # Historical path-based manifests stored their dependency revision separately.
+    zcommit = codec.get("rev") or record._git(REPO, "show", f"{commit}:zform-commit")
+    if not zcommit:
+        sys.exit(f"missing zform revision for {commit}")
+    compiler = record.rustc().split()[1]
+    root = (out_root() / "build" / f"{commit[:12]}-{zcommit[:12]}-{compiler}").resolve()
+    project = root / "pikatel"
+    binary = project / "target/release/pikatel"
     if not binary.exists():
-        subprocess.run(["cargo", "build", "--release", "--bin", "pikatel", "--manifest-path",
-                        str(manifest)], check=True, stdout=sys.stderr)
+        if "path" in codec:
+            legacy = root / "zform"
+            subprocess.run(["git", "init", "--quiet", str(legacy)], check=True)
+            subprocess.run(["git", "fetch", "--depth=1", "https://github.com/wjordan/zform", zcommit],
+                           cwd=legacy, check=True)
+            subprocess.run(["git", "checkout", "--quiet", "--detach", zcommit], cwd=legacy, check=True)
+        project.mkdir(parents=True, exist_ok=True)
+        archive = subprocess.run(["git", "-C", str(REPO), "archive", commit, "Cargo.toml", "Cargo.lock",
+                                  "build.rs", "src", "crates"], capture_output=True, check=True)
+        subprocess.run(["tar", "-x", "-C", str(project)], input=archive.stdout, check=True)
+        subprocess.run(["cargo", "build", "--locked", "--release", "--bin", "pikatel"],
+                       cwd=project, check=True, stdout=sys.stderr)
     return binary, commit, zcommit
 
 
