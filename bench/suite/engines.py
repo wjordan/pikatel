@@ -1223,7 +1223,7 @@ class Quickwit(Released):
 
     def request(self, method, path, body=None, headers=()):
         status, reply, seconds = super().request(method, path, body, headers)
-        if not path.endswith("_search?scroll=30s"):
+        if "/_search" not in path:
             return status, reply, seconds
         deadline = time.monotonic() + 10
         while status == 500 and b"no available searcher nodes" in reply and time.monotonic() < deadline:
@@ -1232,7 +1232,7 @@ class Quickwit(Released):
             seconds += time.monotonic() - pause
             status, reply, took = super().request(method, path, body, headers)
             seconds += took
-        if status != 200:
+        if status != 200 or not path.endswith("_search?scroll=30s"):
             return status, reply, seconds
         response = json.loads(reply)
         hits = response["hits"]["hits"]

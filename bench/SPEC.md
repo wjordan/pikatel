@@ -107,8 +107,8 @@ A phase that takes the engine past 512 MiB of memory fails its check.
 | signal | in | query classes |
 |---|---|---|
 | logs | Loki push, protobuf | newest N of a stream; time window; word with a limit, newest first; rare word; inside of a word; word that is absent; either of two words (regex); one value of a JSON field or one identifier, in at most 2% of rows; count over time by label; the same for lines with a word; count by label; count by a JSON field |
-| metrics | remote write | point; one series over the range; `rate` panel by label; `histogram_quantile` panel; gauge panel (`sum`, `avg`, `max` by label); count by a high-cardinality label; `min`/`max_over_time`; regex selection; alert rule (`rate(...) > threshold`); selector that matches nothing |
-| traces | OTLP, protobuf | trace by id; search by service and name; by span attribute; by duration; slow spans of one service; attribute value that is absent |
+| metrics | remote write | point; one series over the range; `rate` panel by label; `histogram_quantile` panel; gauge panel (`sum`, `avg`, `max` by label); count by a high-cardinality label; `min`/`max_over_time`; regex selection; alert rule (`rate(...) > threshold`); HTTP 5xx-to-total rate panel by label; selector that matches nothing |
+| traces | OTLP, protobuf | trace by id; search by service and name; by span attribute; by duration; slow spans of one service; attribute value that is absent; first page of 20 trace summaries; service and operation discovery |
 
 A workload states each query as a spec; a dialect (`suite/dialects.py`: LogQL, PromQL,
 TraceQL and the Victoria dialects) turns it into an engine's request and the response
@@ -120,6 +120,20 @@ turns on whether a boundary is inclusive; log counts are asked on multiples of t
 step, where Loki puts them regardless; log rows equal in stream, timestamp and line are
 sent once, since engines keep all, some or one of them; a label with an empty value is no
 label; a span is identified by trace id and span id.
+
+The error-ratio panel uses request counters with HTTP status codes. Its oracle sums
+the counter rates for each group and evaluation time, then divides the 5xx sum by
+the total. A missing numerator produces no sample. A zero over zero produces NaN.
+
+A first page must contain 20 distinct qualifying traces drawn from more than 20 matches.
+Every hit must give the root service, root operation and elapsed milliseconds from the
+earliest span start to the latest span end across the entire trace. The service filter
+can match a child. Any qualifying page order is accepted. Page draws filter by service, operation or
+time window where each matching trace has one explicit root and unique span IDs.
+Discovery checks the complete distinct service or operation names, including service
+and time filters. On corpora that reuse span IDs, it uses a window of complete traces
+with unique IDs. The engine breakdown shows each class even when a failed check keeps
+it out of the shared latency average.
 
 `coverage/api` is the exception: it pushes a few built-in rows and checks one API
 behaviour per case (an inclusive `start`, the five-minute lookback, a 404 for an unknown

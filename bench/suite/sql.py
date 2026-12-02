@@ -145,30 +145,48 @@ def attribute_text(value):
 class TraceSQL:
     table = "traces"
     stamp, end, duration = "start_ns", "end_ns", "(end_ns - start_ns)"
+    operation, parent = "span_name", "parent_span_id"
     attrs = "span_attrs"
     literal = staticmethod(literal)
 
     def lookup(self):
         return f"span_id, parent_span_id, span_name, {self.stamp}, {self.end}, service_name, {self.attrs}"
 
+    def page_groups(self, predicate, limit):
+        ids = f"SELECT DISTINCT trace_id FROM {self.table} WHERE {predicate} LIMIT {limit}"
+        return f"WHERE trace_id IN ({ids}) GROUP BY trace_id"
+
     def statement(self, spec):
         if "trace" in spec:
             return f"SELECT {self.lookup()} FROM {self.table} WHERE trace_id = {self.literal(spec['trace'])}"
         terms = [f"{self.stamp} >= {spec['start_s'] * NS}", f"{self.stamp} < {spec['end_s'] * NS}"]
-        for param, column_name in (("service", "service_name"), ("name", "span_name")):
+        for param, column_name in (("service", "service_name"), ("name", self.operation)):
             if param in spec:
                 terms.append(f"{column_name} = {self.literal(spec[param])}")
         if "longer_ms" in spec:
             terms.append(f"{self.duration} > {spec['longer_ms'] * 1_000_000}")
         if "attribute" in spec:
             terms.append(self.attribute(*spec["attribute"]))
-        return f"SELECT DISTINCT trace_id FROM {self.table} WHERE " + " AND ".join(terms) + f" LIMIT {spec['limit']}"
+        predicate = " AND ".join(terms)
+        if "discover" in spec:
+            field = "service_name" if spec["discover"] == "service" else self.operation
+            return f"SELECT DISTINCT {field} AS val FROM {self.table} WHERE {predicate} LIMIT {spec['limit']}"
+        if "page" in spec:
+            root = f"({self.parent} IS NULL OR {self.parent} IN ('','0000000000000000'))"
+            return (f"SELECT trace_id, MAX(CASE WHEN {root} THEN service_name END) AS svc, "
+                    f"MAX(CASE WHEN {root} THEN {self.operation} END) AS opname, MAX({self.end}) - MIN({self.stamp}) AS dur "
+                    f"FROM {self.table} " + self.page_groups(predicate, spec["limit"]))
+        return f"SELECT DISTINCT trace_id FROM {self.table} WHERE {predicate} LIMIT {spec['limit']}"
 
     def attributes(self, values):
         return tuple(sorted((k, attribute_text(v)) for k, v in values.items()))
 
     def answer(self, spec, body):
         rows = self.rows(body)
+        if "discover" in spec:
+            return [r[0] for r in rows]
+        if "page" in spec:
+            return [(tid, svc, op, int(duration) // 1_000_000) for tid, svc, op, duration in rows]
         if "trace" not in spec:
             return {trace for trace, in rows}
         return sorted((span, parent or "", name, int(start), int(end), service or "", self.attributes(attrs))
@@ -233,23 +251,24 @@ class OpenObserveTraces(TraceSQL):
     def lookup(self):
         return "*"
 
-    def statement(self, spec):
-        translated = dict(spec)
-        name = translated.pop("name", None)
-        statement = super().statement(translated)
-        if name is not None:
-            limit = f" LIMIT {spec['limit']}"
-            statement = statement.removesuffix(limit) + f" AND operation_name = {literal(name)}" + limit
-        return statement
+    operation, parent = "operation_name", "reference_parent_span_id"
+
+    def page_groups(self, predicate, limit):
+        # The search API applies the request size to the outer query.
+        return f"GROUP BY trace_id HAVING MAX(CASE WHEN {predicate} THEN 1 ELSE 0 END) = 1 LIMIT {limit}"
 
     def request(self, spec):
         statement = self.statement(spec)
-        if "trace" in spec:
-            return openobserve_query(statement, self.start, self.stop, 1_000_000, "traces")
+        if "trace" in spec or "page" in spec:
+            return openobserve_query(statement, self.start, self.stop, spec.get("limit", 1_000_000), "traces")
         return openobserve_query(statement, spec["start_s"] * NS, spec["end_s"] * NS, spec["limit"], "traces")
 
     def answer(self, spec, body):
         rows = openobserve_rows(body)
+        if "discover" in spec:
+            return [r["val"] for r in rows]
+        if "page" in spec:
+            return [(r["trace_id"], r.get("svc"), r.get("opname"), int(r["dur"]) // 1_000_000) for r in rows]
         if "trace" not in spec:
             return {row["trace_id"] for row in rows}
         return sorted((row["span_id"], row.get("reference_parent_span_id") or "", row["operation_name"],

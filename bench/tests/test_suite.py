@@ -488,6 +488,78 @@ class OracleTest(unittest.TestCase):
         self.assertAlmostEqual(reset.metricsql_rate(46_000, 60_000), 65 / 45)
         self.assertIsNone(reset.metricsql_rate(1_000, 60_000))
 
+    def test_error_ratio_uses_matching_groups_and_checks_nonfinite_values(self):
+        def series(job, code, slope):
+            labels = (("__name__", "http_requests_total"), ("code", code), ("job", job))
+            return labels, [(t * 1000, slope * t) for t in range(0, 181, 15)]
+        data = [series("api", "500", 1), series("api", "200", 3),
+                series("quiet", "500", 0), series("quiet", "200", 0), series("healthy", "200", 2)]
+        panel = dict(metrics.build_queries(data, 1, "fixture"))["error_ratio"]
+        for q in panel:
+            step = q.spec["step"]
+            times = range((1 + step) * 1000, 181_001, step * 1000)
+            want = {(("job", "api"),): [(t, 0.25) for t in times],
+                    (("job", "quiet"),): [(t, math.nan) for t in times]}
+            self.assertTrue(q.check({"matrix": want})[0])
+            want[(("job", "api"),)][0] = (times[0], math.inf)
+            self.assertFalse(q.check({"matrix": want})[0])
+        row = {"metric": {"job": "api"}, "values": [[61, "0.25"]]}
+        duplicate = json.dumps({"data": {"resultType": "matrix", "result": [row, row]}})
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            dialects.PromQL().answer(panel[0].spec, duplicate)
+        self.assertFalse(metrics._close(-math.inf, math.inf, 1e-9))
+        self.assertTrue(metrics._close(math.inf, math.inf, 1e-9))
+
+    def test_trace_page_checks_whole_roots_durations_and_distinct_ids(self):
+        spans = []
+        for i in range(24):
+            for service in ("front", "a", "b", "c", "d"):
+                root = service == "front"
+                spans.append(dict(trace=str(i), span=service, parent="" if root else "front",
+                                  service=service, name="serve" if root else "child",
+                                  start=(10 + i) * traces.NS + (0 if root else 100), end=(10 + i) * traces.NS + (100 if root else 4_000_000),
+                                  attributes={}, types={}))
+        cases = dict(traces.build_queries(spans, 5, "fixture"))
+        page = cases["search_page"][0]
+        rows = [(str(i), "front", "serve", 4) for i in range(20)]
+        self.assertTrue(page.check(rows)[0])
+        for bad in [rows[:-1], rows[1:] + [rows[1]], [("missing", *rows[0][1:]), *rows[1:]],
+                    [("0", "a", "child", 4), *rows[1:]], [("0", "front", "serve", 0), *rows[1:]]]:
+            self.assertFalse(page.check(bad)[0])
+        discover = cases["trace_discovery"][0]
+        values = ["front", "a", "b", "c", "d"]
+        self.assertTrue(discover.check(values)[0])
+        self.assertFalse(discover.check(values[:-1])[0])
+        self.assertFalse(discover.check(values + values[:1])[0])
+
+    def test_page_draws_can_use_operations_when_incomplete_traces_overlap_the_window(self):
+        ns = traces.NS
+        spans = [dict(trace=str(i), span="1", parent="", service="api", name=f"route{i % 4}",
+                      start=(i + 1) * ns, end=(i + 2) * ns) for i in range(100)]
+        spans.append(dict(trace="incomplete", span="2", parent="missing", service="other",
+                          name="child", start=ns, end=102 * ns))
+        classes = dict(traces._discovery_and_pages(spans, 2, "overlap", set(), dict(start_s=0, end_s=103)))
+        pages = classes["search_page"]
+        self.assertEqual(len(pages), 4)
+        self.assertEqual(len({q.spec.get("name") for q in pages}), 4)
+        for q in pages:
+            if name := q.spec.get("name"):
+                rows = [(s["trace"], "api", name, 1000) for s in spans if s["name"] == name]
+                self.assertTrue(q.check(rows[:20])[0])
+                self.assertFalse(q.check([("incomplete", "api", name, 1000), *rows[1:20]])[0])
+
+    def test_page_windows_skip_overlapping_ambiguous_traces(self):
+        ns = traces.NS
+        bounds = {str(i): (i * 5 * ns, (i * 5 + 1) * ns) for i in range(55)}
+        bounds["ambiguous"] = (123 * ns, 133 * ns)
+        regions = list(traces._clean_windows(bounds, {"ambiguous"}))
+        self.assertEqual(len(regions), 2)
+        self.assertTrue(all(hi <= 123 or lo > 133 for lo, hi, _ in regions))
+        for lo, hi, ids in traces._clean_windows(bounds, {"ambiguous"}, page=True):
+            self.assertGreater(len(ids), traces.PAGE_SIZE)
+            self.assertEqual(ids, {tid for tid, (start, end) in bounds.items() if lo * ns <= start < hi * ns})
+            self.assertNotIn("ambiguous", ids)
+
     def test_bucket_quantile_interpolates_inside_the_bucket(self):
         buckets = [(0.1, 10.0), (0.5, 30.0), (1.0, 40.0), (math.inf, 40.0)]
         self.assertAlmostEqual(metrics.bucket_quantile(0.5, buckets), 0.1 + 0.4 * (20 - 10) / 20)

@@ -223,18 +223,38 @@ class Run:
                 else:
                     self.engine.request(*requests[0])  # prime the running process before the measured draws
         for temperature, batch in batches:
-            total, oks, detail = {}, [], ""
+            total, oks, first_failure, detail = {}, [], None, ""
             for query in batch:
                 args = requests[queries.index(query)]
-                metrics, status, body = self.measure(lambda: self.engine.request(*args), temperature == "cold")
+                received = 0
+
+                def send(*parts):
+                    nonlocal received
+                    status, body, took = self.engine.request(*parts)
+                    received += len(body)
+                    return status, body, took
+
+                def ask():
+                    if hasattr(dialect, "execute"):
+                        return dialect.execute(send, query.spec, args)
+                    return send(*args)
+
+                metrics, status, body = self.measure(ask, temperature == "cold")
                 if status == 200:
-                    ok, detail, count = query.check(dialect.answer(query.spec, body))
+                    try:
+                        answer = dialect.answer(query.spec, body)
+                    except (KeyError, TypeError, ValueError) as error:
+                        ok, detail, count = False, f"invalid query response: {error}", 0
+                    else:
+                        ok, detail, count = query.check(answer)
                 else:
                     ok, detail, count = False, f"status {status}: {body[:200]!r}", 0
+                if not ok and first_failure is None:
+                    first_failure = detail
                 oks.append(ok)
-                metrics.update(response_bytes=len(body), rows=count, queries=1)
+                metrics.update(response_bytes=received, rows=count, queries=1)
                 for key, value in metrics.items():  # sums over the batch; the peak is a maximum
                     total[key] = max(total.get(key, 0), value) if key == "peak_rss_bytes" else total.get(key, 0) + value
             if batch:
                 self.phase(f"query.{name}.{temperature}", total,
-                           [{"name": "answer", "ok": all(oks), "detail": f"{sum(oks)} of {len(oks)} correct; {detail}"}])
+                           [{"name": "answer", "ok": all(oks), "detail": f"{sum(oks)} of {len(oks)} correct; {first_failure or detail}"}])
