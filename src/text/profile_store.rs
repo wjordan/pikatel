@@ -723,11 +723,11 @@ fn open_store(loc: &str) -> Result<std::sync::Arc<dyn ObjectStore>, String> {
         ks.iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())).unwrap_or_else(|| def.to_string())
     };
     Ok(S3Bucket::new(S3Config {
-        endpoint: env(&["TSDB_S3_ENDPOINT", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"], "http://localhost:9000"),
-        region: env(&["TSDB_S3_REGION", "AWS_REGION"], "us-east-1"),
+        endpoint: env(&["PIKA_S3_ENDPOINT", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"], "http://localhost:9000"),
+        region: env(&["PIKA_S3_REGION", "AWS_REGION"], "us-east-1"),
         bucket: bucket.trim_end_matches('/').to_string(),
-        access_key: env(&["TSDB_S3_ACCESS_KEY", "AWS_ACCESS_KEY_ID"], "minioadmin"),
-        secret_key: env(&["TSDB_S3_SECRET_KEY", "AWS_SECRET_ACCESS_KEY"], "minioadmin"),
+        access_key: env(&["PIKA_S3_ACCESS_KEY", "AWS_ACCESS_KEY_ID"], "minioadmin"),
+        secret_key: env(&["PIKA_S3_SECRET_KEY", "AWS_SECRET_ACCESS_KEY"], "minioadmin"),
     })
     .map_err(|e| e.to_string())?)
 }

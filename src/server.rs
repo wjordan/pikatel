@@ -177,9 +177,9 @@ fn handle_request(db: &Arc<UnifiedDb>, stream: &mut TcpStream, token: Option<&st
     let (mut content_type, mut content_encoding) = (String::new(), String::new());
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("x-tsdb-forwarded") { forwarded = v.trim() == "1"; }
-            if k.trim().eq_ignore_ascii_case("x-tsdb-target") { target = v.trim().to_string(); }
-            if k.trim().eq_ignore_ascii_case("x-tsdb-source") { source = v.trim().to_string(); }
+            if k.trim().eq_ignore_ascii_case("x-pika-forwarded") { forwarded = v.trim() == "1"; }
+            if k.trim().eq_ignore_ascii_case("x-pika-target") { target = v.trim().to_string(); }
+            if k.trim().eq_ignore_ascii_case("x-pika-source") { source = v.trim().to_string(); }
             if k.trim().eq_ignore_ascii_case("transfer-encoding") {
                 return close(write_json_response(stream, 400, "{\"error\":\"transfer encoding is not supported; send Content-Length\"}"));
             }
@@ -1962,7 +1962,7 @@ mod tests {
 
     #[test]
     fn oversized_body_is_rejected_before_reading_payload() {
-        let dir = std::env::temp_dir().join(format!("tsdb-body-limit-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pikatel-body-limit-{}", std::process::id()));
         let db = Arc::new(UnifiedDb::new(MemBucket::new(), &dir, "limit", 1 << 20).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1981,7 +1981,7 @@ mod tests {
 
     #[test]
     fn http11_connections_persist_and_serve_pipelined_requests() {
-        let dir = std::env::temp_dir().join(format!("tsdb-keepalive-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pikatel-keepalive-{}", std::process::id()));
         let db = Arc::new(UnifiedDb::new(MemBucket::new(), &dir, "ka", 1 << 20).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2006,7 +2006,7 @@ mod tests {
     #[test]
     fn bearer_auth_guards_routes_and_leaves_health_public() {
         let bucket = crate::storage::MemBucket::new();
-        let dir = std::env::temp_dir().join(format!("tsdb-auth-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pikatel-auth-{}", std::process::id()));
         let db = Arc::new(UnifiedDb::new(bucket, &dir, "auth", 1 << 20).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();

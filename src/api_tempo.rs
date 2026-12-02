@@ -1136,7 +1136,7 @@ mod tests {
 
     #[test]
     fn events_and_links_survive_wal_compaction_and_tempo_responses() {
-        let dir = std::env::temp_dir().join(format!("tsdb_trace_details_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pikatel_trace_details_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let bucket = MemBucket::new();
         let open = || UnifiedDb::new_with_wal(bucket.clone(), dir.join("vectors"), dir.join("wal"), "w", 1 << 20).unwrap();

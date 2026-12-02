@@ -4,8 +4,8 @@ TSM2 is the metrics format for objects and metrics WAL records. It combines a se
 
 ```sh
 # optional controls for grouping and cached hints
-pikatel serve /tmp/tsdb --metrics-cache-series=4096
-pikatel serve /tmp/tsdb --metrics-no-histogram-groups --metrics-cache-series=0
+pikatel serve /tmp/pikatel --metrics-cache-series=4096
+pikatel serve /tmp/pikatel --metrics-no-histogram-groups --metrics-cache-series=0
 ```
 
 The flags apply to commands that open the configured database. Library callers use `MetricsWriteOptions` and `MetricsStore::set_write_options`.

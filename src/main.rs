@@ -186,12 +186,12 @@ const STORAGE_HELP: &str = "\
 Storage:
   -d, --dir <path>              Local data directory [default: /tmp/pikatel-data]
       --bucket-dir <path>       Local bucket path, ignored with S3 [default: <dir>/bucket]
-      --owner <id>              Writer ownership ID [env: TSDB_OWNER, default: owner-1]
-      --s3-bucket <bucket>      S3 bucket or bucket/prefix [env: TSDB_S3_BUCKET]
-      --s3-region <region>      S3 region [env: TSDB_S3_REGION, AWS_REGION, default: us-east-1]
-      --s3-endpoint <url>       Custom S3 endpoint [env: TSDB_S3_ENDPOINT, AWS_ENDPOINT_URL_S3]
-      --s3-access-key <key>     S3 access key [env: TSDB_S3_ACCESS_KEY, AWS_ACCESS_KEY_ID]
-      --s3-secret-key <key>     S3 secret key [env: TSDB_S3_SECRET_KEY, AWS_SECRET_ACCESS_KEY]";
+      --owner <id>              Writer ownership ID [env: PIKA_OWNER, default: owner-1]
+      --s3-bucket <bucket>      S3 bucket or bucket/prefix [env: PIKA_S3_BUCKET]
+      --s3-region <region>      S3 region [env: PIKA_S3_REGION, AWS_REGION, default: us-east-1]
+      --s3-endpoint <url>       Custom S3 endpoint [env: PIKA_S3_ENDPOINT, AWS_ENDPOINT_URL_S3]
+      --s3-access-key <key>     S3 access key [env: PIKA_S3_ACCESS_KEY, AWS_ACCESS_KEY_ID]
+      --s3-secret-key <key>     S3 secret key [env: PIKA_S3_SECRET_KEY, AWS_SECRET_ACCESS_KEY]";
 
 const TUNING_HELP: &str = "\
 Resource Budgets:
@@ -380,11 +380,11 @@ fn s3_config(opts: &mut Opts<'_>, env: impl Fn(&str) -> Option<String>) -> Resul
         Ok(opts.val(&[flag])?.filter(|s| !s.is_empty())
             .or_else(|| vars.iter().find_map(|k| env(k).filter(|s| !s.is_empty()))))
     };
-    let bucket = pick("--s3-bucket", &["TSDB_S3_BUCKET"])?;
-    let region = pick("--s3-region", &["TSDB_S3_REGION", "AWS_REGION"])?;
-    let endpoint = pick("--s3-endpoint", &["TSDB_S3_ENDPOINT", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"])?;
-    let access_key = pick("--s3-access-key", &["TSDB_S3_ACCESS_KEY", "AWS_ACCESS_KEY_ID"])?;
-    let secret_key = pick("--s3-secret-key", &["TSDB_S3_SECRET_KEY", "AWS_SECRET_ACCESS_KEY"])?;
+    let bucket = pick("--s3-bucket", &["PIKA_S3_BUCKET"])?;
+    let region = pick("--s3-region", &["PIKA_S3_REGION", "AWS_REGION"])?;
+    let endpoint = pick("--s3-endpoint", &["PIKA_S3_ENDPOINT", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"])?;
+    let access_key = pick("--s3-access-key", &["PIKA_S3_ACCESS_KEY", "AWS_ACCESS_KEY_ID"])?;
+    let secret_key = pick("--s3-secret-key", &["PIKA_S3_SECRET_KEY", "AWS_SECRET_ACCESS_KEY"])?;
     let Some(bucket) = bucket else { return Ok(None) };
     let region = region.unwrap_or_else(|| "us-east-1".into());
     let endpoint = endpoint.unwrap_or_else(|| {
@@ -510,7 +510,7 @@ impl DbOpts {
         };
         self.cfg.owner = owner_override
             .or(self.owner)
-            .or_else(|| std::env::var("TSDB_OWNER").ok())
+            .or_else(|| std::env::var("PIKA_OWNER").ok())
             .unwrap_or_else(|| "owner-1".into());
         self.cfg.read_peers = read_peers;
         self.cfg.retire_delay = self.retire_delay.unwrap_or(default_retire_delay);

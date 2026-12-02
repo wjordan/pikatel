@@ -995,7 +995,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let seq = std::time::SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("tsdb-diskcache-{tag}-{}-{seq}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pikatel-diskcache-{tag}-{}-{seq}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
     }

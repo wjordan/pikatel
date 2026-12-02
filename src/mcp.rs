@@ -110,7 +110,7 @@ mod tests {
     #[test]
     #[cfg(feature = "sql-datafusion")]
     fn planted_error_is_discoverable_through_mcp() {
-        let dir = std::env::temp_dir().join(format!("tsdb-mcp-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pikatel-mcp-{}", std::process::id()));
         let db = UnifiedDb::new(crate::storage::MemBucket::new(), &dir, "mcp", 1 << 20).unwrap();
         db.ingest_ndjson("t", b"{\"message\":\"payment timeout incident42\",\"service\":\"checkout\"}\n").unwrap();
         let call = |body: &str| route(&db, "POST", "t", body.as_bytes());

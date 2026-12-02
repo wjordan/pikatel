@@ -330,7 +330,7 @@ mod tests {
     }
 
     fn db(name: &str) -> (UnifiedDb, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("tsdb_ingest_pb_{name}_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pikatel_ingest_pb_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         (UnifiedDb::new(MemBucket::new(), &dir, "w", 8 << 20).unwrap(), dir)
     }

@@ -102,7 +102,7 @@ pikatel profile show|train|set <hash> [dir] [--tenant=default] [--s3-bucket=...]
 `inspect --term` shows which blocks the embedded word index selects and how many
 rows share the word's fingerprint. It also reports when an object has no word index.
 
-With `--s3-bucket`, pikatel uses the AWS S3 endpoint for `--s3-region`, `TSDB_S3_REGION`, or `AWS_REGION` (default `us-east-1`). Supply credentials through `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Set `--s3-endpoint` for an S3-compatible store. A bucket path such as `--s3-bucket=telemetry/prod` confines all object keys and listings to `prod/`.
+With `--s3-bucket`, pikatel uses the AWS S3 endpoint for `--s3-region`, `PIKA_S3_REGION`, or `AWS_REGION` (default `us-east-1`). Supply credentials through `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Set `--s3-endpoint` for an S3-compatible store. A bucket path such as `--s3-bucket=telemetry/prod` confines all object keys and listings to `prod/`.
 
 SQL is an opt-in DataFusion addon (`cargo build --release --features sql-datafusion`, Rust 1.94+). Core protocols (HTTP, SigV4, protobuf, snappy, regex) stay in-tree so the default stripped binary stays at 8.2 MiB.
 

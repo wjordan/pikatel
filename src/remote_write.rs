@@ -681,7 +681,7 @@ pub fn write_http(w: &mut impl Write, r: &RwResp, keep: bool) -> Result<(), Stri
          X-Prometheus-Remote-Write-Samples-Written: {}\r\n\
          X-Prometheus-Remote-Write-Histograms-Written: 0\r\n\
          X-Prometheus-Remote-Write-Exemplars-Written: 0\r\n\
-         X-Tsdb-Dropped-Histograms: {}\r\nX-Tsdb-Dropped-Exemplars: {}\r\n{}{}\r\n",
+         X-Pika-Dropped-Histograms: {}\r\nX-Pika-Dropped-Exemplars: {}\r\n{}{}\r\n",
         r.status,
         r.body.len(),
         r.samples,
@@ -964,7 +964,7 @@ mod tests {
         h.join().unwrap().unwrap();
         assert!(resp.starts_with("HTTP/1.1 204"), "{resp}");
         assert!(resp.contains("X-Prometheus-Remote-Write-Samples-Written: 3\r\n"), "{resp}");
-        assert!(resp.contains("X-Tsdb-Dropped-Histograms: 1\r\n"), "{resp}");
+        assert!(resp.contains("X-Pika-Dropped-Histograms: 1\r\n"), "{resp}");
 
         let q = crate::server::dispatch(&db, "GET", "/api/v1/query", "query=rw_up&time=1700000020", "default", "", b"");
         let out = String::from_utf8_lossy(&q.body);

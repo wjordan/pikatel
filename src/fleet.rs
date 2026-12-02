@@ -456,8 +456,8 @@ impl Fleet {
             &[
                 ("Authorization", &auth),
                 ("X-Scope-OrgID", &tenant.id),
-                ("X-Tsdb-Forwarded", "1"),
-                ("X-Tsdb-Target", &member.id),
+                ("X-Pika-Forwarded", "1"),
+                ("X-Pika-Target", &member.id),
                 ("Content-Type", content_type),
                 ("Content-Encoding", encoding),
             ],
@@ -794,7 +794,7 @@ impl Fleet {
                 &[
                     ("Authorization", &auth),
                     ("X-Scope-OrgID", &tenant.id),
-                    ("X-Tsdb-Target", &member.id),
+                    ("X-Pika-Target", &member.id),
                 ],
                 &body,
                 self.max_snapshot_bytes + (1 << 20),

@@ -1258,7 +1258,7 @@ mod tests {
 
     #[test]
     fn metrics_wal_replays_mixed_formats_in_record_order() {
-        let dir = std::env::temp_dir().join(format!("tsdb-mixed-metrics-wal-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pikatel-mixed-metrics-wal-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let bucket = MemBucket::new();
         let batch = |samples| vec![SeriesData { labels: vec![("__name__".into(), "metric".into())], samples }];
@@ -1283,7 +1283,7 @@ mod tests {
 
     #[test]
     fn invalid_metrics_wal_payload_fails_recovery_instead_of_dropping_samples() {
-        let dir = std::env::temp_dir().join(format!("tsdb-invalid-metrics-wal-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pikatel-invalid-metrics-wal-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let bucket = MemBucket::new();
         {

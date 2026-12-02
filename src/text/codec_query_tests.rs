@@ -330,7 +330,7 @@ use super::super::*;
         let raw = encode_raw_object(&mut raw_rows, &mut BlockEncoder::new(1), true, true).unwrap().unwrap().data;
         let (compressed, ..) = encode_tslog_object(&mut streams, "", true, RowOrder::Time, 1).unwrap();
         let objects: Vec<_> = [raw, compressed].into_iter().enumerate().map(|(i, data)| {
-            let path = std::env::temp_dir().join(format!("tsdb-ranking-{}-{i}.tslog", std::process::id()));
+            let path = std::env::temp_dir().join(format!("pikatel-ranking-{}-{i}.tslog", std::process::id()));
             fs::write(&path, &data).unwrap();
             ObjMeta { path, key: String::new(), size: data.len() as u64 }
         }).collect();

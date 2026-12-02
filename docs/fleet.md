@@ -61,7 +61,7 @@ The service authenticates its caller, then sends its own bearer credential and t
 
 The default accepts the same placement and concurrency fields as a named tenant. Its concurrency limits apply across the pool. You can omit `tenants` when every tenant uses the default. New IDs must be 1–128 ASCII letters, digits, hyphens, or underscores.
 
-A gateway selects a writer by hashing `X-Tsdb-Source`, or by round robin when the header is absent. Use a stable source ID to preserve locality. Omit it to distribute a hot source across the pool. Tenant placement is explicit: small tenants can share a writer pool; large tenants can have separate pools. Gateways can be replicated behind one application endpoint.
+A gateway selects a writer by hashing `X-Pika-Source`, or by round robin when the header is absent. Use a stable source ID to preserve locality. Omit it to distribute a hot source across the pool. Tenant placement is explicit: small tenants can share a writer pool; large tenants can have separate pools. Gateways can be replicated behind one application endpoint.
 
 Set `--listen=127.0.0.1` to bind only loopback behind a local proxy. The server accepts HTTP. Use a TLS reverse proxy for public access; member URLs support HTTP and HTTPS. Fleet membership and credentials are loaded at startup.
 
@@ -132,7 +132,7 @@ The top-level JSON settings start at the global `query_concurrency` row. `ingest
 
 Overload rejects requests before ownership is accepted, generally with 503. Snapshot overflow fails the query with an instruction to narrow it. Choose flush thresholds below head budgets, and enough space for a new head while an older one uploads. Size the WAL budget for encoded intake over the checkpoint interval. Reduce `--flush-ms` or raise `--wal-max-bytes` if backlog fills despite successful size-triggered uploads. A stalled object store eventually fills the admitted-head or WAL budget and applies backpressure.
 
-`GET /_fleet/v1/stats` requires the peer credential, `X-Scope-OrgID`, and `X-Tsdb-Target`. It reports retained ingest/WAL bytes and logical GET, ranged GET, PUT, LIST, DELETE, HEAD, and transfer-byte counters. These counters include failed calls; S3 retries and LIST pagination may add physical requests.
+`GET /_fleet/v1/stats` requires the peer credential, `X-Scope-OrgID`, and `X-Pika-Target`. It reports retained ingest/WAL bytes and logical GET, ranged GET, PUT, LIST, DELETE, HEAD, and transfer-byte counters. These counters include failed calls; S3 retries and LIST pagination may add physical requests.
 
 ## membership changes
 
