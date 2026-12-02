@@ -507,8 +507,7 @@ impl LogExpr {
                 Stage::ContainsAny(false, terms) => Some(terms.clone()),
                 _ => None,
             }).unwrap_or_default(),
-            // A field parsed from a JSON line leaves a plain value standing in it; `| logfmt`
-            // can unescape one into text the line does not hold.
+            // JSON-derived fields can be narrowed by their spelling. Logfmt has its own parser.
             field_literals: self.stages.iter().filter_map(|s| match s {
                 Stage::Filter(name, LabelCmp::Str(m)) if m.op == MatchOp::Eq && crate::logs::derivable_literal(&m.value) =>
                     Some((name.clone(), m.value.clone())),
@@ -1327,7 +1326,9 @@ fn select_logs(cx: &Ctx, le: &LogExpr, start: i64, end: i64, limit: usize, backw
     let mut stream = |labels: &Labels| le.matchers.iter().all(|m| m.matches(labels));
     let mut keep = |labels: &Labels, e: &LogEntry| le.run(labels, e).is_some();
     let field = |key: &str| le.stages.iter().any(|s| matches!(s, Stage::Filter(name, _) if matches_field_name(key, name)));
-    let field_only = !le.stages.is_empty() && le.stages.iter().all(|s| matches!(s, Stage::Filter(..)));
+    // Literal equality already selected candidates. Projecting whole blocks again also
+    // loses ambiguous escaped keys that the candidate scan left to the row parser.
+    let field_only = q.field_literals.is_empty() && !le.stages.is_empty() && le.stages.iter().all(|s| matches!(s, Stage::Filter(..)));
     let (labels, rows, stats) = cx.db.logs.query_ordered_where(cx.tenant, &q, dir, limit, field_only.then_some(&field), &mut stream, le.stages.is_empty(), &mut keep)?;
     cx.add_scan(stats);
     // Without reshaping stages a stream's rows share its output labels, found once.
@@ -1689,6 +1690,36 @@ mod tests {
             let got: Vec<_> = result(&v, "streams").iter().flat_map(values).map(|(_, line)| line).collect();
             assert_eq!(got, [expected]);
         }
+    }
+
+    #[test]
+    fn json_equality_uses_decoded_values_in_buffered_raw_and_compacted_rows() {
+        let db = db("escaped_equality");
+        let lines = [
+            r#"{"actor":{"login":"a\u0062c"},"env":"prod"}"#,
+            r#"{"actor":{"login":"abc"},"env":"test"}"#,
+            r#"{"actor":{"login":"other"},"note":"abc","env":"prod"}"#,
+        ];
+        push_lines(&db, r#"{"app":"lookup"}"#, &lines);
+        let escaped_key = r#"{"a\u0063tor":{"login":"ab\u0063"},"env":"prod"}"#;
+        push_lines(&db, r#"{"app":"ambiguous"}"#, &[escaped_key]);
+        let check = || {
+            for parser in ["", "| json"] {
+                let query = format!(r#"{{app="lookup"}} {parser} | actor_login="abc" | env="prod""#);
+                let (status, v) = get(&db, "/loki/api/v1/query_range", &[("query", &query), ("start", S), ("end", E)]);
+                assert_eq!(status, 200);
+                let got: Vec<_> = result(&v, "streams").iter().flat_map(values).map(|(_, line)| line).collect();
+                assert_eq!(got, [lines[0]], "{query}");
+                let query = format!(r#"{{app="ambiguous"}} {parser} | actor_login="abc""#);
+                let (_, v) = get(&db, "/loki/api/v1/query_range", &[("query", &query), ("start", S), ("end", E)]);
+                assert_eq!(result(&v, "streams").iter().flat_map(values).map(|(_, l)| l).collect::<Vec<_>>(), [escaped_key]);
+            }
+        };
+        check();
+        db.logs.flush("default").unwrap();
+        check();
+        db.logs.maintain("default", T0 + 2 * 86400 * NS).unwrap();
+        check();
     }
 
     #[test]

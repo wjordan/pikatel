@@ -627,6 +627,14 @@ impl DiskCache {
 }
 
 impl ObjectStore for DiskCache {
+    fn range_read_unit(&self, key: &str, max_len: u64) -> u64 {
+        if max_len <= MAX_RANGE_BLOCKS * self.block_size && fill_allowed() && immutable_object_key(key) {
+            self.block_size
+        } else {
+            self.inner.range_read_unit(key, max_len)
+        }
+    }
+
     fn stats(&self) -> StoreStats {
         self.inner.stats()
     }

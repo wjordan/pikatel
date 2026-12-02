@@ -58,6 +58,8 @@ pub struct ObjectInfo {
 pub trait ObjectStore: Send + Sync {
     fn stats(&self) -> StoreStats { StoreStats::default() }
     fn disk_cache_stats(&self) -> Option<crate::disk_cache::DiskCacheStats> { None }
+    /// Aligned bytes fetched together for a range miss on this object.
+    fn range_read_unit(&self, _key: &str, _max_len: u64) -> u64 { 1 }
     fn get(&self, key: &str) -> Result<Vec<u8>, StoreError>;
     fn get_range(&self, key: &str, off: u64, len: u64) -> Result<Vec<u8>, StoreError>;
     fn put(&self, key: &str, data: &[u8]) -> Result<(), StoreError>;
@@ -135,6 +137,7 @@ impl ObjectStore for MeteredStore {
         StoreStats { get: n[0], range_get: n[1], put: n[2], list: n[3], delete: n[4], head: n[5], put_bytes: n[6], get_bytes: n[7] }
     }
     fn disk_cache_stats(&self) -> Option<crate::disk_cache::DiskCacheStats> { self.inner.disk_cache_stats() }
+    fn range_read_unit(&self, key: &str, max_len: u64) -> u64 { self.inner.range_read_unit(key, max_len) }
     fn get(&self, k: &str) -> Result<Vec<u8>, StoreError> { self.read(0, self.inner.get(k)) }
     fn get_range(&self, k: &str, o: u64, n: u64) -> Result<Vec<u8>, StoreError> { self.read(1, self.inner.get_range(k, o, n)) }
     fn put(&self, k: &str, v: &[u8]) -> Result<(), StoreError> { self.add(2, 1); self.add(6, v.len() as u64); self.inner.put(k,v) }

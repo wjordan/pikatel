@@ -87,6 +87,7 @@ impl<'a> TslogObject<'a> {
                 max_t,
                 count,
                 unique: false,
+                plain_field_paths: false,
                 hot: 0,
                 ts_range: (0, 0),
                 col_ranges: HashMap::new(),
@@ -127,6 +128,7 @@ impl<'a> TslogObject<'a> {
             for b in 0..n_entries {
                 let flags = read_uvarint(&idx_raw, &mut pos)?;
                 entries[b].unique = (flags & 1) != 0;
+                entries[b].plain_field_paths = (flags & 2) != 0;
                 for c in 0..n_cols {
                     let tok = read_uvarint(&idx_raw, &mut pos)?;
                     let idx = b * n_cols + c;

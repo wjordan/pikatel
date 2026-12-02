@@ -844,13 +844,7 @@ pub fn append_bloom_section(
 
     for (i, row) in at.iter().enumerate() {
         let e = &entries[i];
-        let mut flags = 0u64;
-        if e.unique {
-            flags |= 1;
-        }
-
-
-
+        let flags = u64::from(e.unique) | (u64::from(e.plain_field_paths) << 1);
         append_uvarint(&mut dir, flags);
         for bb in row {
             if let Some(bb) = bb {
@@ -987,6 +981,8 @@ pub struct EncodedBlock {
     pub max_t: i64,
     pub count: usize,
     pub unique: bool,
+    pub plain_field_paths: bool,
+    pub fields_stored: bool,
     pub ts: Vec<u8>,
     pub cols: Vec<EncodedCol>,
     pub blooms: Vec<BlockBloom>,
@@ -1001,6 +997,7 @@ pub struct BuiltStreamEntry {
     pub max_t: i64,
     pub count: usize,
     pub unique: bool,
+    pub plain_field_paths: bool,
     pub ts_off: usize,
     pub ts_len: usize,
     pub col_ranges: BTreeMap<String, (usize, usize, u8)>, // name -> (off, len, mode)
@@ -1166,7 +1163,7 @@ pub struct ObjectAssembler<W: Write> {
     /// The lines' zform file: its data region in a spool at (offset, length), and its index.
     lines: Option<(super::spool::Spool, u64, u64, Vec<u8>)>,
     field_names: Option<Vec<String>>,
-    pub(super) fields_stored: bool,
+    fields_stored: bool,
 }
 
 impl<W: Write> ObjectAssembler<W> {
@@ -1181,7 +1178,7 @@ impl<W: Write> ObjectAssembler<W> {
             terms: None,
             lines: None,
             field_names: None,
-            fields_stored: false,
+            fields_stored: true,
         }
     }
 
@@ -1215,6 +1212,7 @@ impl<W: Write> ObjectAssembler<W> {
     }
 
     pub fn add_block(&mut self, blk: EncodedBlock) -> Result<(), String> {
+        self.fields_stored &= blk.fields_stored;
         let base = self.written;
         let out = &mut self.buf;
         let block_off = base + out.len();
@@ -1245,6 +1243,7 @@ impl<W: Write> ObjectAssembler<W> {
             max_t: blk.max_t,
             count: blk.count,
             unique: blk.unique,
+            plain_field_paths: blk.plain_field_paths,
             ts_off,
             ts_len,
             col_ranges,
@@ -1433,6 +1432,17 @@ pub fn encode_raw_block<S: std::hash::BuildHasher>(
         zenc, no_text_blooms, word_bloom, routing_hashes)
 }
 
+/// Only root JSON objects can contribute derived fields. Most lines can decide this by
+/// their first byte. The slow case follows the row parser's Unicode whitespace rules.
+pub(super) fn stored_only(messages: &[&[u8]]) -> bool {
+    messages.iter().all(|m| match m.first() {
+        None => true,
+        Some(b'{') => false,
+        Some(c) if c.is_ascii_graphic() => true,
+        _ => std::str::from_utf8(m).is_ok_and(|s| !s.trim_start().starts_with('{')),
+    })
+}
+
 /// Borrows resident rows directly, avoiding a serialize-to-spool and reload pass.
 pub fn encode_raw_block_slices<S: std::hash::BuildHasher>(
     labels: &[(String, String)], ts: &[i64], names: &[String], msg_slices: &[&[u8]],
@@ -1518,6 +1528,8 @@ pub fn encode_raw_block_slices<S: std::hash::BuildHasher>(
         max_t: ts[n - 1],
         count: n,
         unique,
+        plain_field_paths: false,
+        fields_stored: stored_only(msg_slices),
         ts: ts_bytes,
         cols,
         blooms,

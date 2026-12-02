@@ -99,6 +99,7 @@ pub struct StreamEntry {
     pub max_t: i64,
     pub count: usize,
     pub(super) unique: bool,
+    pub(super) plain_field_paths: bool,
     pub(super) hot: usize,
     pub ts_range: (usize, usize),
     pub col_ranges: HashMap<String, ColRange>,
