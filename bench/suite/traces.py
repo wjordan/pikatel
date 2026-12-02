@@ -1,11 +1,12 @@
 """Traces workload: OTLP in, trace lookups and searches out."""
 import json
 import random
-from collections import defaultdict
+from collections import defaultdict, deque
 
 from . import corpus, dialects, wire
 from .workload import Query, Run, draws
 
+PAGE_SIZE = 20
 VERIFY_TRACES = 20
 REQUEST_BYTES = 4 << 20
 REQUEST_SPANS = 2000
@@ -52,12 +53,132 @@ def _batches(line):
     return out
 
 
+def _clean_windows(bounds, invalid, page=False):
+    """Time windows between ambiguous traces. Cut only in gaps between whole traces."""
+    components = []
+    for trace, (start, end) in sorted(bounds.items(), key=lambda item: item[1]):
+        lo, hi = start // NS, end // NS + 1
+        if components and lo <= components[-1][1]:
+            components[-1][1] = max(hi, components[-1][1])
+            components[-1][2].add(trace)
+        else:
+            components.append([lo, hi, {trace}])
+    run, members = deque(), set()
+    for component in components:
+        lo, hi, ids = component
+        if ids & invalid:
+            if run and not page:
+                yield run[0][0], run[-1][1], members
+            run.clear()
+            members = set()
+            continue
+        run.append(component)
+        members.update(ids)
+        if page and len(members) > PAGE_SIZE:
+            while len(members) - len(run[0][2]) > PAGE_SIZE:
+                members.difference_update(run.popleft()[2])
+            yield run[0][0], hi, members.copy()
+    if run and not page:
+        yield run[0][0], run[-1][1], members
+
+
+def _discovery_and_pages(spans, seed, corpus_id, ambiguous, whole):
+    rng = random.Random(f"{seed}:{corpus_id}:trace_browsing")
+    by_trace, by_service = defaultdict(list), defaultdict(set)
+    for s in spans:
+        by_trace[s["trace"]].append(s)
+        by_service[s["service"]].add(s["trace"])
+    bounds, summaries = {}, {}
+    for tid, rows in by_trace.items():
+        start, end = min(s["start"] for s in rows), max(s["end"] for s in rows)
+        bounds[tid] = start, end
+        roots = [s for s in rows if not s["parent"].strip("0")]
+        if len(roots) == 1 and tid not in ambiguous:
+            root = roots[0]
+            summaries[tid] = (root["service"], root["name"], (end - start) // 1_000_000)
+    invalid = by_trace.keys() - summaries.keys()
+    lo, hi = whole["start_s"], whole["end_s"]
+    choices = [(dict(start_s=lo, end_s=hi, service=svc), ids) for svc, ids in sorted(by_service.items())
+               if len(ids) > PAGE_SIZE and not (ids & invalid)]
+    rng.shuffle(choices)
+    used = set()
+    for sliding in (False, True):
+        if len(choices) >= 4:
+            break
+        windows = [(a, b, ids) for a, b, ids in _clean_windows(bounds, invalid, page=sliding)
+                   if len(ids) > PAGE_SIZE and (a, b) not in used]
+        rng.shuffle(windows)
+        choices.extend((dict(start_s=a, end_s=b), ids) for a, b, ids in windows)
+        used.update((a, b) for a, b, _ in windows)
+
+    if len(choices) < 4:
+        # An incomplete trace can overlap every time window in a busy slice.
+        operations = defaultdict(set)
+        for s in spans:
+            operations[s["service"], s["name"]].add(s["trace"])
+        filters = [(dict(start_s=lo, end_s=hi, service=svc, name=name), ids)
+                   for (svc, name), ids in sorted(operations.items())
+                   if PAGE_SIZE < len(ids) < len(by_service[svc]) and not (ids & invalid)]
+        rng.shuffle(filters)
+        choices.extend(filters)
+
+    def page(spec, ids):
+        def check(rows):
+            unique = {tid for tid, *_ in rows}
+            if len(rows) != PAGE_SIZE or len(unique) != PAGE_SIZE:
+                return False, f"{len(rows)} hits, {len(unique)} distinct, expected {PAGE_SIZE}", len(rows)
+            for tid, service, name, duration in rows:
+                if tid not in ids:
+                    return False, f"trace {tid} does not match the page filter", len(rows)
+                if (service, name, duration) != summaries[tid]:
+                    return False, f"{tid}: got {(service, name, duration)}, expected {summaries[tid]}", len(rows)
+            return True, f"{PAGE_SIZE} matching trace summaries", len(rows)
+        return Query(dict(spec, page=True, limit=PAGE_SIZE), check)
+
+    classes = []
+    if len(choices) >= 4:
+        classes.append(("search_page", [page(spec, ids) for spec, ids in choices[:4]]))
+
+    # Conflicting versions of a span ID can carry different resource and operation names.
+    if ambiguous:
+        windows = _clean_windows(bounds, ambiguous)
+        best = max(windows, key=lambda w: sum(len(by_trace[t]) for t in w[2]), default=None)
+        if best is None:
+            return classes
+        lo, hi, ids = best
+        spans = [s for s in spans if s["trace"] in ids]
+
+    def discovery(field, a, b, service=None):
+        values = {s[field] for s in spans if a * NS <= s["start"] < b * NS and (service is None or s["service"] == service)}
+        spec = dict(start_s=a, end_s=b, discover=field, limit=10_000)
+        if service is not None:
+            spec["service"] = service
+        def check(rows):
+            ok = len(rows) == len(values) and set(rows) == values
+            return ok, f"{len(rows)} values, expected {len(values)}; {len(values.difference(rows))} missing", len(rows)
+        return Query(spec, check)
+
+    # Browse services, all operations, then drill into one service and a shorter incident window.
+    services = sorted({s["service"] for s in spans}, key=lambda svc: (-len(by_service[svc]), svc))[:8]
+    service, other = rng.choice(services), rng.choice(services)
+    times = sorted(s["start"] // NS for s in spans if s["service"] == other)
+    a, b = times[len(times) // 4], times[3 * len(times) // 4] + 1
+    discover = [discovery("service", lo, hi), discovery("name", lo, hi),
+                discovery("name", lo, hi, service), discovery("name", a, b, other)]
+    if max(len({s[field] for s in spans}) for field in ("name", "service")) <= 10_000:
+        classes.append(("trace_discovery", discover))
+    return classes
+
+
 def build_queries(spans, seed, corpus_id):
     """[(class name, [Query])] with answers derived from the spans."""
     ambiguous = _ambiguous(spans)
     whole = dict(start_s=min(s["start"] for s in spans) // NS - 1, end_s=max(s["end"] for s in spans) // NS + 1,
                  limit=len({s["trace"] for s in spans}) + 1000)
+    browsing = _discovery_and_pages(spans, seed, corpus_id, ambiguous, whole)
     spans = [s for s in spans if s["trace"] not in ambiguous]
+    if not spans:
+        return browsing
     by_trace = defaultdict(list)
     for span in spans:
         by_trace[span["trace"]].append(span)
@@ -117,7 +238,7 @@ def build_queries(spans, seed, corpus_id):
     classes = [("trace_by_id", trace_by_id), ("search_attribute", service_and_name), ("search_span_attribute", span_attribute),
                ("search_duration", duration), ("search_slow_service", slow_in_service), ("miss", miss)]
     return [(name, queries) for name, queries in ((name, draws(seed, corpus_id, name, build)) for name, build in classes)
-            if queries]
+            if queries] + browsing
 
 
 def run(engine, store, manifest, seed):

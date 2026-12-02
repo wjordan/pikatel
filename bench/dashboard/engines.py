@@ -19,8 +19,8 @@ SIGNALS = ("logs", "metrics", "traces")
 # Display order only; a class not listed sorts after these.
 CLASSES = ["newest", "time_window", "term_newest", "term", "substring", "miss", "any_of", "identifier",
            "count_over_time", "filtered_count", "group_low", "group_high", "point", "range", "rate_panel",
-           "quantile_panel", "gauge_panel", "over_time", "select_regex", "alert", "trace_by_id",
-           "search_attribute", "search_span_attribute", "search_duration", "search_slow_service"]
+           "error_ratio", "quantile_panel", "gauge_panel", "over_time", "select_regex", "alert", "trace_by_id",
+           "search_attribute", "search_span_attribute", "search_duration", "search_slow_service", "search_page", "trace_discovery"]
 # Colour slots (dashboard.css --e1..--e13): each signal's engines validated as a set for colour-vision deficiency.
 SLOTS = {"pikatel": 1, "tsdb-rs": 1, "prometheus": 2, "victoriametrics": 3, "tempo": 4, "loki": 5, "victorialogs": 6,
          "greptimedb": 7, "clickhouse": 8, "openobserve": 9, "victoriatraces": 10, "quickwit": 11,

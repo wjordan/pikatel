@@ -6,7 +6,7 @@ Canonical answers
   logs rows     [(timestamp_ns, line)]
   logs counts   {(group value, bucket end in seconds): count}, zero cells left out
   metrics       {"vector": {label pairs: value}} or {"matrix": {label pairs: [(timestamp_ms, value)]}}
-  traces        sorted span tuples for a lookup; a set of trace ids for a search
+  traces        lookup spans, search IDs, page (ID, root service, root name, duration_ms) rows or discovery values
 """
 import base64
 import calendar
@@ -148,10 +148,16 @@ class PromQL:
     def answer(self, spec, body):
         data = json.loads(body)["data"]
         key = lambda metric: tuple(sorted(metric.items()))
-        if data["resultType"] == "vector":
-            return {"vector": {key(r["metric"]): float(r["value"][1]) for r in data["result"]}}
-        return {"matrix": {key(r["metric"]): [(round(float(t) * 1000), float(v)) for t, v in r["values"]]
-                           for r in data["result"]}}
+        kind, rows = data["resultType"], data["result"]
+        if kind == "vector":
+            series = {key(r["metric"]): float(r["value"][1]) for r in rows}
+        elif kind == "matrix":
+            series = {key(r["metric"]): [(round(float(t) * 1000), float(v)) for t, v in r["values"]] for r in rows}
+        else:
+            raise ValueError(f"unexpected Prometheus result type {kind}")
+        if len(series) != len(rows):
+            raise ValueError("duplicate Prometheus label set")
+        return {kind: series}
 
 
 class GreptimePromQL(PromQL):
@@ -200,7 +206,11 @@ class TraceQL:
         if "longer_ms" in spec:
             terms.append(f"duration>{spec['longer_ms']}ms")
         expr = "{" + " && ".join(terms) + "}"
-        return f"/api/search?q={quote(expr)}&start={spec['start_s']}&end={spec['end_s']}&limit={spec['limit']}"
+        params = f"start={spec['start_s']}&end={spec['end_s']}&limit={spec['limit']}"
+        if "discover" in spec:
+            field = "resource.service.name" if spec["discover"] == "service" else "name"
+            return f"/api/v2/search/tag/{field}/values?{params}" + (f"&q={quote(expr)}" if terms else "")
+        return f"/api/search?q={quote(expr)}&{params}"
 
     def answer(self, spec, body):
         from . import corpus, traces
@@ -208,4 +218,10 @@ class TraceQL:
             return sorted(traces.identity(dict(s, span=_hex(s["span"]), parent=_hex(s["parent"])))
                           for s in corpus.otlp_spans(json.loads(body)))
         # Tempo writes a search hit's trace id without its leading zeros
-        return {t["traceID"].zfill(32) for t in json.loads(body).get("traces", [])}
+        data = json.loads(body)
+        if "discover" in spec:
+            return [v["value"] for v in data.get("tagValues", [])]
+        if "page" in spec:
+            return [(t["traceID"].zfill(32), t.get("rootServiceName", ""), t.get("rootTraceName", ""), int(t.get("durationMs", 0)))
+                    for t in data.get("traces", [])]
+        return {t["traceID"].zfill(32) for t in data.get("traces", [])}

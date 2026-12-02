@@ -34,9 +34,7 @@ def _key(labels):
 
 
 def _close(got, want, tolerance):
-    if got == want or (math.isnan(got) and math.isnan(want)):
-        return True
-    return abs(got - want) <= tolerance * max(abs(got), abs(want))
+    return math.isclose(got, want, rel_tol=tolerance) or (math.isnan(got) and math.isnan(want))
 
 
 def _vector(spec, want, tolerance=0.0):
@@ -53,10 +51,17 @@ def _matrix(spec, want, tolerance=0.0):
 
     def check(answer):
         got = answer.get("matrix", {})
-        ok = got.keys() == want.keys() and all(
-            len(got[k]) == len(want[k]) and all(a[0] == b[0] and _close(a[1], b[1], tolerance) for a, b in zip(got[k], want[k]))
-            for k in want)
-        return ok, f"{len(got)} series, expected {len(want)}", sum(len(v) for v in got.values())
+        count = sum(len(points) for points in got.values())
+        if got.keys() != want.keys():
+            return False, f"series mismatch: {len(want.keys() - got.keys())} missing, {len(got.keys() - want.keys())} extra", count
+        for labels, expected in want.items():
+            points = got[labels]
+            if len(points) != len(expected):
+                return False, f"{labels}: {len(points)} points, expected {len(expected)}", count
+            for (t, v), (stamp, value) in zip(points, expected):
+                if t != stamp or not _close(v, value, tolerance):
+                    return False, f"{labels}: got {(t, v)}, expected {(stamp, value)}", count
+        return True, f"{len(got)} series", count
     return Query(spec, check)
 
 
@@ -214,6 +219,36 @@ def build_queries(series, seed, corpus_id, slack=0.0, rate_mode="promql"):
         want = over_steps(name, label, lambda s, t: rate_of(s, t, range_s * 1000), math.fsum)
         return matrix(dict(panel, expr=f"sum{by(label)} (rate({name}[{range_s}s]))"), want, SUM_TOLERANCE)
 
+    def error_ratio(r):
+        name = "http_requests_total"
+        members = by_name.get(name, [])
+        def is_error(s):
+            code = s.labels.get("code", "")
+            return len(code) == 3 and code.startswith("5") and code.isascii() and code.isdigit()
+        errors = {s for s in members if is_error(s)}
+        if not errors or len(errors) == len(members):
+            return None
+        dimensions, _ = varied(name, skip=("code",))
+        label = r.choice(dimensions or [None])
+        window, step = r.choice((120, 300)), r.choice((15, 60))
+        numerator = f'sum{by(label)} (rate({name}{{code=~"5[0-9][0-9]"}}[{window}s]))'
+        denominator = f'sum{by(label)} (rate({name}[{window}s]))'
+        want = defaultdict(list)
+        for t in range(start_ms + 1000, at_ms + 1, step * 1000):
+            failed, total = defaultdict(list), defaultdict(list)
+            for s in members:
+                value = rate_of(s, t, window * 1000)
+                if value is not None:
+                    key = group(s, label)
+                    total[key].append(value)
+                    if s in errors:
+                        failed[key].append(value)
+            for key, rates in failed.items():
+                n, d = math.fsum(rates), math.fsum(total[key])
+                want[key].append((t, n / d if d else math.inf if n else math.nan))
+        spec = dict(expr=f"{numerator} / {denominator}", start=(start_ms + 1000) / 1000, end=at_ms / 1000, step=step)
+        return matrix(spec, want, SUM_TOLERANCE)
+
     def quantile_panel(r):
         if not histograms:
             return None
@@ -285,7 +320,7 @@ def build_queries(series, seed, corpus_id, slack=0.0, rate_mode="promql"):
         return vector(dict(expr=f'{name}{{{label}="{r.choice(sorted(values[label]))}-absent"}}', time=at_ms / 1000), {})
 
     classes = [("point", point), ("range", one_series), ("rate_panel", rate_panel), ("quantile_panel", quantile_panel),
-               ("gauge_panel", gauge_panel), ("group_high", group_high), ("over_time", over_time),
+               ("error_ratio", error_ratio), ("gauge_panel", gauge_panel), ("group_high", group_high), ("over_time", over_time),
                ("select_regex", select_regex), ("alert", alert), ("miss", miss)]
     return [(name, queries) for name, queries in ((name, draws(seed, corpus_id, name, build)) for name, build in classes)
             if queries]
