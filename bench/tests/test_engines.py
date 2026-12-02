@@ -4,6 +4,7 @@ import hashlib
 import http.client
 import io
 import json
+import math
 import tarfile
 import tempfile
 import unittest
@@ -126,9 +127,70 @@ class LogsQLTest(unittest.TestCase):
 class OtherDialectsTest(unittest.TestCase):
     def test_metricsql_uses_metricsql_rate_semantics(self):
         d = dialects.MetricsQL()
-        self.assertTrue(d.metricsql_rate)
+        self.assertEqual(d.rate_mode, "metricsql")
         self.assertIn("rate", d.path(dict(expr="sum(rate(x[5m]))", time=1)))
         self.assertIn("query=up", d.path(dict(expr="up", time=1)))
+
+    def test_openobserve_range_keeps_the_requested_grid_and_discards_padding(self):
+        d = engines.OpenObservePromQL("/org")
+        spec = dict(expr="sum(x)", start=1001, end=1376, step=15)
+        url = unquote(d.path(spec))
+        self.assertIn("start=1970-01-01T00:16:41", url)
+        self.assertIn("end=1970-01-01T00:26:41", url)
+        self.assertIn("no_cache=true", url)
+        reply = {"data": {"resultType": "matrix", "result": [
+            {"metric": {}, "values": [[1376, "2"], [1391, "7"]]},
+            {"metric": {"job": "late"}, "values": [[1391, "3"]]}]}}
+        self.assertEqual(d.answer(spec, json.dumps(reply)), {"matrix": {(): [(1376000, 2.0)]}})
+
+    def test_openobserve_visibility_waits_for_the_queued_metrics_wal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = mock.Mock(workdir=Path(tmp), stream=False, signal="metrics")
+            pending = engine.workdir / "data/wal/logs/0/default/metrics/1.wal"
+            pending.parent.mkdir(parents=True)
+            pending.touch()
+            store = mock.Mock()
+            store.listing.return_value = [("files/metrics/old.parquet", 100)]
+            with mock.patch.object(engines, "quiet"), mock.patch.object(engines.time, "sleep", side_effect=lambda _: pending.unlink()) as wait:
+                engines.OpenObserve.wait_for_files(engine, store)
+            wait.assert_called_once()
+
+    def test_openobserve_empty_label_is_absent_and_collisions_fail(self):
+        d = engines.OpenObservePromQL("/org")
+        spec = dict(expr='x{job="api"}', time=3)
+        point = {"metric": {"job": "api", "device": ""}, "value": [3, "2"]}
+        reply = {"data": {"resultType": "vector", "result": [point]}}
+        self.assertEqual(d.answer(spec, json.dumps(reply)), {"vector": {(("__name__", "x"), ("job", "api")): 2.0}})
+        reply["data"]["result"].append(dict(point, metric={"job": "api"}))
+        with self.assertRaises(ValueError):
+            d.answer(spec, json.dumps(reply))
+
+    def test_greptime_ratio_keeps_timestamp_and_nonfinite_group_values(self):
+        d = engines.GreptimeDB.dialects["metrics"]
+        spec = {"error_ratio": {"group": "job"}}
+        body = {"output": [{"records": {"rows": [[1000, None, "NaN"], [1000, "api", "inf"]]}}]}
+        result = d.answer(spec, json.dumps(body))["matrix"]
+        self.assertEqual(result[(("job", "api"),)], [(1000, math.inf)])
+        self.assertEqual(result[()][0][0], 1000)
+        self.assertTrue(math.isnan(result[()][0][1]))
+
+    def test_native_trace_discovery_fails_on_partial_tempo_jobs(self):
+        d = dialects.TempoTraceQL()
+        spec = dict(discover="name", start_s=1700000000, end_s=1700000001, service="frontend", limit=10000)
+        url = unquote(d.path(spec))
+        self.assertIn('count_over_time() by (span:name)', url)
+        self.assertIn('resource.service.name="frontend"', url)
+        self.assertIn("1700000000999999999", url)
+        with self.assertRaises(ValueError):
+            d.answer(spec, json.dumps({"metrics": {"totalJobs": 3, "completedJobs": 2}}))
+
+    def test_victoria_trace_summary_subtracts_full_precision_before_rounding(self):
+        d = engines.VictoriaTraceQL()
+        row = dict(trace_id="ab", service="front", operation="route", roots="1",
+                   first="1700000000999999999", last="1700000001000999998")
+        self.assertEqual(d.answer({"page": True}, json.dumps(row)), [("ab", "front", "route", 0)])
+        with self.assertRaises(ValueError):
+            d.answer({"page": True}, json.dumps(dict(row, roots="2")))
 
     def test_traceql_reads_tempo_ids_and_writes_typed_literals(self):
         d = dialects.TraceQL()

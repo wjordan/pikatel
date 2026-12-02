@@ -5,7 +5,7 @@ follow Prometheus's definitions; queries are evaluated a second off the scrape g
 no answer depends on whether a range includes a sample exactly on its boundary.
 """
 import math
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 
 from . import corpus, wire
@@ -78,10 +78,13 @@ class Series:
     def window(self, at_ms, range_ms):
         return self.points[bisect_right(self.times, at_ms - range_ms):bisect_right(self.times, at_ms)]
 
-    def rate(self, at_ms, range_ms):
+    def rate(self, at_ms, range_ms, legacy=False):
         """Prometheus's `rate`: the increase over the samples in range, with counter
         resets added back, extrapolated towards the range's ends, per second."""
-        samples = self.window(at_ms, range_ms)
+        if legacy:  # The older evaluator includes the left endpoint and caps extrapolation after the zero check.
+            samples = self.points[bisect_left(self.times, at_ms - range_ms):bisect_right(self.times, at_ms)]
+        else:
+            samples = self.window(at_ms, range_ms)
         if len(samples) < 2:
             return None
         (first_t, first), (last_t, last) = samples[0], samples[-1]
@@ -93,10 +96,12 @@ class Series:
         sampled = (last_t - first_t) / 1000
         average = sampled / (len(samples) - 1)
         to_start, to_end = (first_t - (at_ms - range_ms)) / 1000, (at_ms - last_t) / 1000
-        if to_start >= average * 1.1:
+        if not legacy and to_start >= average * 1.1:
             to_start = average / 2
         if increase > 0 and first >= 0:  # a counter is not extrapolated below zero
             to_start = min(to_start, sampled * (first / increase))
+        if legacy and to_start >= average * 1.1:
+            to_start = average / 2
         if to_end >= average * 1.1:
             to_end = average / 2
         return increase * ((sampled + to_start + to_end) / sampled) / (range_ms / 1000)
@@ -146,12 +151,14 @@ def bucket_quantile(q, buckets):
 def build_queries(series, seed, corpus_id, slack=0.0, rate_mode="promql"):
     """[(class name, [Query])] with answers derived from the series. `slack` is the
     relative error the engine's stored values carry, allowed on every value returned.
-    `rate_mode` selects PromQL or MetricsQL `rate()` semantics for expected answers
-    while keeping identical query expressions across engines."""
+    `rate_mode` selects the pinned evaluator’s counter extrapolation and boundary rules."""
     def loosened(check):
         return lambda spec, want, tolerance=0.0: check(spec, want, max(tolerance, slack))
     vector, matrix = loosened(_vector), loosened(_matrix)
-    rate_of = (lambda s, t, d: s.metricsql_rate(t, d)) if rate_mode == "metricsql" else (lambda s, t, d: s.rate(t, d))
+    def rate_of(s, t, d):
+        if rate_mode == "metricsql":
+            return s.metricsql_rate(t, d)
+        return s.rate(t, d, legacy=rate_mode == "promql_legacy")
 
     series = [Series(labels, points) for labels, points in series]
     by_name = defaultdict(list)
@@ -246,7 +253,9 @@ def build_queries(series, seed, corpus_id, slack=0.0, rate_mode="promql"):
             for key, rates in failed.items():
                 n, d = math.fsum(rates), math.fsum(total[key])
                 want[key].append((t, n / d if d else math.inf if n else math.nan))
-        spec = dict(expr=f"{numerator} / {denominator}", start=(start_ms + 1000) / 1000, end=at_ms / 1000, step=step)
+        tags = sorted({k for s in members for k in s.labels if k != "__name__"})
+        spec = dict(expr=f"{numerator} / {denominator}", start=(start_ms + 1000) / 1000, end=at_ms / 1000, step=step,
+                    error_ratio=dict(metric=name, tags=tags, group=label, window_s=window))
         return matrix(spec, want, SUM_TOLERANCE)
 
     def quantile_panel(r):
@@ -291,7 +300,8 @@ def build_queries(series, seed, corpus_id, slack=0.0, rate_mode="promql"):
             return None
         value = r.choice(sorted(values[labels[-1]]))
         prefix = value[:max(1, len(value) - 1)]
-        want = {_key(s.labels): s.latest(at_ms) for s in by_name[name] if s.labels.get(labels[-1], "").startswith(prefix)}
+        want = {_key(s.labels): v for s in by_name[name] if s.labels.get(labels[-1], "").startswith(prefix)
+                and (v := s.latest(at_ms)) is not None}
         escaped = "".join("\\\\" + c if c in ".+*?()[]{}|^$\\" else c for c in prefix)
         return vector(dict(expr=f'{name}{{{labels[-1]}=~"{escaped}.*"}}', time=at_ms / 1000), want)
 
@@ -366,7 +376,7 @@ def run(engine, store, manifest, seed):
         matched = sum(1 for k, points in want.items() if same(points, got.get(k, ())))
         return matched == len(want) == len(got), f"{matched} of {len(want)} series match, {samples} samples"
 
-    rate_mode = "metricsql" if getattr(dialect, "metricsql_rate", False) else "promql"
+    rate_mode = getattr(dialect, "rate_mode", "promql")
     classes = build_queries(series, seed, manifest["id"], slack, rate_mode=rate_mode)
     run.lifecycle("metrics", bodies, wire.REMOTE_WRITE_HEADERS, read_back, check,
                   live=[c for c in classes if c[0] in LIVE])

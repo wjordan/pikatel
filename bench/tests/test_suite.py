@@ -488,6 +488,22 @@ class OracleTest(unittest.TestCase):
         self.assertAlmostEqual(reset.metricsql_rate(46_000, 60_000), 65 / 45)
         self.assertIsNone(reset.metricsql_rate(1_000, 60_000))
 
+    def test_counter_extrapolation_uses_the_pinned_evaluators_zero_boundary(self):
+        points = metrics.Series([], [(90_000, 8.0), (100_000, 18.0)])
+        self.assertAlmostEqual(points.rate(100_000, 100_000), 0.15)
+        self.assertAlmostEqual(points.rate(100_000, 100_000, legacy=True), 0.18)
+        self.assertIsNone(points.rate(100_000, 10_000))
+        self.assertEqual(points.rate(100_000, 10_000, legacy=True), 1.0)
+
+    def test_regex_selection_excludes_series_that_left_the_lookback(self):
+        data = [([("__name__", "x"), ("region", f"r{i}")],
+                 [(0, 1.0), (1000, 2.0)] if i == 0 else [(600_000, 1.0), (601_000, 2.0)]) for i in range(8)]
+        queries = dict(metrics.build_queries(data, 1, "expired"))["select_regex"]
+        expected = {(("__name__", "x"), ("region", f"r{i}")): 2.0 for i in range(1, 8)}
+        for q in queries:
+            self.assertTrue(q.check({"vector": expected})[0])
+            self.assertFalse(q.check({"vector": {**expected, (("__name__", "x"), ("region", "r0")): 2.0}})[0])
+
     def test_error_ratio_uses_matching_groups_and_checks_nonfinite_values(self):
         def series(job, code, slope):
             labels = (("__name__", "http_requests_total"), ("code", code), ("job", job))

@@ -124,6 +124,12 @@ label; a span is identified by trace id and span id.
 The error-ratio panel uses request counters with HTTP status codes. Its oracle sums
 the counter rates for each group and evaluation time, then divides the 5xx sum by
 the total. A missing numerator produces no sample. A zero over zero produces NaN.
+GreptimeDB computes the panel in SQL over its counter table. Each source series gets
+its own reset correction and boundary extrapolation before grouping. OpenObserve
+runs PromQL with its result cache disabled and requests complete five-minute
+partitions. The client discards padding after the requested end. Its pinned evaluator
+limits extrapolation to counter zero before applying the sample-spacing threshold.
+The oracle checks that rule at every requested timestamp.
 
 A first page must contain 20 distinct qualifying traces drawn from more than 20 matches.
 Every hit must give the root service, root operation and elapsed milliseconds from the
@@ -134,6 +140,13 @@ Discovery checks the complete distinct service or operation names, including ser
 and time filters. On corpora that reuse span IDs, it uses a window of complete traces
 with unique IDs. The engine breakdown shows each class even when a failed check keeps
 it out of the shared latency average.
+
+Tempo uses a TraceQL span count grouped by service or operation for exact discovery.
+Its autocomplete endpoint can include values from other times in the same block.
+Tempo fetches the full trace for every page hit because search can return metadata
+from a partial trace. All lookups, response bytes and client assembly are charged to
+the page. VictoriaTraces uses LogsQL to filter by span start and compute root fields
+and whole-trace bounds for the selected IDs.
 
 `coverage/api` is the exception: it pushes a few built-in rows and checks one API
 behaviour per case (an inclusive `start`, the five-minute lookback, a 404 for an unknown
