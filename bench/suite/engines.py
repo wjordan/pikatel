@@ -9,6 +9,7 @@ import base64
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -340,6 +341,8 @@ storage:
     wal:
       path: {data}/wal
 query_frontend:
+  metrics:
+    max_duration: 0s
   search:
     max_duration: 0s
     query_backend_after: {backend_after}
@@ -367,7 +370,7 @@ class Tempo(Released):
     sha256 = "cc7efc370d2e5cfdf93792060da4ea9d6c2a3aae348ccc95cbaaaf3393e1d339"
     member = "tempo"
     signals = ("traces",)
-    dialects = {"traces": dialects.TraceQL()}
+    dialects = {"traces": dialects.TempoTraceQL()}
     push_paths = {"traces": "/v1/traces"}
     health = "/ready"
     config_text = TEMPO_CONFIG
@@ -579,7 +582,7 @@ class GreptimeDB(Released):
     sha256 = "11b1281b80b982d40a06d1fb0c95537c1caad730939a848f87f6db6638d85a8f"
     member = f"greptime-linux-amd64-v{version}/greptime"
     signals = ("logs", "metrics", "traces")
-    dialects = {"logs": sql.GreptimeLogs(), "metrics": dialects.GreptimePromQL(), "traces": sql.GreptimeTraces()}
+    dialects = {"logs": sql.GreptimeLogs(), "metrics": sql.GreptimeMetrics(), "traces": sql.GreptimeTraces()}
     push_paths = {"logs": "/v1/loki/api/v1/push", "metrics": "/v1/prometheus/write", "traces": "/v1/otlp/v1/traces"}
     health = "/health"
     config_text = GREPTIME_CONFIG
@@ -666,32 +669,83 @@ class PrefixedPromQL(dialects.PromQL):
 
 
 class OpenObservePromQL(PrefixedPromQL):
+    rate_mode = "promql_legacy"
+
     def readback_specs(self, spec, names):
         return [dict(spec, expr=spec["expr"].replace('=~".+"', "=" + json.dumps(name), 1)) for name in names]
 
     def path(self, spec):
         spec = dict(spec)
+        if "step" in spec:
+            # One querier rounds its work down to whole five-minute partitions.
+            partition = max(300, spec["step"])
+            if spec["end"] - spec["start"] > partition:
+                spec["end"] = spec["start"] + math.ceil((spec["end"] - spec["start"]) / partition) * partition
         for key in ("time", "start", "end"):
             if key in spec:
                 spec[key] = dialects._rfc3339(round(float(spec[key]) * dialects.NS))
         if "step" in spec:
             spec["step"] = f"{spec['step']:g}s"
-        return super().path(spec)
+        return super().path(spec) + ("&no_cache=true" if "step" in spec else "")
 
     def answer(self, spec, body):
         result = super().answer(spec, body)
-        # The API omits __name__ for simple selectors on a single metric.
+        if "step" in spec:
+            end = round(spec["end"] * 1000)
+            trimmed = {k: [p for p in ps if p[0] <= end] for k, ps in result["matrix"].items()}
+            result = {"matrix": {k: ps for k, ps in trimmed.items() if ps}}
+        # OpenObserve keeps empty tags and can omit the metric name on a single-metric selector.
         match = re.match(r'^\{__name__="([\w:]+)"|^([\w:]+)\{', spec["expr"])
-        if not match:
-            return result
-        name = next(value for value in match.groups() if value is not None)
-        return {kind: {tuple(sorted({**dict(key), "__name__": name}.items())): value for key, value in series.items()}
-                for kind, series in result.items()}
+        name = next((v for v in match.groups() if v), None) if match else None
+        kind, series = next(iter(result.items()))
+        normalized = {}
+        for key, value in series.items():
+            labels = {k: v for k, v in key if v != ""}
+            if name:
+                labels.setdefault("__name__", name)
+            canonical = tuple(sorted(labels.items()))
+            if canonical in normalized:
+                raise ValueError("duplicate Prometheus label set after removing empty tags")
+            normalized[canonical] = value
+        return {kind: normalized}
 
 
-class PrefixedTraceQL(dialects.TraceQL):
+class VictoriaTraceQL(dialects.TraceQL):
+    service_field = "resource_attr:service.name"
+
     def path(self, spec):
-        return "/select/tempo" + super().path(spec)
+        if "discover" not in spec and "page" not in spec:
+            return "/select/tempo" + super().path(spec)
+        filters = ["trace_id:*"]
+        for key, field in (("service", self.service_field), ("name", "name")):
+            if key in spec:
+                filters.append(f"{json.dumps(field)}:={json.dumps(spec[key])}")
+        start, end = (dialects._rfc3339(spec[k] * dialects.NS) for k in ("start_s", "end_s"))
+        # Trace hosts can index by end time. Filter on the actual OTLP start.
+        matching = (" ".join(filters) + ' | format "<time:start_time_unix_nano>" as _time'
+                    + f" | filter _time:[{start},{end})")
+        if "discover" in spec:
+            field = self.service_field if spec["discover"] == "service" else "name"
+            query = matching + f" | uniq by ({json.dumps(field)}) limit {spec['limit']}"
+        else:
+            ids = matching + f" | uniq by (trace_id) limit {spec['limit']}"
+            root = 'if (parent_span_id:~"^0*$")'
+            query = (f"trace_id:in({ids}) | stats by (trace_id) min(start_time_unix_nano) as first, "
+                     f"max(end_time_unix_nano) as last, count() {root} as roots, max(name) {root} as operation, "
+                     f"max({json.dumps(self.service_field)}) {root} as service")
+        return "/select/logsql/query?query=" + quote(query)
+
+    def answer(self, spec, body):
+        if "page" in spec:
+            rows = [json.loads(line) for line in body.splitlines()]
+            if any(int(r["roots"]) != 1 for r in rows):
+                raise ValueError("missing or ambiguous trace root")
+            return [(r["trace_id"], r["service"], r["operation"], (int(r["last"]) - int(r["first"])) // 1_000_000)
+                    for r in rows]
+        if "discover" in spec:
+            field = self.service_field if spec["discover"] == "service" else "name"
+            return [json.loads(line)[field] for line in body.splitlines()]
+        return super().answer(spec, body)
 
 
 MIMIR_CONFIG = """\
@@ -794,7 +848,7 @@ class VictoriaTraces(LocalDisk):
     sha256 = "789e006d076f3c8b99de7bb1d0277024a7db776db0294d1c27fcc5422d98c4bc"
     member = "victoria-traces-prod"
     signals = ("traces",)
-    dialects = {"traces": PrefixedTraceQL()}
+    dialects = {"traces": VictoriaTraceQL()}
     push_paths = {"traces": "/insert/opentelemetry/v1/traces"}
     health = "/health"
     visible_after_s = 4.0
@@ -1004,8 +1058,7 @@ class OpenObserve(Released):
         if self.signal == "metrics":
             # PromQL reads the persisted stream; flush buffered batches before waiting for S3.
             start = time.perf_counter()
-            self.request("PUT", "/node/flush", b"")
-            self.wait_for_files(store)
+            self.settle(store)
             return time.perf_counter() - start
         return 0.0
 
@@ -1015,7 +1068,9 @@ class OpenObserve(Released):
         return super().push(signal_name, body, headers, flush)
 
     def settle(self, store):
-        self.request("PUT", "/node/flush", b"")
+        status, reply, _ = self.request("PUT", "/node/flush", b"")
+        if status != 200:
+            raise RuntimeError(f"OpenObserve flush: {status} {reply[:200]!r}")
         self.wait_for_files(store)
 
     def wait_for_files(self, store):
@@ -1025,7 +1080,10 @@ class OpenObserve(Released):
         while time.monotonic() < deadline:
             if any(key.startswith("files/") and key.endswith(".parquet") for key, _ in store.listing()):
                 quiet(lambda: (store.listing(), tree(wal)), still_s=2)
-                if not any(path.is_file() for path in wal.rglob(left)):
+                # Closing a metrics writer queues its immutable table. The worker removes
+                # the WAL after writing Parquet. S3 can be quiet between those two events.
+                pending_metrics = self.signal == "metrics" and any(p.is_file() for p in wal.glob("logs/*/*/metrics/*"))
+                if not pending_metrics and not any(path.is_file() for path in wal.rglob(left)):
                     return
             time.sleep(0.1)
         raise RuntimeError("OpenObserve WAL did not settle into S3")

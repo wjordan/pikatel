@@ -179,12 +179,12 @@ class GreptimePromQL(PromQL):
 class MetricsQL(PromQL):
     """VictoriaMetrics' query API: PromQL's wire format, with MetricsQL's non-extrapolating
     `rate` definition (which includes the sample immediately before the window)."""
-    metricsql_rate = True
+    rate_mode = "metricsql"
 
 
-def _hex(span_id):
-    """Tempo's trace API writes ids in base64 (12 characters for 8 bytes), OTLP/JSON in hex."""
-    return base64.b64decode(span_id).hex() if len(span_id) == 12 else span_id
+def _hex(otel_id):
+    """Tempo encodes 8-byte span and 16-byte trace IDs as base64. OTLP/JSON uses hex."""
+    return base64.b64decode(otel_id).hex() if len(otel_id) in (12, 24) else otel_id
 
 
 class TraceQL:
@@ -225,3 +225,52 @@ class TraceQL:
             return [(t["traceID"].zfill(32), t.get("rootServiceName", ""), t.get("rootTraceName", ""), int(t.get("durationMs", 0)))
                     for t in data.get("traces", [])]
         return {t["traceID"].zfill(32) for t in data.get("traces", [])}
+
+
+class TempoTraceQL(TraceQL):
+    def path(self, spec):
+        if "discover" not in spec:
+            return super().path(spec)
+        # The tag autocomplete endpoint can return every value in an overlapping block.
+        field = "resource.service.name" if spec["discover"] == "service" else "span:name"
+        selector = "resource.service.name=" + _quoted(spec["service"]) if "service" in spec else ""
+        query = "{" + selector + "} | count_over_time() by (" + field + ")"
+        return (f"/api/metrics/query?q={quote(query)}&start={spec['start_s'] * NS}"
+                f"&end={spec['end_s'] * NS - 1}")
+
+    def execute(self, send, spec, args):
+        if "page" not in spec:
+            return send(*args)
+        from . import corpus
+        # A matching block can contain only part of a trace, even after all spans are durable.
+        began = time.perf_counter()
+        status, body, _ = send(*args)
+        if status == 200:
+            rows = []
+            for hit in json.loads(body).get("traces", []):
+                tid = hit["traceID"].zfill(32)
+                status, body, _ = send("GET", self.path({"trace": tid}))
+                if status != 200:
+                    break
+                spans = list(corpus.otlp_spans(json.loads(body)))
+                if any(_hex(s["trace"]).zfill(32) != tid for s in spans):
+                    return 502, b"unexpected trace ID", time.perf_counter() - began
+                roots = [s for s in spans if not _hex(s["parent"]).strip("0")]
+                if len(roots) != 1:
+                    return 502, b"missing or ambiguous trace root", time.perf_counter() - began
+                ns = max(s["end"] for s in spans) - min(s["start"] for s in spans)
+                rows.append((tid, roots[0]["service"], roots[0]["name"], ns // 1_000_000))
+            if status == 200:
+                body = json.dumps(rows).encode()
+        return status, body, time.perf_counter() - began
+
+    def answer(self, spec, body):
+        if "page" in spec:
+            return json.loads(body)
+        if "discover" not in spec:
+            return super().answer(spec, body)
+        data = json.loads(body)
+        stats = data.get("metrics", {})
+        if data.get("status") in (1, "PARTIAL") or stats.get("totalJobs") != stats.get("completedJobs"):
+            raise ValueError("partial Tempo metrics query")
+        return [s["labels"][0]["value"]["stringValue"] for s in data.get("series", []) if s.get("value", 0) > 0]

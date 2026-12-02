@@ -1,9 +1,10 @@
 """Native SQL requests for the suite's log and trace queries."""
+from collections import defaultdict
 import json
 import re
 from urllib.parse import quote
 
-from .dialects import NS, Unsupported
+from .dialects import NS, GreptimePromQL, Unsupported
 
 
 def literal(value):
@@ -20,6 +21,60 @@ def greptime_rows(body):
 
 def clickhouse_rows(body):
     return [json.loads(line) for line in body.splitlines()]
+
+
+class GreptimeMetrics(GreptimePromQL):
+    def request(self, spec):
+        if "error_ratio" not in spec:
+            return "GET", self.path(spec)
+        ratio = spec["error_ratio"]
+        keys = {tag: f"k{i}" for i, tag in enumerate(ratio["tags"])}
+        columns = ", ".join(f"{column(tag)} AS {alias}" for tag, alias in keys.items())
+        tags = ", ".join(keys.values())
+        partition = ", ".join(map(column, keys))
+        group = ", " + keys[ratio["group"]] if ratio["group"] else ""
+        error = f"regexp_like({keys['code']}, '^5[0-9][0-9]$')"
+        start, end = (round(spec[k] * 1000) for k in ("start", "end"))
+        step, window = round(spec["step"] * 1000), ratio["window_s"] * 1000
+        # Expand a sample only into evaluation windows that can use it. A reset preceding
+        # the first sample in a window belongs to the previous window.
+        stmt = f"""WITH points AS (
+            SELECT {columns}, arrow_cast(greptime_timestamp, 'Int64') AS t, greptime_value AS v,
+                lag(greptime_value) OVER (PARTITION BY {partition} ORDER BY greptime_timestamp) AS prev
+            FROM {column(ratio['metric'])}
+            WHERE greptime_timestamp > arrow_cast({start-window}, 'Timestamp(Millisecond, None)')
+              AND greptime_timestamp <= arrow_cast({end}, 'Timestamp(Millisecond, None)')
+        ), windows AS (
+            SELECT {tags}, t, v, CASE WHEN v < prev THEN prev ELSE 0.0 END AS reset,
+                {start} + CAST(ceil((t - {start}) / {step}.0) AS BIGINT) * {step}
+                + {step} * unnest(generate_series(0, {(window + step - 1)//step - 1})) AS tick
+            FROM points
+        ), ranges AS (
+            SELECT {tags}, tick, min(t) AS t0, max(t) AS t1, count(*) AS n, first_value(v ORDER BY t) AS v0,
+                last_value(v ORDER BY t) - first_value(v ORDER BY t)
+                + sum(reset) - first_value(reset ORDER BY t) AS delta
+            FROM windows WHERE tick BETWEEN {start} AND {end} AND t > tick - {window}
+            GROUP BY {tags}, tick HAVING count(*) > 1
+        ), edges AS (
+            SELECT *, (t1-t0)*1.0/(n-1) AS spacing, t0 - (tick-{window}) AS l, tick - t1 AS r FROM ranges
+        ), increases AS (
+            SELECT *, delta / (t1-t0) * ((t1-t0)
+                + least(CASE WHEN l >= 1.1*spacing THEN spacing/2 ELSE l END,
+                        CASE WHEN delta > 0 AND v0 >= 0 THEN (t1-t0)*v0/delta ELSE l END)
+                + CASE WHEN r >= 1.1*spacing THEN spacing/2 ELSE r END) AS incr FROM edges
+        ) SELECT tick{group}, CAST(sum(CASE WHEN {error} THEN incr END) / sum(incr) AS STRING) AS ratio
+          FROM increases GROUP BY tick{group} HAVING count(CASE WHEN {error} THEN 1 END) > 0 ORDER BY tick"""
+        return "POST", "/v1/sql", "sql=" + quote(stmt), {"Content-Type": "application/x-www-form-urlencoded"}
+
+    def answer(self, spec, body):
+        if "error_ratio" not in spec:
+            return super().answer(spec, body)
+        group = spec["error_ratio"]["group"]
+        series = defaultdict(list)
+        for stamp, *labels, value in greptime_rows(body):
+            key = ((group, labels[0]),) if labels and labels[0] else ()
+            series[key].append((stamp, float(value)))
+        return {"matrix": series}
 
 
 class LogSQL:
