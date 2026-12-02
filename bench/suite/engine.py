@@ -214,6 +214,3 @@ class Pikatel(Engine):
                 return
             last = now
         raise RuntimeError("bucket did not settle")
-
-
-TsdbRs = Pikatel

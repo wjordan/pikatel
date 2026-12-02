@@ -75,9 +75,9 @@ class HelpersTest(unittest.TestCase):
 
     def test_object_store_engines_enable_and_wipe_local_disk_caches(self):
         with tempfile.TemporaryDirectory() as work:
-            tsdb = engines.TsdbRs("/bin/true", work, "http://127.0.0.1:9")
-            tsdb.port = 1
-            self.assertIn(f"--cache-dir={Path(work) / 'data' / 'cache'}", tsdb.command())
+            pikatel = engines.Pikatel("/bin/true", work, "http://127.0.0.1:9")
+            pikatel.port = 1
+            self.assertIn(f"--cache-dir={Path(work) / 'data' / 'cache'}", pikatel.command())
 
             ch = engines.ClickHouse("/bin/true", work, "http://127.0.0.1:9")
             ch.port = 1

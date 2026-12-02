@@ -46,7 +46,7 @@ class EnginesTest(unittest.TestCase):
         self.assertEqual(no_shared["shared"], 0)
 
     def test_comparability_by_seed_host_and_store(self):
-        data = engines.build([record("tsdb-rs"), record("loki", scale=3, term="void"),
+        data = engines.build([record("pikatel"), record("loki", scale=3, term="void"),
                               record("slow-host", cpu="cpu B", scale=0.1), record("disk", store=False, term="unsupported"),
                               record("fat", term="memory"), record("loki", seed=2, scale=0.01)])
         groups = data["groups"]
@@ -98,7 +98,7 @@ class EnginesTest(unittest.TestCase):
         self.assertNotIn("Recorded studies", page)
 
     def test_overall_charts_are_outside_individual_test_disclosures(self):
-        data = engines.build([record("tsdb-rs"), record("loki")])
+        data = engines.build([record("pikatel"), record("loki")])
         page = engines.render(data)
         self.assertIn('class="overall-chart"></div><details id="logs-cold_time"', page)
         self.assertIn('id="logs-density" data-group="logs-density"><summary>Individual tests <small class="muted">stored / raw', page)
@@ -110,7 +110,7 @@ class EnginesTest(unittest.TestCase):
         quickwit = record("quickwit")
         for measured in (False, True):
             quickwit["engine"]["config"]["publication_in_ingest"] = measured
-            data = engines.build([record("tsdb-rs"), quickwit])
+            data = engines.build([record("pikatel"), quickwit])
             cell = data["items"]["logs/c"]["cells"]["quickwit"]
             self.assertEqual(cell["write_bytes"], 0.02 if measured else "unmeasured")
             self.assertEqual(cell["density"], 0.05)
@@ -128,7 +128,7 @@ class EnginesTest(unittest.TestCase):
 
 
 def built(commit, **kw):
-    rec = record("tsdb-rs", **kw)
+    rec = record("pikatel", **kw)
     rec["engine"]["commit"] = commit
     return rec
 
@@ -231,7 +231,7 @@ class OverviewTest(unittest.TestCase):
             for commit, ref in (("a" * 40, "main"), ("b" * 40, "topic")):
                 (Path(root) / commit).mkdir()
                 with tarfile.open(Path(root) / commit / "1-1.tar.gz", "w:gz") as archive:
-                    for name, content in {"engines/logs/tsdb-rs/records.jsonl": json.dumps(built(commit)), "ref.txt": ref,
+                    for name, content in {"engines/logs/pikatel/records.jsonl": json.dumps(built(commit)), "ref.txt": ref,
                                           "runs/after/records.jsonl": json.dumps(built("other"))}.items():
                         entry = tarfile.TarInfo(name)
                         entry.size = len(content)
@@ -246,7 +246,7 @@ class OverviewTest(unittest.TestCase):
             folder.mkdir()
             for attempt in (1, 2):
                 with tarfile.open(folder / f"17-{attempt}.tar.gz", "w:gz") as archive:
-                    for name, content in {"engines/0/tsdb-rs/records.jsonl": json.dumps(built(str(attempt))),
+                    for name, content in {"engines/0/pikatel/records.jsonl": json.dumps(built(str(attempt))),
                                           "ref.txt": "topic", "sweep.txt": "workflow url"}.items():
                         entry = tarfile.TarInfo(name)
                         entry.size = len(content)
@@ -256,7 +256,7 @@ class OverviewTest(unittest.TestCase):
             self.assertEqual([r["engine"]["commit"] for r in earlier], ["1"])
             self.assertEqual(history(Path(root))["runs"], [])
 
-    def test_newer_compatible_main_push_updates_tsdb_beside_latest_sweep(self):
+    def test_newer_compatible_main_push_updates_pikatel_beside_latest_sweep(self):
         with tempfile.TemporaryDirectory() as root:
             def write_archive(commit, run_name, files):
                 folder = Path(root) / commit
@@ -268,9 +268,9 @@ class OverviewTest(unittest.TestCase):
                         entry.size = len(data)
                         archive.addfile(entry, io.BytesIO(data))
 
-            sweep_tsdb = built("1" * 40, scale=2.0, time="2026-01-01T00:00:00Z")
+            sweep_pikatel = built("1" * 40, scale=2.0, time="2026-01-01T00:00:00Z")
             sweep_loki = record("loki", scale=3.0, time="2026-01-01T00:01:00Z")
-            for r in (sweep_tsdb, sweep_loki):
+            for r in (sweep_pikatel, sweep_loki):
                 r["host"]["comparison"] = "sweep-10-0"
                 r["engine"]["config"]["disk_cache"] = True
             untouched = built("1" * 40)
@@ -278,14 +278,14 @@ class OverviewTest(unittest.TestCase):
             untouched["engine"]["binary_sha256"] = "older build"
             untouched["host"]["comparison"] = "sweep-10-1"
             write_archive("1" * 40, "10-1.tar.gz", {
-                "engines/1/tsdb-rs/records.jsonl": json.dumps(untouched),
-                "engines/0/tsdb-rs/records.jsonl": json.dumps(sweep_tsdb),
+                "engines/1/pikatel/records.jsonl": json.dumps(untouched),
+                "engines/0/pikatel/records.jsonl": json.dumps(sweep_pikatel),
                 "engines/0/loki/records.jsonl": json.dumps(sweep_loki),
                 "ref.txt": "main",
                 "sweep.txt": "https://example.invalid/sweep",
             })
 
-            # Newer compatible main push updates tsdb-rs and feeds the overview trend.
+            # Newer compatible main push updates pikatel and feeds the overview trend.
             newer = built("2" * 40, scale=1.0, time="2026-01-02T00:00:00Z")
             newer["engine"]["config"]["disk_cache"] = True
             newer["host"]["cpu"] = "cpu B"
@@ -344,7 +344,7 @@ class CostTest(unittest.TestCase):
         return rec
 
     def test_a_terabyte_is_priced_by_cpu_requests_and_where_it_is_stored(self):
-        bucket, disk = cost.cost(self.priced("tsdb-rs")), cost.cost(self.priced("victorialogs", store=False))
+        bucket, disk = cost.cost(self.priced("pikatel")), cost.cost(self.priced("victorialogs", store=False))
         # 36 CPU s/GB is ten vCPU hours a TB; 200 writes and 500 reads a GB; 50 GB stored.
         self.assertEqual([round(bucket[k], 4) for k in ("cpu", "density", "compute", "requests", "storage")],
                          [36, 0.05, 0.4048, 1.2, 1.15])
@@ -355,13 +355,13 @@ class CostTest(unittest.TestCase):
         self.assertIsNone(cost.cost(failed))
 
     def test_a_signal_shows_its_streamed_datasets_where_it_has_them(self):
-        burst = [self.priced("tsdb-rs"), self.priced("loki")]
+        burst = [self.priced("pikatel"), self.priced("loki")]
         data = cost.build(burst)
         self.assertEqual([(s["id"], s["streamed"], [d["id"] for d in s["datasets"]]) for s in data["signals"]],
                          [("logs", False, ["logs/c"])])
         failed = self.priced("loki", "logs-stream/c")
         failed["phases"]["ingest"]["status"] = "void"
-        data = cost.build(burst + [self.priced("tsdb-rs", "logs-stream/c", stream_s=600), failed])
+        data = cost.build(burst + [self.priced("pikatel", "logs-stream/c", stream_s=600), failed])
         (signal,) = data["signals"]
         (dataset,) = signal["datasets"]
         self.assertEqual((signal["streamed"], dataset["id"], dataset["rate"], dataset["minutes"]), (True, "logs-stream/c", 144, 10))

@@ -16,7 +16,7 @@ REPO = Path(__file__).resolve().parents[2]
 CARDS = (("cold", "Cold query", "ms", ""), ("warm", "Warm query", "ms", ""),
          ("size", "Storage ratio", "%", ""), ("ingest", "Ingest CPU", "s/GB", ""))
 QUERY_METRICS = {"cold": "cold_time", "warm": "query_time"}
-ENGINE_LABELS = {"pikatel": "pikatel", "tsdb-rs": "pikatel", "victorialogs": "VictoriaLogs",
+ENGINE_LABELS = {"victorialogs": "VictoriaLogs",
                  "victoriametrics": "VictoriaMetrics", "victoriatraces": "VictoriaTraces",
                  "openobserve": "OpenObserve", "clickhouse": "ClickHouse", "greptimedb": "GreptimeDB",
                  "loki": "Loki", "mimir": "Mimir", "tempo": "Tempo", "quickwit": "Quickwit",

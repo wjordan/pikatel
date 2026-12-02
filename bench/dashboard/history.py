@@ -86,7 +86,7 @@ def render(data):
     page = TEMPLATE.read_text()
     for filename in ("dashboard.css", "plot.js", "dashboard.js"):
         page = page.replace(f"/* {filename} */", TEMPLATE.with_name(filename).read_text())
-    return page.replace('"__TSDB_BENCH_HISTORY__"', json.dumps(data, allow_nan=False).replace("<", "\\u003c"))
+    return page.replace('"__PIKA_BENCH_HISTORY__"', json.dumps(data, allow_nan=False).replace("<", "\\u003c"))
 
 
 def update(args, folder):

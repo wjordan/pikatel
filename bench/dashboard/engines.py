@@ -14,7 +14,6 @@ from pathlib import Path
 from suite import objectstore, record, score, workload
 
 HERO = "pikatel"
-HERO_ALIASES = frozenset({"pikatel", "tsdb-rs"})
 SIGNALS = ("logs", "metrics", "traces")
 # Display order only; a class not listed sorts after these.
 CLASSES = ["newest", "time_window", "term_newest", "term", "substring", "miss", "any_of", "identifier",
@@ -22,7 +21,7 @@ CLASSES = ["newest", "time_window", "term_newest", "term", "substring", "miss", 
            "error_ratio", "quantile_panel", "gauge_panel", "over_time", "select_regex", "alert", "trace_by_id",
            "search_attribute", "search_span_attribute", "search_duration", "search_slow_service", "search_page", "trace_discovery"]
 # Colour slots (dashboard.css --e1..--e13): each signal's engines validated as a set for colour-vision deficiency.
-SLOTS = {"pikatel": 1, "tsdb-rs": 1, "prometheus": 2, "victoriametrics": 3, "tempo": 4, "loki": 5, "victorialogs": 6,
+SLOTS = {"pikatel": 1, "prometheus": 2, "victoriametrics": 3, "tempo": 4, "loki": 5, "victorialogs": 6,
          "greptimedb": 7, "clickhouse": 8, "openobserve": 9, "victoriatraces": 10, "quickwit": 11,
          "mimir": 12, "elasticsearch": 13}
 STATUS = {"void": "failed check", "memory": "over memory limit", "unsupported": "cannot express", "missing": "not run",
@@ -33,9 +32,9 @@ CORE_METRICS = frozenset({"density", "ingest_cpu", "cold_time", "query_time", "c
 
 
 def normalize_record(rec):
-    """Map legacy `tsdb-rs` records to `pikatel` so historical trends stay continuous."""
+    """Normalize the engine name in archived records so historical trends stay continuous."""
     eng = rec.get("engine")
-    if isinstance(eng, dict) and eng.get("name") in HERO_ALIASES and eng.get("name") != HERO:
+    if isinstance(eng, dict) and eng.get("name") == "tsdb-rs":
         return dict(rec, engine=dict(eng, name=HERO))
     return rec
 

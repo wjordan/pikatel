@@ -24,7 +24,7 @@ from urllib.parse import quote
 from pathlib import Path
 
 from . import corpus, dialects, search, sql
-from .engine import Engine, Http, Pikatel, TsdbRs, free_port
+from .engine import Engine, Http, Pikatel, free_port
 from .process import Phase
 
 

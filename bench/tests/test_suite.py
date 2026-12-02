@@ -360,7 +360,7 @@ class ClaimsTest(unittest.TestCase):
         "documents": [],
         "claim": {"logs/c": {"stored": "{settle.stored_bytes}", "ratio": "{corpus.raw_bytes / settle.stored_bytes|.1f}x"}},
         "table": {"sizes": {"header": ["store", "bytes"], "align": "lr", "benchmark": "logs/c",
-                            "rows": [["tsdb-rs", "{settle.stored_bytes}"], ["read", "{query.term.cold.bytes_out / 10|.1f}"]]}},
+                            "rows": [["pikatel", "{settle.stored_bytes}"], ["read", "{query.term.cold.bytes_out / 10|.1f}"]]}},
     }
 
     def test_expressions_are_arithmetic_only(self):
@@ -373,7 +373,7 @@ class ClaimsTest(unittest.TestCase):
         rendered = claims.render(self.registry, {"logs/c": record(stored=125)})
         self.assertEqual(rendered["claim", "stored"], "125")
         self.assertEqual(rendered["claim", "ratio"], "8.0x")
-        self.assertIn("| tsdb-rs | 125 |", rendered["table", "sizes"])
+        self.assertIn("| pikatel | 125 |", rendered["table", "sizes"])
         self.assertIn("| read | 5.0 |", rendered["table", "sizes"])
 
     def check_document(self, text, records):

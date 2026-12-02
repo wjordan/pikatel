@@ -569,7 +569,7 @@ jobs:
           present = {(r['benchmark'], r['engine']['name']) for r in rows}
           if present != expected or len(rows) != len(expected):
               sys.exit(f'Incomplete sweep: missing {sorted(expected - present)}, unexpected {sorted(present - expected)}')
-          builds = {(r['engine']['commit'], r['engine']['binary_sha256']) for r in rows if r['engine']['name'] in ('pikatel', 'tsdb-rs')}
+          builds = {(r['engine']['commit'], r['engine']['binary_sha256']) for r in rows if r['engine']['name'] == 'pikatel'}
           if len(builds) != 1 or next(iter(builds))[0] != os.environ['ENGINE_COMMIT']:
               sys.exit('The sweep shards measured different pikatel builds')
           for benchmark in json.loads(os.environ['BENCHMARKS']):
