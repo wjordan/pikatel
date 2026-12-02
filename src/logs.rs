@@ -2598,22 +2598,26 @@ impl LogsStore {
                 };
                 let wanted: Vec<usize> = positions.iter().map(|&pos| batch_refs[batch[pos]].block).collect();
                 self.load_blocks(om, view, &wanted)?;
-                let view = &*view;
+                let mut projected: Vec<_> = positions.iter().map(|&pos| (pos, None)).collect();
+                let mut pending: Vec<_> = wanted.iter().enumerate().filter_map(|(i, &b)| {
+                    let labels = &view.blocks[b].labels;
+                    let mut names = names.iter().filter(|n| pick(n) && !labels.iter().any(|(k, _)| k == *n));
+                    let col = names.next()?.as_str();
+                    names.next().is_none().then_some((i, b, col))
+                }).collect();
+                // Ask every block what it lacks before fetching. A block that completed on
+                // this pass keeps its result while the others wait for their field ranges.
                 self.with_lazy(om, view, || {
-                    positions.iter().map(|&pos| {
-                        let b = batch_refs[batch[pos]].block;
-                        let labels = &view.blocks[b].labels;
-                        let mut matching = names.iter().map(String::as_str).filter(|n| pick(n) && !labels.iter().any(|(k, _)| k == n));
-                        let Some(col) = matching.next() else {
-                            return Ok((pos, None));
-                        };
-                        if matching.next().is_some() {
-                            return Ok((pos, None));
+                    let mut error = None;
+                    pending.retain(|&(i, b, col)| {
+                        match view.project_single_field_arena(b, span, stored_name(col), WHOLE_FIELDS, col) {
+                            Ok(result) => { projected[i].1 = result; false }
+                            Err(e) => { error.get_or_insert(e); true }
                         }
-                        let proj = view.project_single_field_arena(b, span, stored_name(col), WHOLE_FIELDS, col)?;
-                        Ok((pos, proj))
-                    }).collect()
-                })
+                    });
+                    error.map_or(Ok(()), Err)
+                })?;
+                Ok(projected)
             });
             drop(jobs);
             match res {
@@ -5076,6 +5080,7 @@ mod tests {
         use crate::text::{lines::LineOpts, object_write::*, spool::{RowSpool, Spool}};
         let _blocks = crate::text::ingest_raw::test_block_bytes(8 << 10);
         let mut rows = RowSpool::new(Spool::memory());
+        rows.field_names = Some(vec!["actor.name".into(), "id".into(), "body".into()]);
         let mut expected = Vec::new();
         for i in 0..96 {
             let body: String = (0..32u64).map(|j| {
@@ -5088,6 +5093,33 @@ mod tests {
         }
         let (bytes, _, _, lo, hi, _, _, _) = encode_spooled_object(rows, Vec::new(), "", true,
             None, RowOrder::Time, &FieldHints::default(), 1, &LineOpts::default()).unwrap();
+        // Separate cold readers see the same rows. Combining the blocks lets the
+        // store fetch adjacent field ranges together before publishing any group.
+        let group = |batch: bool| {
+            use std::sync::atomic::Ordering::Relaxed;
+            let probe = Arc::new(Probe { inner: MemBucket::new(), short_from: u64::MAX.into(), ..Default::default() });
+            let store = LogsStore::new(probe.clone(), exact(), 8 << 20);
+            let object = store.engine.stage_object("t1", LEVEL_RAW, &bytes, lo, hi, 0, &HashSet::new()).unwrap();
+            store.engine.publish_object("t1", object);
+            let mut plan = store.plan_blocks("t1", &LogQuery::default()).unwrap();
+            let ids: Vec<_> = (0..plan.blocks.len()).collect();
+            assert!(ids.len() > 2);
+            let (om, view) = plan.objects[0].as_mut().unwrap();
+            store.load_blocks(om, view.as_mut().unwrap(), &ids).unwrap();
+            let before = probe.reads.load(Relaxed);
+            let mut values = Vec::new();
+            for chunk in ids.chunks(if batch { ids.len() } else { 1 }) {
+                let rest = store.read_single_field_each(&mut plan, chunk, &|k| k == "actor.name", |_, ts, arena, spans| {
+                    values.extend(ts.iter().zip(spans).map(|(&t, &(a, b))| (t, arena[a as usize..b as usize].to_vec())));
+                });
+                assert!(rest.is_empty());
+            }
+            assert_eq!(values, (0..96).map(|i| (T_NS + i, format!(r#""user{}""#, i % 7).into_bytes())).collect::<Vec<_>>());
+            probe.reads.load(Relaxed) - before
+        };
+        let (batched, individual) = (group(true), group(false));
+        assert!(batched < individual, "{batched} ranged reads in a batch, {individual} individually");
+
         let bucket = MemBucket::new();
         let store = LogsStore::new(bucket, EngineConfig { fetch_gap_bytes: 0, ..Default::default() }, 8 << 20);
         let object = store.engine.stage_object("t1", LEVEL_RAW, &bytes, lo, hi, 0, &HashSet::new()).unwrap();
