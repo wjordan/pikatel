@@ -3,7 +3,7 @@ members = [".", "crates/resource-budget", "crates/log-object", "crates/telemetry
 resolver = "3"
 
 [workspace.dependencies]
-zform = { path = "../zform/crates/zform" }
+zform = { git = "https://github.com/wjordan/zform", rev = "7464bc78e8bd9f269b876b0deb6327532236bfab" }
 
 [package]
 name = "pikatel"

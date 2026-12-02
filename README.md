@@ -110,14 +110,28 @@ SQL is an opt-in DataFusion addon (`cargo build --release --features sql-datafus
 
 ## building and testing
 
-Keep `pikatel/` and [`zform/`](https://github.com/wjordan/zform) side by side at the revision recorded in [`zform-commit`](zform-commit):
+Cargo fetches the pinned [zform](https://github.com/wjordan/zform) revision from GitHub.
 
 ```sh
-git clone https://github.com/wjordan/zform ../zform
-git -C ../zform checkout "$(cat zform-commit)"
-cargo build --release
-cargo test --release --workspace
+cargo build --locked --release
+cargo test --locked --release --workspace
 ```
+
+To work on zform locally, copy `Cargo.lock` to `.cargo/local/Cargo.lock` and add the
+following to `.cargo/config.toml`. Create the directories first and use the path to
+your checkout. The separate lockfile keeps local dependency changes out of the
+committed lockfile.
+
+```toml
+[patch."https://github.com/wjordan/zform"]
+zform = { path = "../zform/crates/zform" }
+
+[resolver]
+lockfile-path = ".cargo/local/Cargo.lock"
+```
+
+Run `cargo check` once to resolve the local patch. Remove these settings to switch
+back to the pinned build.
 
 Run benchmark suite checks:
 

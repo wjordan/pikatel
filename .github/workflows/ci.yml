@@ -12,13 +12,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           path: pikatel
-      - id: zform
-        run: echo "commit=$(cat pikatel/zform-commit)" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v7
-        with:
-          repository: wjordan/zform
-          path: zform
-          ref: ${{ steps.zform.outputs.commit }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v7
         with:
@@ -26,14 +19,14 @@ jobs:
       - name: Rust tests and checks
         working-directory: pikatel
         run: |
-          cargo check --workspace --all-targets
-          cargo test --release --workspace
+          cargo check --locked --workspace --all-targets
+          cargo test --locked --release --workspace
       - name: SQL addon tests
         working-directory: pikatel
         env:
           CARGO_PROFILE_RELEASE_LTO: "false"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-        run: cargo test --release --workspace --features sql-datafusion
+        run: cargo test --locked --release --workspace --features sql-datafusion
       - name: Benchmark suite tests and claims
         working-directory: pikatel
         run: |

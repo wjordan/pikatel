@@ -59,16 +59,6 @@ jobs:
         with:
           path: pikatel
           fetch-depth: 2
-      - &zform-pin
-        id: zform
-        run: echo "commit=$(cat pikatel/zform-commit)" >> "$GITHUB_OUTPUT"
-      - &zform
-        uses: actions/checkout@v7
-        with:
-          repository: wjordan/zform
-          path: zform
-          ref: ${{ steps.zform.outputs.commit }}
-          fetch-depth: 0  # the baseline can pin a different revision
       - &rust
         uses: dtolnay/rust-toolchain@stable
       - &python
@@ -114,8 +104,6 @@ jobs:
         benchmark: ${{ fromJSON(needs.plan.outputs.benchmarks) }}
     steps:
       - *checkout
-      - *zform-pin
-      - *zform
       - *rust  # the compiler's version is part of a build's identity
       - *python
       - &engines
@@ -175,8 +163,6 @@ jobs:
           - {signal: traces, others: tempo}
     steps:
       - *checkout
-      - *zform-pin
-      - *zform
       - *rust
       - *python
       - *engines
@@ -393,8 +379,6 @@ jobs:
       release-cache: ${{ steps.releases.outputs.key }}
     steps:
       - *checkout
-      - *zform-pin
-      - *zform
       - *rust
       - *python
       - uses: actions/cache/restore@v6
@@ -481,8 +465,6 @@ jobs:
         benchmark: ${{ fromJSON(needs.sweep-plan.outputs.matrix) }}
     steps:
       - *checkout
-      - *zform-pin
-      - *zform
       - *rust
       - *python
       - uses: actions/cache/restore@v6

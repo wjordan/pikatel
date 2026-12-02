@@ -1,7 +1,7 @@
 # log-object
 
 Database object layout, indexes, row ordering, and selective reads. Compression belongs
-to [zform](../../../../zform/README.md); this crate contains no independent storage codec.
+to [zform](https://github.com/wjordan/zform); this crate contains no independent storage codec.
 
 ```sh
 cargo test --release --manifest-path rs/Cargo.toml -p log-object
@@ -16,5 +16,4 @@ The host owns stream labels, row joins, peer dependency names, indexes and memor
 budgets. `resource-budget` supplies budgets and `telemetry-digest` supplies hashes.
 The crate is unpublished. `test-support` enables small-block integration fixtures.
 
-See the [migration measurements](../../../docs/plan-zform-integration.md) for the remaining
-performance gates.
+The [benchmark specification](../../bench/SPEC.md) defines the engine performance gates.

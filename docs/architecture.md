@@ -6,18 +6,17 @@ interfaces and intentional limits.
 
 ```text
 pikatel (database, storage adapters, CLI, server)
-  ├── zform (sibling repository)
+  ├── zform (Git dependency)
   ├── log-object
-  │     ├── zform (sibling repository)
-  │     ├── resource-budget
-  │     └── telemetry-digest
+  │     ├── zform (Git dependency)
+  │     └── resource-budget
   ├── resource-budget
   └── telemetry-digest
 ```
 
 The libraries have no dependency on the engine. Cargo enforces this dependency direction.
 Internal libraries use `publish = false`. The engine and `log-object` inherit one
-zform path dependency from the workspace and build the sibling checkout directly.
+pinned [zform](https://github.com/wjordan/zform) Git dependency from the workspace.
 Compression belongs to zform.
 
 | component | owns | excludes |
