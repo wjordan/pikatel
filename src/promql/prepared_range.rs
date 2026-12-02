@@ -42,11 +42,42 @@ pub(super) fn evaluate(
     store: &MetricsStore, tenant: &str, q: &Query, start: i64, end: i64, step: i64,
     memory: &QueryMemory,
 ) -> Result<Option<Vec<RangeSeries>>, String> {
+    if let Expr::Bin { op: BinOp::Div, lhs, rhs, .. } = &q.expr
+        && is_sum_rate(lhs) && is_sum_rate(rhs)
+    {
+        let denominators = memory.scoped();
+        let Some(right) = aggregate(store, tenant, q, rhs, start, end, step, &denominators)? else { return Ok(None) };
+        let Some(left) = aggregate(store, tenant, q, lhs, start, end, step, memory)? else { return Ok(None) };
+        return Ok(Some(divide_rates(left, right)));
+    }
     if let Expr::Call(Func::HistogramQuantile, args) = &q.expr && let [Expr::Num(phi), buckets] = args.as_slice() {
         let Some(buckets) = aggregate(store, tenant, q, buckets, start, end, step, &memory.scoped())? else { return Ok(None) };
         return quantiles(*phi, buckets, memory).map(Some);
     }
     aggregate(store, tenant, q, &q.expr, start, end, step, memory)
+}
+
+fn is_sum_rate(expr: &Expr) -> bool {
+    matches!(expr, Expr::Agg { op: AggOp::Sum, param: None, expr, .. }
+        if matches!(expr.as_ref(), Expr::Call(Func::Rate, args) if matches!(args.as_slice(), [Expr::Sel(_)])))
+}
+
+// rate drops the metric name, so each complete label set is a unique vector-match key.
+// Either operand can have gaps even when the group exists on both sides.
+fn divide_rates(mut left: Vec<RangeSeries>, right: Vec<RangeSeries>) -> Vec<RangeSeries> {
+    let right: HashMap<_, _> = right.into_iter().collect();
+    left.retain_mut(|(labels, points)| {
+        let Some(divisors) = right.get(labels) else { return false };
+        let mut divisors = divisors.iter().peekable();
+        points.retain_mut(|(t, value)| {
+            while divisors.next_if(|(ts, _)| ts < t).is_some() {}
+            let Some((_, divisor)) = divisors.next_if(|(ts, _)| ts == t) else { return false };
+            *value /= *divisor;
+            true
+        });
+        !points.is_empty()
+    });
+    left
 }
 
 /// `histogram_quantile(phi, buckets)` at each step as the stepwise evaluator gives it: per
@@ -224,6 +255,37 @@ mod tests {
                 }
             }
             if stage == 1 { store.append("t", &rows); }
+        }
+    }
+
+    #[test]
+    fn prepared_rate_ratios_match_groups_and_steps() {
+        let store = MetricsStore::new(MemBucket::new(), EngineConfig::default(), 1 << 20);
+        let mut rows = Vec::new();
+        for (name, job, samples) in [
+            ("failed", "api", vec![(0, 7.), (10, 9.), (20, 0.), (30, 1.), (70, 1.), (80, 1.)]),
+            ("total", "api", vec![(10, 0.), (20, 0.), (40, 6.), (50, 8.), (70, 8.), (80, 8.)]),
+            ("failed", "left_only", vec![(0, 0.), (10, 1.)]),
+            ("total", "right_only", vec![(0, 0.), (10, 1.)]),
+        ] {
+            rows.push(SeriesData { labels: vec![("__name__".into(), name.into()), ("job".into(), job.into())],
+                samples: samples.into_iter().map(|(s, v)| Sample { t: s * 1000, v }).collect() });
+        }
+        store.append("t", &rows);
+        let check = |source: &str| {
+            let query = parse(source).unwrap();
+            let expected = reference(&store, &query, 0, 90_000, 10_000);
+            let actual = evaluate(&store, "t", &query, 0, 90_000, 10_000, &store.query_memory()).unwrap().unwrap();
+            assert_bits(&actual, &expected);
+            actual
+        };
+        for flushed in [false, true] {
+            if flushed { store.flush("t").unwrap(); }
+            let result = check("sum by (job) (rate(failed[25s])) / sum by (job) (rate(total[25s]))");
+            assert_eq!(result.len(), 1);
+            assert!(result[0].1.iter().any(|(_, v)| v.is_infinite()));
+            assert!(result[0].1.iter().any(|(_, v)| v.is_nan()));
+            check("sum(rate(failed[20s] offset 10s)) / sum(rate(total[35s]))");
         }
     }
 

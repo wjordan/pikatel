@@ -984,13 +984,62 @@ fn search_tags(db: &UnifiedDb, tenant: &str, query: &str, v2: bool) -> Result<Re
     Ok(Resp::json(200, format!(r#"{{"scopes":[{}],"metrics":{{}}}}"#, scopes.join(","))))
 }
 
+/// Complete service and operation lists. Read resource labels from the block directory
+/// when it proves a matching span exists. A time window between two spans needs a row scan.
+fn discovery_values(db: &UnifiedDb, tenant: &str, field: &Field, params: &HashMap<String, String>) -> Result<BTreeSet<String>, String> {
+    let preds = params.get("q").and_then(|q| parse_traceql(q).ok()).unwrap_or_default();
+    let (min_t, max_t) = time_range(params)?;
+    let (q, _, _) = log_query(&preds, min_t, max_t, 0);
+    let labels_only = preds.iter().all(|p| matches!(p.field, Field::Resource(_))
+        && matches!(p.op, Op::Eq) && p.num.is_none() && !p.text.is_empty());
+    let store = db.traces.logs_store();
+    let mut vals = BTreeSet::new();
+    if *field == Field::Name && labels_only {
+        store.scan_field(tenant, &q, "_msg", &mut |_, _, name| {
+            if let Ok(name) = std::str::from_utf8(name) && !vals.contains(name) { vals.insert(name.to_owned()); }
+            true
+        })?;
+        return Ok(vals);
+    }
+
+    let collect = |vals: &mut BTreeSet<String>, labels: &Labels, e: &LogEntry| {
+        if preds.iter().all(|p| p.eval(labels, e))
+            && let Some(value) = resolve(field, labels, e) && !vals.contains(value)
+        {
+            vals.insert(value.to_owned());
+        }
+    };
+    // A flush between reading the head and listing objects can only repeat a value.
+    store.visit_head(tenant, &q, |labels, e| collect(&mut vals, labels, e));
+    let indexed = matches!(field, Field::Resource(_)) && labels_only;
+    let mut plan = store.plan_block_reads(tenant, &q, indexed)?;
+    let mut scan = Vec::new();
+    for (i, b) in plan.blocks.iter().enumerate() {
+        if let Field::Resource(key) = field && indexed && (min_t <= b.min_t || b.max_t <= max_t) {
+            if let Some(v) = label(&b.labels, key) { vals.insert(v.to_owned()); }
+        } else {
+            scan.push(i);
+        }
+    }
+    let mut error = None;
+    store.read_blocks_each(&mut plan, &scan, None, |block, entries| match entries {
+        Ok(entries) => { for e in &entries { collect(&mut vals, &block.labels, e); } }
+        Err(e) => error = Some(e),
+    });
+    if let Some(e) = error { return Err(e); }
+    Ok(vals)
+}
+
 fn tag_values(db: &UnifiedDb, tenant: &str, tag: &str, query: &str, v2: bool) -> Result<Resp, String> {
     let tag = url_decode_str(tag);
     // v1 tag names are unscoped (`service.name`, `http.method`).
     let field = parse_field(&tag).unwrap_or_else(|_| Field::Any(tag.clone()));
+    let params = parse_form_params(query);
     let mut vals = BTreeSet::new();
-    if field != Field::Duration {
-        for sd in tag_scan(db, tenant, &parse_form_params(query))? {
+    if matches!(field, Field::Resource(_) | Field::Name) || matches!(&field, Field::Any(k) if k == "service.name") {
+        vals = discovery_values(db, tenant, &field, &params)?;
+    } else if field != Field::Duration {
+        for sd in tag_scan(db, tenant, &params)? {
             for e in &sd.entries {
                 if let Some(v) = resolve(&field, &sd.labels, e) {
                     vals.insert(v.to_string());
@@ -1307,6 +1356,30 @@ mod tests {
 
         let (_, v) = call(&db, "GET", "/api/search/tag/service.name/values", "", "");
         assert_eq!(strs(&get(&v, &["tagValues"])), ["frontend", "payments"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn discovery_reads_past_the_span_cap_and_checks_partial_blocks() {
+        let (db, dir) = setup("complete_discovery");
+        let store = db.traces.logs_store();
+        let entry = |t, name: &str| LogEntry { t, line: name.into(), fields: Default::default() };
+        let mut entries: Vec<_> = (0..=TAG_SCAN_CAP).map(|i| entry(T0 + i as i64, "frequent")).collect();
+        entries.push(entry(T0 + 10_000_000_000, "late"));
+        store.append("other", &[StreamData { labels: vec![("service.name".into(), "batch".into())], entries }]);
+        let values = |tag: &str, query: &str| {
+            let reply = tag_values(&db, "other", tag, query, false).unwrap();
+            let data = parse_json_val(&reply.body, &mut 0).unwrap();
+            strs(&get(&data, &["tagValues"]))
+        };
+        for flushed in [false, true] {
+            if flushed { store.flush("other").unwrap(); }
+            assert_eq!(values("name", ""), ["frequent", "late"]);
+            assert_eq!(values("name", &q(r#"{ name =~ "la.*" }"#)), ["late"]);
+            assert_eq!(values("resource.service.name", ""), ["batch"]);
+            assert!(values("resource.service.name", "start=1700000001&end=1700000002").is_empty());
+            assert_eq!(values("resource.service.name", "start=1700000009&end=1700000010"), ["batch"]);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
