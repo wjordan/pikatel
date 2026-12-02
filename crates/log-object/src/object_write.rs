@@ -107,12 +107,26 @@ fn encode_line_block(
     let ts = compress_timestamps(&rows.ts, zenc);
     // Database-derived fields come only from JSON objects. The codec also projects logfmt,
     // so record this distinction once instead of rebuilding lines on every projection.
+    let messages = rows.msgs();
+    let fields_stored = super::ingest_raw::stored_only(&messages);
+    let mut plain_field_paths = lines.is_some() && !fields_stored;
     let (mode, data) = if lines.is_some() {
         let mut json = zform::JsonDoc::default();
-        let json_objects = rows.msgs().iter().all(|m| json.parse_root_object(m));
+        let json_objects = !fields_stored && messages.iter().all(|m| {
+            if !json.parse_root_object(m) { return false; }
+            // Derived fields stop one object below the root. Escaped keys and a
+            // literal dotted root key can change which path denotes that field.
+            plain_field_paths = plain_field_paths && json.kid_range(0).all(|i| {
+                let k = json.kids[i];
+                !k.key_esc && !m[k.key_start as usize..k.key_end as usize].contains(&b'.')
+                    && json.kid_range(k.node as usize).all(|j| !json.kids[j].key_esc)
+            });
+            true
+        });
+        plain_field_paths &= json_objects;
         (COL_ZLINE, vec![u8::from(json_objects)])
     } else {
-        super::ingest_raw::encode_raw_column(&rows.msgs(), zenc)
+        super::ingest_raw::encode_raw_column(&messages, zenc)
     };
     let mut cols = vec![EncodedCol { name: "_msg".into(), mode, data }];
     let mut blooms = vec![BlockBloom { col: "_msg".into(), tok: Vec::new(), tri: Vec::new(), num: None }];
@@ -148,6 +162,8 @@ fn encode_line_block(
         max_t: *rows.ts.iter().max().unwrap(),
         count: rows.len(),
         unique: !rows.has_duplicates(),
+        plain_field_paths,
+        fields_stored,
         ts,
         cols,
         blooms,
@@ -310,10 +326,6 @@ pub fn encode_spooled_object<W: Write>(
     let mut terms = term_index.map(|t| super::term_index::RowTokens::new(t.0, threads, t.1, t.2, t.3)).transpose()?;
     let mut routing_hashes = HashSet::with_capacity(65536);
     // Fields can reference the completed message file, so encode messages first.
-    let stored_only = |msgs: &[&[u8]]| msgs.iter().all(|m| {
-        std::str::from_utf8(m).is_ok_and(|s| !s.trim_start().starts_with('{'))
-    });
-    let mut fields_stored = true;
     let mut written = if hints.message_column && lines.profile.is_none() && terms.is_none() {
         None
     } else {
@@ -328,7 +340,6 @@ pub fn encode_spooled_object<W: Write>(
         for spec in &blocks {
             let rows = load_rows(spec, &mut spool)?;
             let msgs = rows.msgs();
-            fields_stored &= stored_only(&msgs);
             let (pushed, tokenized) = std::thread::scope(|s| {
                 let tok = terms.as_mut().map(|t| s.spawn(|| t.add_block(&msgs)));
                 (lw.push(&msgs, &mut spool), tok.map_or(Ok(()), |h| h.join().unwrap_or_else(|_| Err("tokenizer panicked".into()))))
@@ -345,8 +356,6 @@ pub fn encode_spooled_object<W: Write>(
         let rows = load_rows(spec, &mut spool)?;
         if written.is_none() {
             let msgs = rows.msgs();
-            // A JSON operation name can supply derived fields, just like a log line.
-            fields_stored &= stored_only(&msgs);
             asm.add_identifiers(&msgs);
         }
         let part = BlockPart { labels: spec.labels, rows: &rows };
@@ -365,7 +374,6 @@ pub fn encode_spooled_object<W: Write>(
     if let Some(written) = written {
         asm.set_lines(spool, written.off, written.len, written.index);
     }
-    asm.fields_stored = fields_stored;
     drop(blocks);
     drop(stream_cols);
     drop(streams);

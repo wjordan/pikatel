@@ -166,8 +166,7 @@ pub struct LogQuery {
     pub line_any: Vec<String>,
     pub line_words: Vec<String>,
     /// `(name, value)` pairs the caller's own filter requires of a field read from the row: the
-    /// value sits in a stream label or stored field of that name, or else verbatim in the
-    /// line. These only prune; the caller still tests each row.
+    /// value sits in a stream label or stored field of that name, or is derived from the line. These only prune; the caller still tests each row.
     pub field_literals: Vec<(String, String)>,
     pub field_eq: Vec<(String, String)>,
     pub field_num_cmp: Vec<(String, NumCmpOp, f64)>,
@@ -516,7 +515,7 @@ fn row_mask((ts, msgs, cols): &NativeRows, labels: &Labels, s: &Scan) -> Option<
     // Per literal a label cannot hold, the stored columns that could hold it for a row; a
     // projection may have left such a column undecoded.
     let literals: Vec<(&str, Vec<&Vec<Vec<u8>>>)> = s.literals.iter()
-        .filter(|(name, _)| s.project.is_empty() && !labels.iter().any(|(k, _)| same_field(k, name)))
+        .filter(|(name, value)| s.project.is_empty() && derivable_literal(value) && !labels.iter().any(|(k, _)| same_field(k, name)))
         .map(|(name, value)| {
             let named = |c: &str| same_field(if c == MSG_FIELD { "_msg" } else { c }, name);
             (value.as_str(), cols.iter().filter(|(c, _)| named(c)).map(|(_, v)| v).collect())
@@ -534,7 +533,8 @@ fn row_mask((ts, msgs, cols): &NativeRows, labels: &Labels, s: &Scan) -> Option<
                 // A line that is not UTF-8 is tested once it is made text.
                 && ((!lines && literals.is_empty()) || std::str::from_utf8(&msgs[i]).map_or(true, |line| {
                     (!lines || s.line_passes(line))
-                        && literals.iter().all(|(value, stored)| stored.iter().any(|c| !c[i].is_empty()) || line.contains(value))
+                        && (literals.iter().all(|(value, stored)| stored.iter().any(|c| !c[i].is_empty()) || line.contains(value))
+                            || line.contains('\\'))
                 }))
         })
         .collect())
@@ -1258,9 +1258,7 @@ fn same_field(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).all(|(x, y)| x == y || !(x.is_ascii_alphanumeric() || y.is_ascii_alphanumeric()))
 }
 
-/// Whether a value derived from a JSON line appears verbatim in it: printable ASCII that no
-/// common encoder escapes (some write `<`, `>`, `&`, `'` and `=` as `\u` escapes), and not a
-/// number, whose text the derivation may reformat.
+/// A searchable literal in a JSON scalar without escapes. Numeric derivation can reformat the lexeme.
 pub(crate) fn derivable_literal(v: &str) -> bool {
     !v.is_empty()
         && v.bytes().all(|c| (0x20..0x7f).contains(&c) && !matches!(c, b'"' | b'\\' | b'/' | b'<' | b'>' | b'&' | b'\'' | b'='))
@@ -1923,7 +1921,8 @@ impl LogsStore {
 
     /// The ranges `view` lacks, read with the buffers it already holds.
     fn fetch_missing(&self, om: &ObjMeta, view: &NativeView, want: &[(u64, u64)]) -> Result<Vec<Piece>, String> {
-        self.fetch_bounded(om, want, None, &held_over(view, want), ANYWHERE)
+        let unit = self.engine.bucket().range_read_unit(&om.key, crate::storage::FETCH_MAX_BYTES);
+        self.fetch_by_unit(om, want, None, &held_over(view, want), ANYWHERE, unit)
     }
 
     /// `ranges` of `om`, ascending, assembled from buffers the caller `held`, pieces in the
@@ -1933,6 +1932,10 @@ impl LogsStore {
     /// request unless known bytes lie between, requests run in parallel, and each is cached
     /// whole, so a later read finds its bytes however that read is cut.
     fn fetch_bounded(&self, om: &ObjMeta, ranges: &[(u64, u64)], block_end: Option<u64>, held: &[(u64, Piece)], grow: (u64, u64)) -> Result<Vec<Piece>, String> {
+        self.fetch_by_unit(om, ranges, block_end, held, grow, 1)
+    }
+
+    fn fetch_by_unit(&self, om: &ObjMeta, ranges: &[(u64, u64)], block_end: Option<u64>, held: &[(u64, Piece)], grow: (u64, u64), unit: u64) -> Result<Vec<Piece>, String> {
         let key = om.key.as_str();
         let Some(lo) = ranges.iter().map(|r| r.0).min() else { return Ok(Vec::new()) };
         let hi = ranges.iter().map(|r| r.0 + r.1).max().unwrap();
@@ -1970,6 +1973,12 @@ impl LogsStore {
         for (start, end) in holes {
             if let Some(last) = reqs.last_mut() {
                 let last_end = last.0 + last.1;
+                // Disjoint field streams often share or touch a disk-cache page. Even a
+                // resident slice between them costs no extra remote page to read across.
+                if unit > 1 && (last_end - 1) / unit + 1 >= start / unit && end - last.0 <= crate::storage::FETCH_MAX_BYTES {
+                    last.1 = end - last.0;
+                    continue;
+                }
                 if start - last_end <= policy.gap && uncovered(&cover, last_end, start).first() == Some(&(last_end, start)) {
                     // Past the longest request, the next one takes the bytes between, so no
                     // sliver is left for a later read cut differently to need on its own.
@@ -2116,6 +2125,19 @@ impl LogsStore {
         NativeView::whole((*data).clone())
     }
 
+    /// Blocks outside `probe` may match by a label or stored column. Replace only the
+    /// probed blocks' selections, intersecting any row offsets from earlier predicates.
+    fn narrow_derived(&self, om: &ObjMeta, view: &mut NativeView, keep: &mut [bool], probe: &[bool], key: Option<&str>, values: &[&[u8]]) -> Result<(), String> {
+        if !probe.contains(&true) { return Ok(()); }
+        let hits = self.with_lazy(om, view, || view.match_derived(probe, key, values))?;
+        keep.iter_mut().zip(probe).for_each(|(k, p)| *k &= !p);
+        for (b, rows) in hits {
+            keep[b] = true;
+            if let Some(rows) = rows { view.narrowed.insert(b, rows); }
+        }
+        Ok(())
+    }
+
     /// Blocks of `opened` that `s` keeps, from block metadata and the format's indexes; a native
     /// view also records the rows its term index narrows blocks to.
     fn candidates(&self, om: &ObjMeta, opened: &mut NativeView, s: &Scan) -> Result<Vec<usize>, String> {
@@ -2142,7 +2164,9 @@ impl LogsStore {
                 }
             }
         }
+        let names = if s.literals.is_empty() { None } else { view.logical_field_names()? };
         for (name, value) in s.literals {
+            if !derivable_literal(value) { continue; }
             // A label or a stored column can hold the value without the line holding it.
             let named = |k: &str| same_field(k, name);
             let stored = view.stores_field(&|k| named(if k == MSG_FIELD { "_msg" } else { k }))?;
@@ -2151,28 +2175,24 @@ impl LogsStore {
             if !probe.contains(&true) {
                 continue;
             }
-            // A value a JSON line holds has a quote, a colon or the like on both sides.
-            let v = &*view;
-            let hit = self.with_lazy(om, v, || v.may_contain_all(&probe, &[value.as_bytes()], true))?;
-            (0..keep.len()).filter(|&b| probe[b]).for_each(|b| keep[b] = hit[b]);
-            view.narrow_to_matches(&hit, &[value.as_bytes()], true)?;
+            let mut aliases = names.iter().flatten().filter(|k| named(k));
+            let key = aliases.next();
+            if view.fields_stored || (names.is_some() && key.is_none()) {
+                keep.iter_mut().zip(&probe).for_each(|(k, p)| *k &= !p);
+                continue;
+            }
+            let key = key.filter(|_| aliases.next().is_none()).map(String::as_str);
+            self.narrow_derived(om, view, &mut keep, &probe, key, &[value.as_bytes()])?;
         }
         for (k, v) in s.field_eq {
-            if !keep.contains(&true) {
-                break;
+            if !keep.contains(&true) { break; }
+            let stored = view.column_may_hold(stored_name(k), v.as_bytes())?;
+            if view.fields_stored {
+                and(&mut keep, stored);
+            } else if derivable_literal(v) {
+                let probe: Vec<_> = keep.iter().zip(stored).map(|(&k, stored)| k && !stored).collect();
+                self.narrow_derived(om, view, &mut keep, &probe, Some(k), &[v.as_bytes()])?;
             }
-            // A row holds the pair in a stored column, or derives it from its line.
-            let mut pass = view.column_may_hold(stored_name(k), v.as_bytes())?;
-            if !view.fields_stored {
-                if derivable_literal(v) {
-                    let view = &*view;
-                    let in_line = self.with_lazy(om, view, || view.may_contain_all(&keep, &[v.as_bytes()], false))?;
-                    pass.iter_mut().zip(in_line).for_each(|(p, l)| *p |= l);
-                } else {
-                    pass.fill(true);
-                }
-            }
-            and(&mut keep, pass);
         }
         for (k, op, rhs) in s.field_num_cmp {
             if !keep.contains(&true) {
@@ -3274,18 +3294,16 @@ impl LogsStore {
                 let mut cands = self.candidates(om, &mut view, &s).map_err(|e| fail(om, e))?;
                 if let Some((k, vs)) = set {
                     // As `candidates` prunes by one field value, for any of the set's.
-                    let mut pass = view.column_may_hold_any(stored_name(k), vs).map_err(|e| fail(om, e))?;
-                    if !view.fields_stored {
+                    let stored = view.column_may_hold_any(stored_name(k), vs).map_err(|e| fail(om, e))?;
+                    if view.fields_stored {
+                        cands.retain(|&b| stored[b]);
+                    } else if vs.iter().all(|v| std::str::from_utf8(v).is_ok_and(derivable_literal)) {
                         let mut kept = vec![false; view.blocks.len()];
                         cands.iter().for_each(|&b| kept[b] = true);
-                        for v in vs {
-                            match std::str::from_utf8(v).ok().filter(|v| derivable_literal(v)) {
-                                Some(_) => pass.iter_mut().zip(self.with_lazy(om, &view, || view.may_contain_all(&kept, &[v], false)).map_err(|e| fail(om, e))?).for_each(|(p, l)| *p |= l),
-                                None => pass.fill(true),
-                            }
-                        }
+                        let probe: Vec<_> = kept.iter().zip(stored).map(|(&k, stored)| k && !stored).collect();
+                        self.narrow_derived(om, &mut view, &mut kept, &probe, Some(k), vs).map_err(|e| fail(om, e))?;
+                        cands.retain(|&b| kept[b]);
                     }
-                    cands.retain(|&b| pass[b]);
                 }
                 Ok::<_, StoreError>(Mutex::new((om, view, cands)))
             })?;
@@ -3956,6 +3974,35 @@ mod tests {
     }
 
     #[test]
+    fn derived_equality_and_membership_keep_unicode_escapes() {
+        let store = LogsStore::new(MemBucket::new(), EngineConfig::default(), 8 << 20);
+        let line = r#"{"id":"\u0061\u0062\u0063"}"#;
+        store.append("t", &[StreamData {
+            labels: vec![],
+            entries: vec![
+                LogEntry { t: 1, line: line.into(), fields: Fields::default() },
+                LogEntry { t: 2, line: r#"{"id":"different"}"#.into(), fields: Fields::default() },
+            ],
+        }]);
+        let check = || {
+            let q = LogQuery { field_eq: vec![("id".into(), "abc".into())], ..Default::default() };
+            let rows = store.query("t", &q).unwrap();
+            assert_eq!(rows.iter().flat_map(|s| &s.entries).map(|e| e.line.as_str()).collect::<Vec<_>>(), [line]);
+            for (field, expected) in [("_msg", line.as_bytes()), ("id", b"abc".as_slice())] {
+                let mut found = Vec::new();
+                store.scan_fields_line_eq("t", &LogQuery::default(), None, &[field],
+                    Some(("id", &["absent", "abc"])), &mut |_, _, vals| { found.push(vals[0].to_vec()); true }).unwrap();
+                assert_eq!(found, [expected]);
+            }
+        };
+        check();
+        store.flush("t").unwrap();
+        check();
+        store.maintain("t", 25 * 3_600 * 1_000_000_000).unwrap();
+        check();
+    }
+
+    #[test]
     fn a_field_literal_prunes_blocks_that_hold_it_only_inside_a_longer_word() {
         let store = LogsStore::new(MemBucket::new(), EngineConfig::default(), 8 << 20);
         let lines = [r#"{"user":"abc"}"#, r#"{"user":"abcd"}"#, r#"{"user":"xyz","note":"abc"}"#, r#"{"user":"zabc"}"#];
@@ -3970,11 +4017,10 @@ mod tests {
             if compacted { store.maintain("t", 25 * 3_600 * 1_000_000_000).unwrap(); }
             let q = LogQuery { min_t: 0, max_t: 2000, field_literals: vec![("user".into(), "abc".into())], ..Default::default() };
             let (rows, stats) = store.query_scan("t", &q, &[]).unwrap();
-            // The caller tests the field itself: the note's value is a whole word too.
             let mut got: Vec<&str> = rows.iter().flat_map(|s| &s.entries).map(|e| e.line.as_str()).collect();
             got.sort();
             // A flushed object's lines are searched as substrings.
-            let want = if compacted { (vec![lines[0], lines[2]], 2) } else { (lines.to_vec(), 4) };
+            let want = if compacted { (vec![lines[0]], 1) } else { (lines.to_vec(), 4) };
             assert_eq!((got, stats.blocks_read), want, "compacted={compacted}");
         }
     }
@@ -4557,6 +4603,23 @@ mod tests {
         let got = store.fetch_ranges(&om, &[(8, 32)]).unwrap();
         assert_eq!(&got[0][..], &data[8..40]);
         assert_eq!((probe.bytes.load(Relaxed), probe.reads.load(Relaxed)), (16 + 16 + 16, 3));
+    }
+
+    #[test]
+    fn field_ranges_join_adjacent_cache_pages_and_skip_unrequested_pages() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let probe = Arc::new(Probe { inner: MemBucket::new(), short_from: u64::MAX.into(), ..Default::default() });
+        let data: Vec<_> = (0..128u8).collect();
+        probe.put("object", &data).unwrap();
+        let om = object(&data);
+        let store = LogsStore::new(probe.clone(), EngineConfig { fetch_gap_bytes: 0, ..exact() }, 1024);
+        let ranges = [(3, 2), (29, 2), (64, 2)];
+        let pieces = store.fetch_by_unit(&om, &ranges, None, &[], NOWHERE, 16).unwrap();
+        for (&(off, len), piece) in ranges.iter().zip(pieces) {
+            assert_eq!(&piece[..], &data[off as usize..(off + len) as usize]);
+        }
+        assert_eq!(probe.reads.load(Relaxed), 2);
+        assert_eq!(probe.bytes.load(Relaxed), 30);
     }
 
     #[test]

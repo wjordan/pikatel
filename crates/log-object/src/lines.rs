@@ -484,6 +484,11 @@ fn ready<T>(step: zform::Result<Step<T>>) -> Result<T, String> {
     }
 }
 
+fn line_predicate(needle: &[u8], word: bool) -> Predicate {
+    let substring = Predicate::Contains(needle.to_vec());
+    if word && !substring.filtered() { Predicate::Word(needle.to_vec()) } else { substring }
+}
+
 impl<'a> Lines<'a> {
     /// The lines of `bytes`, whose zform file `opened` is.
     pub fn open(bytes: LineBytes<'a>, opened: &LineFile, counts: impl Iterator<Item = usize>) -> Result<Self, String> {
@@ -618,13 +623,35 @@ impl<'a> Lines<'a> {
     /// over a block for a word.
     pub(super) fn matching(&self, needle: &[u8], word: bool, within: &RowSet) -> Result<RowSet, String> {
         let mut session = self.file.session();
-        let substring = Predicate::Contains(needle.to_vec());
-        let pred = if word && !substring.filtered() { Predicate::Word(needle.to_vec()) } else { substring };
+        let pred = line_predicate(needle, word);
         self.run(|src| session.matches(src, &pred, Some(within)))
     }
 
-    pub(super) fn matching_any(&self, terms: &[String], within: &RowSet) -> Result<RowSet, String> {
-        let pred = Predicate::Or(terms.iter().map(|s| Predicate::Contains(s.as_bytes().to_vec())).collect());
+    /// Matches printable, nonnumeric values against a projected JSON scalar. The common
+    /// case compares borrowed bytes. Only an escaped string needs the database's JSON decoder.
+    pub(super) fn matching_field(&self, path: &str, values: &[&[u8]], within: &RowSet) -> Result<RowSet, String> {
+        let mut session = self.file.session();
+        let mut hits = RowSet::default();
+        let set = (values.len() > 8).then(|| values.iter().copied().collect::<std::collections::HashSet<_>>());
+        let matches = |v: &[u8]| set.as_ref().map_or_else(|| values.contains(&v), |set| set.contains(v));
+        self.run(|src| session.fields(src, &[path], within, |row, _, value| {
+            if let Some(raw) = value {
+                let hit = match raw {
+                    [b'"', inner @ .., b'"'] => matches(inner) || (inner.contains(&b'\\')
+                        && super::json::parse_json_str(raw, &mut 0).is_ok_and(|s| matches(s.as_bytes()))),
+                    _ => matches(raw),
+                };
+                if hit { hits.push_range(row, row + 1); }
+            }
+            Ok(())
+        }))?;
+        Ok(hits)
+    }
+
+    pub(super) fn matching_any(&self, terms: &[&[u8]], word: bool, within: &RowSet) -> Result<RowSet, String> {
+        let mut predicates: Vec<_> = terms.iter().map(|&term| line_predicate(term, word)).collect();
+        if word { predicates.push(Predicate::Contains(vec![b'\\'])); }
+        let pred = Predicate::Or(predicates);
         let mut session = self.file.session();
         self.run(|src| session.matches(src, &pred, Some(within)))
     }
@@ -721,45 +748,33 @@ impl<'a> Lines<'a> {
         Ok((!repeated).then_some(out))
     }
 
-    /// Projects `paths[0]` (checking `paths[1..]` are all absent) into a single contiguous byte
-    /// arena and `(start, end)` spans per selected row (`(0, 0)` when absent).
+    /// Projects one path into a byte arena and one span per selected row. Multiple
+    /// values for a row need the row parser to resolve the field.
     pub(super) fn project_single_arena(
-        &self,
-        b: usize,
-        sel: Option<&[usize]>,
-        paths: &[&str],
+        &self, b: usize, sel: Option<&[usize]>, path: &str,
     ) -> Result<Option<(Vec<u8>, Vec<(u32, u32)>)>, String> {
         let target = self.rows(b, sel);
-        if target.is_empty() {
-            return Ok(Some((Vec::new(), Vec::new())));
-        }
+        if target.is_empty() { return Ok(Some((Vec::new(), Vec::new()))); }
         let n = target.len() as usize;
         let mut session = self.file.session();
         let mut arena = Vec::with_capacity(n * 16);
         let mut spans = Vec::with_capacity(n);
-        let mut last = vec![None; paths.len()];
-        let mut abort = false;
-        self.run(|src| session.fields(src, paths, &target, |row, p, value| {
-            if last[p] == Some(row) {
-                abort = true;
-            } else {
-                last[p] = Some(row);
-                if p == 0 {
-                    match value {
-                        Some(v) => {
-                            let s = arena.len() as u32;
-                            arena.extend_from_slice(v);
-                            spans.push((s, arena.len() as u32));
-                        }
-                        None => spans.push((0, 0)),
-                    }
-                } else if value.is_some() {
-                    abort = true;
-                }
+        let mut last = None;
+        let mut repeated = false;
+        self.run(|src| session.fields(src, &[path], &target, |row, _, value| {
+            if last == Some(row) { repeated = true; }
+            last = Some(row);
+            if !repeated {
+                let span = value.map_or((0, 0), |v| {
+                    let start = arena.len() as u32;
+                    arena.extend_from_slice(v);
+                    (start, arena.len() as u32)
+                });
+                spans.push(span);
             }
             Ok(())
         }))?;
-        Ok((!abort).then_some((arena, spans)))
+        Ok((!repeated).then_some((arena, spans)))
     }
 
     /// The rows of block `b` whose column held as a line reference equals `value`, which must

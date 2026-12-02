@@ -517,22 +517,65 @@ impl NativeView {
         Ok(())
     }
 
+    /// Candidate rows for equality or IN on derived JSON scalars. Ambiguous paths and
+    /// older objects keep any row whose raw text or an escape could supply the value.
+    pub fn match_derived(&self, keep: &[bool], key: Option<&str>, values: &[&[u8]]) -> Result<Vec<(usize, Option<Vec<usize>>)>, String> {
+        if keep.len() != self.blocks.len() { return Err("block selection length mismatch".into()); }
+        let obj = self.object()?;
+        let path = key.filter(|k| k.split('.').count() <= 2 && k.split('.').all(|part|
+            !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')));
+        let mut fallback = keep.to_vec();
+        let mut out = Vec::new();
+        if let (Some(key), Some(lines)) = (path, &obj.lines) {
+            let blocks = (0..keep.len()).filter(|&b| keep[b] && obj.entries[b].plain_field_paths);
+            let mut within = super::lines::RowSet::default();
+            for b in blocks.clone() {
+                fallback[b] = false;
+                for &(start, end) in lines.rows(b, self.narrowed.get(&b).map(Vec::as_slice)).ranges() {
+                    within.push_range(start, end);
+                }
+            }
+            if !within.is_empty() {
+                let hits = lines.matching_field(&format!("$.{key}"), values, &within)?;
+                for b in blocks {
+                    let rows = hits.intersect(&lines.rows(b, None));
+                    if !rows.is_empty() {
+                        let partial = rows.len() < self.blocks[b].rows as u64;
+                        out.push((b, partial.then(|| rows.iter().map(|r| (r - lines.starts[b]) as usize).collect())));
+                    }
+                }
+            }
+        }
+        if fallback.contains(&true) {
+            out.extend(self.match_line_terms(&fallback, values, true)?);
+        }
+        Ok(out)
+    }
+
     /// Candidate blocks for a literal disjunction, with row offsets where the line index
     /// resolves a partial block. Older objects can rule out blocks through their blooms.
     pub fn match_any(&self, keep: &[bool], terms: &[String]) -> Result<Vec<(usize, Option<Vec<usize>>)>, String> {
+        let terms: Vec<_> = terms.iter().map(String::as_bytes).collect();
+        self.match_line_terms(keep, &terms, false)
+    }
+
+    fn match_line_terms(&self, keep: &[bool], terms: &[&[u8]], word: bool) -> Result<Vec<(usize, Option<Vec<usize>>)>, String> {
         let obj = self.object()?;
         if keep.len() != self.blocks.len() { return Err("block selection length mismatch".into()); }
         let blocks = (0..self.blocks.len()).filter(|&b| keep[b]);
         let Some(lines) = &obj.lines else {
             return Ok(blocks.filter(|&b| !obj.entries[b].col_ranges.contains_key("_msg")
-                || terms.iter().any(|s| block_may_match(&obj, b, s.as_bytes(), false, false)))
+                || (word && block_may_match(&obj, b, br"\", false, false))
+                || terms.iter().any(|s| block_may_match(&obj, b, s, false, false)))
                 .map(|b| (b, None)).collect());
         };
         let mut within = super::lines::RowSet::default();
         for b in blocks.clone() {
-            within.push_range(lines.starts[b], lines.starts[b + 1]);
+            for &(start, end) in lines.rows(b, self.narrowed.get(&b).map(Vec::as_slice)).ranges() {
+                within.push_range(start, end);
+            }
         }
-        let hits = lines.matching_any(terms, &within)?;
+        let hits = lines.matching_any(terms, word, &within)?;
         let mut out = Vec::new();
         for b in blocks {
             let selected = hits.intersect(&lines.rows(b, None));
@@ -1163,14 +1206,12 @@ impl NativeView {
         let mut zdec = BlockDecoder::new();
         let obj = self.object()?;
         let e = &obj.entries[b];
-        if e.col_ranges.contains_key(stored_col) || e.col_ranges.contains_key(whole_col) {
+        if !e.plain_field_paths || e.col_ranges.contains_key(stored_col) || e.col_ranges.contains_key(whole_col) {
             return Ok(None);
         }
-        let (Some(msg), Some(lines)) = (e.col_ranges.get("_msg").copied(), &obj.lines) else {
-            return Ok(None);
-        };
+        let Some(lines) = &obj.lines else { return Ok(None) };
         let mut scratch = Vec::new();
-        if obj.read_range(msg.off, msg.len, &mut scratch) != [1] {
+        if !e.col_ranges.contains_key("_msg") {
             return Ok(None);
         }
         let rows = e.count;
@@ -1187,14 +1228,7 @@ impl NativeView {
         } else {
             (None, ts)
         };
-        let mut paths = vec![format!("$.{key}")];
-        if key.contains('.') {
-            let mut quoted = b"$".to_vec();
-            append_path_key(&mut quoted, key.as_bytes());
-            paths.push(String::from_utf8(quoted).map_err(|e| e.to_string())?);
-        }
-        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-        let Some((arena, spans)) = lines.project_single_arena(b, sel.as_deref(), &refs)? else {
+        let Some((arena, spans)) = lines.project_single_arena(b, sel.as_deref(), &format!("$.{key}"))? else {
             return Ok(None);
         };
         Ok(Some((ts, arena, spans)))
@@ -1242,28 +1276,13 @@ impl NativeView {
         // With no key asked for, no message is read, whatever form the block keeps it in.
         let derived = if keys.is_empty() {
             Vec::new()
-        } else if let (Some(msg), Some(lines)) = (e.col_ranges.get("_msg").copied(), &obj.lines) {
-            if obj.read_range(msg.off, msg.len, &mut scratch) != [1] {
+        } else if let Some(lines) = obj.lines.as_ref().filter(|_| e.plain_field_paths) {
+            if keys.iter().any(|key| key.split('.').count() > 2 || key.split('.').any(|part| !path_key_plain(part.as_bytes()))) {
                 return Ok(None);
             }
-            // Database keys are literal names, not array selectors or quoted path syntax.
-            if keys.iter().any(|key| key.split('.').any(|part| !path_key_plain(part.as_bytes()))) {
-                return Ok(None);
-            }
-            let mut paths: Vec<String> = keys.iter().map(|k| format!("$.{k}")).collect();
-            // A literal dotted key shadows its nested spelling, including in residual rows
-            // whose keys are absent from the model. Check values, not just model paths.
-            for key in keys.iter().filter(|key| key.contains('.')) {
-                let mut quoted = b"$".to_vec();
-                append_path_key(&mut quoted, key.as_bytes());
-                paths.push(String::from_utf8(quoted).map_err(|e| e.to_string())?);
-            }
+            let paths: Vec<String> = keys.iter().map(|k| format!("$.{k}")).collect();
             let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-            let Some(mut values) = lines.project(b, &refs)? else { return Ok(None) };
-            if values[keys.len()..].iter().flatten().any(|(kind, _)| *kind != ProjText::Absent) {
-                return Ok(None);
-            }
-            values.truncate(keys.len());
+            let Some(values) = lines.project(b, &refs)? else { return Ok(None) };
             values
         } else {
             return Ok(None);
@@ -1457,17 +1476,6 @@ fn path_key_plain(key: &[u8]) -> bool {
         && key
             .iter()
             .all(|&c| !(c <= b' ' || c == b'.' || c == b'[' || c == b']' || c == b'"' || c == b'\\' || c == 0x7f))
-}
-
-fn append_path_key(b: &mut Vec<u8>, key: &[u8]) {
-    if path_key_plain(key) {
-        b.push(b'.');
-        b.extend_from_slice(key);
-    } else {
-        b.extend_from_slice(b"[\"");
-        b.extend_from_slice(key);
-        b.extend_from_slice(b"\"]");
-    }
 }
 
 /// Index in `opened` of block `b`'s column `name`, opened there if absent; a peer column's peer
