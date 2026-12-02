@@ -1,7 +1,7 @@
 """Cross-engine comparison page from the maintained suite's bench-record/v1 files.
 
 Every suite figure comes from a record passed in. Engines are compared only on identical
-(benchmark, seed, corpus digest); time and CPU only on the selected tsdb-rs record's host;
+(benchmark, seed, corpus digest); time and CPU use comparable runners;
 store traffic only between engines that use the object store.
 """
 import html
@@ -165,7 +165,11 @@ def host_of(rec):
     return rec["host"].get("cpu"), rec["host"].get("cores")
 
 
-def same_host(a, b):
+def comparable_runners(a, b):
+    if "sweep_group" in a or "sweep_group" in b:
+        groups = [r.get("sweep_group", r["host"].get("comparison")) for r in (a, b)]
+        if any(groups):
+            return groups[0] == groups[1]
     return host_of(a) == host_of(b) and a["host"].get("comparison") == b["host"].get("comparison")
 
 
@@ -174,8 +178,7 @@ def uses_store(rec):
 
 
 def choose(records):
-    """{engine: {bench key: record}}: per engine, the build of its newest record, and of that
-    build the newest record per benchmark and seed. Also returns every hero record, for trends."""
+    """Select the latest build per engine, or the per-dataset builds in an incremental sweep."""
     by_engine = defaultdict(list)
     for rec in records:
         by_engine[rec["engine"]["name"]].append(rec)
@@ -183,8 +186,9 @@ def choose(records):
     for name, recs in by_engine.items():
         recs.sort(key=lambda r: r["time"])
         build = lambda r: r["engine"].get("version") or r["engine"].get("binary_sha256")
+        any_overlay = any("sweep_group" in r for r in recs)
         pinned = build(recs[-1])
-        chosen[name] = {bench_key(r): r for r in recs if build(r) == pinned}
+        chosen[name] = {bench_key(r): r for r in recs if any_overlay or build(r) == pinned}
     return chosen, by_engine.get(HERO, [])
 
 
@@ -233,8 +237,9 @@ def build(records):
         newest = max(chosen[name].values(), key=lambda r: r["time"])
         config = newest["engine"].get("config", {})
         known = [r for r in chosen[name].values() if r["engine"].get("commit")] or [newest]
-        on_host = any(key in hero_by_corpus and same_host(rec, hero_by_corpus[key]) for key, rec in chosen[name].items())
-        info[name] = dict(name=name, version=version(max(known, key=lambda r: r["time"])["engine"]), slot=SLOTS.get(name, 0),
+        on_host = any(key in hero_by_corpus and comparable_runners(rec, hero_by_corpus[key]) for key, rec in chosen[name].items())
+        versions = dict.fromkeys(version(r["engine"]) for r in sorted(known, key=lambda r: r["time"], reverse=True))
+        info[name] = dict(name=name, version=", ".join(versions), slot=SLOTS.get(name, 0),
                           host=newest["host"], same_host=on_host, cpus=config.get("cpus"),
                           flags=config.get("flags", []), object_store=uses_store(newest),
                           runs=sorted({r["run"] for r in chosen[name].values()}), time=newest["time"],
@@ -275,7 +280,7 @@ def build(records):
                         cell[m["id"]] = measured[m["id"], query] if state[0] == "ok" else state[0]
                         if state[1]:
                             cell.setdefault("detail", {})[m["id"]] = state[1]
-                    if rec and (key not in hero_by_corpus or not same_host(rec, hero_by_corpus[key])):
+                    if rec and (key not in hero_by_corpus or not comparable_runners(rec, hero_by_corpus[key])):
                         cell["other_host"] = True
                     if rec is None or "mismatch" in cell.values():
                         cell["absent"] = True  # nothing comparable recorded: not in rankings
@@ -323,7 +328,8 @@ def build(records):
                     trend[item][m["id"]] = series
     coverage = {e: {n: dict(ok=bool(p.get("pass")), checks=p.get("checks", [])) for n, p in recs["coverage/api"]["phases"].items()
                     if n.startswith("case.")} for e, recs in chosen.items() if "coverage/api" in recs}
-    slim = {e: {k: dict({f: r[f] for f in ("run", "time", "seed", "corpus", "phases", "host")}, object_store=uses_store(r))
+    slim = {e: {k: dict({f: r[f] for f in ("run", "time", "seed", "corpus", "phases", "host")},
+                         version=version(r["engine"]), object_store=uses_store(r))
                 for k, r in recs.items()
                 if k != "coverage/api"} for e, recs in chosen.items()}
     return dict(hero=HERO, unit=unit, engines=info, metrics=specs, signals=signals, items=items, groups=groups,
@@ -483,10 +489,8 @@ def methodology(data):
         f"Object-store engines use the harness's store, which delays every request {objectstore.LATENCY_S * 1000:g} ms; requests, "
         "sequential round trips and bytes are counted outside the engine. Engines that keep data on local disk show n/a for "
         "store traffic.",
-        f"CPU is {unit}. Time and CPU averages use records from the same host as {HERO}; other values are marked "
-        "different host. Sizes, bytes and request counts are host-independent.",
-        "Engines are compared only on the same benchmark, seed and corpus digest. Each engine is pinned to one build "
-        f"(its newest). Comparisons use one {HERO} build, and other builds appear as trends.",
+        f"CPU is {unit}. Incremental timings can span CPU models.",
+        "Comparisons use the same benchmark, seed and corpus digest.",
         "Lower is better. Each overall bar is an arithmetic mean over the same checked tests for its engines. "
         "Changing the engine filters recomputes which tests they have in common.",
     ]

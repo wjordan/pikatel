@@ -304,7 +304,7 @@ function openItem(key, metricId) {
       ["Engine", "Version", "Run", "Seed", "Host", "Data", "Flags"],
       engines.map((e) => {
         const info = data.engines[e], r = recs[e];
-        return [e, info.version, r?.run, r?.seed, `${r?.host.cpu ?? "—"} · ${r?.host.cores ?? ""}`,
+        return [e, r?.version ?? "—", r?.run, r?.seed, `${r?.host.cpu ?? "—"} · ${r?.host.cores ?? ""}`,
           r && (r.object_store ? "object store" : "local disk"), info.flags.join(" ")];
       }),
     ),

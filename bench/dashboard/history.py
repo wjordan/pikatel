@@ -96,45 +96,26 @@ def update(args, folder):
     return history(folder)
 
 
-def _compatible_hero(candidate, base):
-    """True when a newer `main` tsdb-rs record matches a sweep's tsdb-rs baseline closely
-    enough to update the comparison charts without re-running the other engines."""
-    if candidate.get("schema") != "bench-record/v1":
-        return False
-    eng = candidate.get("engine", {})
-    if eng.get("name") != engines.HERO or not eng.get("commit") or eng.get("dirty"):
-        return False
-    if candidate.get("seed") != base.get("seed", 1):
-        return False
-    if candidate.get("corpus", {}).get("sha256") != base.get("corpus", {}).get("sha256"):
-        return False
-    if engines.host_of(candidate) != engines.host_of(base):
-        return False
-    if overview.classes(candidate) != overview.classes(base):
-        return False
-    if eng.get("config", {}).get("disk_cache", False) != base.get("engine", {}).get("config", {}).get("disk_cache", False):
-        return False
-    if engines.has_split_timing([base]) and not engines.has_split_timing([candidate]):
-        return False
-    return True
-
-
-def _bind_comparison(rec, base):
-    """Pairs an overlaid tsdb-rs record with the sweep's per-benchmark runner group."""
-    group = base.get("host", {}).get("comparison")
-    if not group:
-        return rec
-    return dict(rec, host=dict(rec["host"], comparison=group))
+def compatible(candidate, base):
+    engine = candidate["engine"]
+    if engine["name"] == engines.HERO:
+        if not engine.get("commit") or engine.get("dirty"):
+            return False
+    else:
+        for field in ("version", "binary_sha256"):
+            if engine.get(field) != base["engine"].get(field):
+                return False
+    config, baseline = (r["engine"].get("config", {}) for r in (candidate, base))
+    return (candidate["corpus"]["sha256"] == base["corpus"]["sha256"]
+            and config.get("cpus") == baseline.get("cpus")
+            and config.get("disk_cache", False) == baseline.get("disk_cache", False)
+            and engines.uses_store(candidate) == engines.uses_store(base)
+            and (not engines.has_split_timing([base]) or engines.has_split_timing([candidate])))
 
 
 def comparison_records(folder):
-    """Current engine comparison and older measurements for overview trends.
-
-    When a full sweep exists, compatible `main` pushes newer than that sweep overlay their
-    `tsdb-rs` records (from `runs/after/records.jsonl`) onto the sweep's reference engines
-    so comparison charts and trends stay current without requiring a full sweep per commit.
-    """
-    records, sweeps, main_after = [], {}, {}
+    """Refresh sweep cells from later main pushes and retain superseded records for trends."""
+    records, sweeps, pushes = [], {}, {}
     for path in sorted(folder.glob("*/*.tar.gz")):
         try:
             with tarfile.open(path, "r:gz") as archive:
@@ -142,20 +123,18 @@ def comparison_records(folder):
                 if not sweep and member(archive, "ref.txt").decode().strip() != "main":
                     continue
                 match = ARCHIVE.fullmatch(path.relative_to(folder).as_posix())
+                if not match:
+                    continue
+                key = tuple(map(int, match.groups()[1:]))
+                rows = [json.loads(line) for name in archive.getnames() if ENGINE_RECORDS.fullmatch(name)
+                        for line in member(archive, name).splitlines() if line.strip()]
                 if sweep:
-                    if not match:
-                        continue
-                    destination = []
-                    sweeps[tuple(map(int, match.groups()[1:]))] = destination
+                    sweeps[key] = rows
                 else:
-                    destination = records
-                    if match and (raw := member(archive, "runs/after/records.jsonl")):
-                        main_after[tuple(map(int, match.groups()[1:]))] = [
-                            json.loads(line) for line in raw.splitlines() if line.strip()
-                        ]
-                for name in archive.getnames():
-                    if ENGINE_RECORDS.fullmatch(name):
-                        destination += [json.loads(line) for line in member(archive, name).splitlines() if line.strip()]
+                    after = [json.loads(line) for line in member(archive, "runs/after/records.jsonl").splitlines()
+                             if line.strip()]
+                    pushes[key] = (rows, after)
+                    records.extend(rows)
         except (OSError, EOFError, tarfile.TarError, ValueError):
             continue  # history() reports unreadable archives
     def valid(rows):
@@ -167,23 +146,21 @@ def comparison_records(folder):
     for key in sweeps.keys() - {newest}:
         records.extend(sweeps[key])
     current = valid(sweeps[newest])
-    sweep_hero = {r["benchmark"]: r for r in current
-                  if r["engine"]["name"] == engines.HERO and r.get("seed") == 1
-                  and r["benchmark"].split("/")[0] in overview.SIGNALS}
-    overlays = []
-    if sweep_hero:
-        for key in sorted(k for k in main_after if k > newest):
-            by_bench = {r["benchmark"]: r for r in valid(main_after[key])
-                        if r["engine"]["name"] == engines.HERO and r.get("seed") == 1}
-            if all(b in by_bench and _compatible_hero(by_bench[b], base) for b, base in sweep_hero.items()):
-                overlays.append([_bind_comparison(by_bench[b], base) for b, base in sweep_hero.items()])
-    if overlays:
-        records.extend(sweep_hero.values())
-        for rows in overlays[:-1]:
-            records.extend(rows)
-        others = [r for r in current if not (r["engine"]["name"] == engines.HERO and r["benchmark"] in sweep_hero)]
-        current = others + overlays[-1]
-    return current, valid(records)
+    def cell(r):
+        return r["benchmark"], r["seed"], r["engine"]["name"]
+
+    baseline = {cell(r): r for r in current}
+    latest = baseline.copy()
+    for key in sorted(k for k in pushes if k > newest):
+        peers, after = pushes[key]
+        candidates = [r for r in valid(peers) if r["engine"]["name"] != engines.HERO] + valid(after)
+        for r in candidates:
+            k = cell(r)
+            base = baseline.get(k)
+            if base and compatible(r, base):
+                records.append(latest[k])
+                latest[k] = dict(r, sweep_group=base["host"].get("comparison"))
+    return list(latest.values()), valid(records)
 
 
 def pages(args, folder, *, strict=False):

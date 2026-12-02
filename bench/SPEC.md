@@ -258,9 +258,9 @@ weight in four per-signal averages: stored fraction, ingest CPU per raw GB, and 
 warm query latency. Latencies are means over queries from shared answered classes within
 each dataset. Cold charts include object-store engines only. An engine averages its
 checked datasets. A coverage popover names the omitted datasets. Trend points use the
-same dataset subset as the current average. Between full cross-engine sweeps, compatible
-`main` pushes (same runner hardware, corpora, query classes and cache configuration) update
-`pikatel` on the overview and engine pages beside the latest sweep's reference engines.
+same dataset subset as the current average. Between sweeps, each main push refreshes the datasets and engines it measured.
+Records must match the sweep's corpus digest, seed, processor allocation and storage mode.
+Reference engines keep their sweep release. Query classes and CPU models can differ.
 `engines.html` (`bench engines RUN...` renders it
 alone) shows the arithmetic mean for each metric in its measurement units, using the same
 checked tests for every displayed engine. Expanding a metric shows charts per dataset and

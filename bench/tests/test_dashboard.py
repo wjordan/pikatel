@@ -273,7 +273,12 @@ class OverviewTest(unittest.TestCase):
             for r in (sweep_tsdb, sweep_loki):
                 r["host"]["comparison"] = "sweep-10-0"
                 r["engine"]["config"]["disk_cache"] = True
+            untouched = built("1" * 40)
+            untouched["benchmark"] = "metrics/old"
+            untouched["engine"]["binary_sha256"] = "older build"
+            untouched["host"]["comparison"] = "sweep-10-1"
             write_archive("1" * 40, "10-1.tar.gz", {
+                "engines/1/tsdb-rs/records.jsonl": json.dumps(untouched),
                 "engines/0/tsdb-rs/records.jsonl": json.dumps(sweep_tsdb),
                 "engines/0/loki/records.jsonl": json.dumps(sweep_loki),
                 "ref.txt": "main",
@@ -283,7 +288,12 @@ class OverviewTest(unittest.TestCase):
             # Newer compatible main push updates tsdb-rs and feeds the overview trend.
             newer = built("2" * 40, scale=1.0, time="2026-01-02T00:00:00Z")
             newer["engine"]["config"]["disk_cache"] = True
+            newer["host"]["cpu"] = "cpu B"
+            newer["phases"]["query.new.cold"] = newer["phases"]["query.term.cold"]
+            peer = record("loki", scale=4, time="2026-01-02T00:02:00Z")
+            peer["engine"]["config"]["disk_cache"] = True
             write_archive("2" * 40, "11-1.tar.gz", {
+                "engines/0/loki/records.jsonl": json.dumps(peer),
                 "runs/after/records.jsonl": json.dumps(newer),
                 "ref.txt": "main",
             })
@@ -303,20 +313,24 @@ class OverviewTest(unittest.TestCase):
             })
 
             current, earlier = comparison_records(Path(root))
-            by_eng = {r["engine"]["name"]: r for r in current}
+            by_eng = {r["engine"]["name"]: r for r in current if r["benchmark"] == "logs/c"}
             self.assertEqual(by_eng["pikatel"]["engine"]["commit"], "2" * 40)
-            self.assertEqual(by_eng["pikatel"]["host"]["comparison"], "sweep-10-0")
+            self.assertEqual(by_eng["pikatel"]["host"], newer["host"])
             self.assertEqual(by_eng["loki"]["engine"]["name"], "loki")
 
             ov = overview.build(earlier + current, current=current, history={"1" * 40: 1, "2" * 40: 2})
-            signal, = ov["signals"]
+            signal = ov["signals"][0]
             self.assertEqual([p["commit"] for p in signal["rollup"]["x"]], ["1" * 40, "2" * 40])
             size = next(c for c in signal["rollup"]["cards"] if c["id"] == "size")
             self.assertEqual(size["series"]["pikatel"], [0.1, 0.05])
-            self.assertEqual(size["latest"]["loki"], 0.15)
+            self.assertEqual(size["latest"]["loki"], 0.2)
 
             eng = engines.build(current)
-            self.assertEqual(eng["engines"]["pikatel"]["version"], "2" * 8)
+            self.assertEqual(eng["records"]["pikatel"]["metrics/old"]["version"], "1" * 8)
+            self.assertEqual(eng["records"]["pikatel"]["logs/c"]["version"], "2" * 8)
+            cells = eng["items"]["logs/c:new"]["cells"]
+            self.assertIsInstance(cells["pikatel"]["cold_time"], float)
+            self.assertEqual(cells["loki"]["cold_time"], "missing")
             self.assertTrue(eng["engines"]["loki"]["same_host"])
 
 

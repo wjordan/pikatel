@@ -124,9 +124,12 @@ def build(records, history=None, current=None):
     if not runner_groups:
         records = [r for r in records if engines.host_of(r) == host]
     active = {}
+    current_peers = defaultdict(dict)
     if current is not None:
         for r in sorted(current, key=epoch):
-            if r["engine"]["name"] == HERO and r["engine"].get("commit") and not r["engine"].get("dirty"):
+            if r["engine"]["name"] != HERO:
+                current_peers[r["benchmark"], r["seed"]][r["engine"]["name"]] = r
+            elif r["engine"].get("commit") and not r["engine"].get("dirty"):
                 active[r["benchmark"]] = r
     split_timing = engines.has_split_timing(records if current is None else current)
     order = [b.id for b in catalog.BENCHMARKS]
@@ -150,16 +153,25 @@ def build(records, history=None, current=None):
         point_order = lambda r: (history.get(r["engine"]["commit"], epoch(r)), epoch(r))
         points = sorted(newest.values(), key=point_order)
         latest = active.get(key, points[-1])
-        points = [r for r in points if point_order(r) <= point_order(latest) and engines.host_of(r) == engines.host_of(latest) and
-                  classes(r) == classes(latest) and r["corpus"]["sha256"] == latest["corpus"]["sha256"]]
+        def comparable_point(r):
+            if latest.get("sweep_group") and engines.comparable_runners(r, latest):
+                return True
+            return engines.host_of(r) == engines.host_of(latest) and classes(r) == classes(latest)
+
+        points = [r for r in points if point_order(r) <= point_order(latest) and comparable_point(r)
+                  and r["corpus"]["sha256"] == latest["corpus"]["sha256"]]
         others = {e: sorted((r for r in rs if r["corpus"]["sha256"] == latest["corpus"]["sha256"]), key=epoch)
                   for e, rs in runs.items() if e != HERO}
         others = {e: rs for e, rs in sorted(others.items(), key=lambda kv: engines.SLOTS.get(kv[0], 99)) if rs}
 
         def beside(point):
             paired = {HERO: point}
+            if point is latest and runner_groups and current is not None:
+                return dict(paired, **{e: r for e, r in current_peers[key, point["seed"]].items()
+                                       if r["corpus"]["sha256"] == point["corpus"]["sha256"]
+                                       and engines.comparable_runners(r, point)})
             for e, rs in others.items():
-                match = min((r for r in rs if engines.same_host(r, point)),
+                match = min((r for r in rs if engines.comparable_runners(r, point)),
                             key=lambda r: abs(epoch(r) - epoch(point)), default=None)
                 if match:
                     paired[e] = match
@@ -183,7 +195,8 @@ def build(records, history=None, current=None):
             cards[card] = dict(latest={e: columns[-1][e].get(card) for e in shown}, measured=measured,
                                series={e: [col.get(e, {}).get(card) for col in columns] for e in shown})
         for e, r in now.items():
-            seen.setdefault(e, r)
+            if e not in seen or seen[e]["time"] < r["time"]:
+                seen[e] = r
             if r.get("time") and (updated is None or r["time"] > updated):
                 updated = r["time"]
         x = []
@@ -472,7 +485,7 @@ def page(data, cost_data=None):
     points = [
         "Lower is better on every chart. Closed bars end at 80% of the track; outliers fill past 80% and fade out so leading engines stay readable.",
         (f"All engines run on {host['cpu']} ({host['cores']} threads), pinned to four processors. " if host else
-         "Every corpus runs on one runner, with each engine pinned to four processors. ") +
+         "Engines use four processors. Incremental timings can span CPU models. ") +
         "Simulated 10 ms S3 RTT; 512 MiB peak RSS cap for pikatel.",
         "Stack costs bytes-weight datasets within each signal and average logs, metrics, and traces equally. Managed list prices keep all ingested data searchable using each corpus's measured event, span, and active-series densities.",
     ]
