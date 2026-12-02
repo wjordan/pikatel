@@ -27,6 +27,38 @@ impl Default for ResourceLimits {
     }
 }
 
+/// Parses a nonnegative byte count with optional binary (KiB, MiB, GiB, TiB, K, M, G, T)
+/// or decimal (B, KB, MB, GB, TB) suffix. Case-insensitive.
+pub fn parse_byte_size(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err("expected a byte size (e.g. 64MiB, 4GiB, or 1048576)".into());
+    }
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (num_str, unit) = s.split_at(split);
+    if num_str.is_empty() {
+        return Err(format!("invalid byte size '{s}' (e.g. 64MiB, 4GiB, or 1048576)"));
+    }
+    let n: u64 = num_str.parse().map_err(|_| format!("invalid byte size '{s}'"))?;
+    let mult: u64 = match unit.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "ki" | "kib" => 1 << 10,
+        "m" | "mi" | "mib" => 1 << 20,
+        "g" | "gi" | "gib" => 1 << 30,
+        "t" | "ti" | "tib" => 1 << 40,
+        "kb" => 1_000,
+        "mb" => 1_000_000,
+        "gb" => 1_000_000_000,
+        "tb" => 1_000_000_000_000,
+        _ => {
+            return Err(format!(
+                "unknown size unit '{unit}' in '{s}' (use B, KiB, MiB, GiB, TiB, KB, MB, GB, or TB)"
+            ));
+        }
+    };
+    n.checked_mul(mult).ok_or_else(|| format!("byte size '{s}' overflows u64"))
+}
+
 impl ResourceLimits {
     /// Limits from the `--*-bytes` flags `serve` documents; `flag` looks one up by its `--name=`
     /// prefix. Offline commands take the same flags, so a compaction runs under the budgets a
@@ -43,7 +75,8 @@ impl ResourceLimits {
             ("--request-memory-bytes=", &mut limits.request_memory_bytes),
         ] {
             if let Some(v) = flag(name) {
-                *field = v.parse().map_err(|_| format!("{name} requires a nonnegative byte count"))?;
+                *field = parse_byte_size(&v)
+                    .map_err(|e| format!("{}: {e}", name.trim_end_matches('=')))?;
             }
         }
         Ok(limits)
@@ -90,12 +123,27 @@ mod tests {
     use super::*;
     #[test]
     fn limits_parse_from_flags() {
-        let args = ["--scratch-disk-bytes=7", "--memory-bytes=9"];
+        let args = ["--scratch-disk-bytes=7", "--memory-bytes=9MiB"];
         let flag = |name: &str| args.iter().find_map(|a| a.strip_prefix(name)).map(String::from);
         let limits = ResourceLimits::from_flags(flag).unwrap();
-        assert_eq!((limits.scratch_disk_bytes, limits.memory_bytes), (7, 9));
+        assert_eq!((limits.scratch_disk_bytes, limits.memory_bytes), (7, 9 << 20));
         assert_eq!(limits.temporary_disk_bytes, ResourceLimits::default().temporary_disk_bytes);
         assert!(ResourceLimits::from_flags(|name| (name == "--memory-bytes=").then(|| "-1".into())).is_err());
+    }
+
+    #[test]
+    fn byte_size_parses_raw_and_suffixed_values() {
+        assert_eq!(parse_byte_size("0").unwrap(), 0);
+        assert_eq!(parse_byte_size("1024").unwrap(), 1024);
+        assert_eq!(parse_byte_size("512KiB").unwrap(), 512 << 10);
+        assert_eq!(parse_byte_size("64m").unwrap(), 64 << 20);
+        assert_eq!(parse_byte_size("4GiB").unwrap(), 4 << 30);
+        assert_eq!(parse_byte_size("2TiB").unwrap(), 2u64 << 40);
+        assert_eq!(parse_byte_size("10MB").unwrap(), 10_000_000);
+        assert_eq!(parse_byte_size("5GB").unwrap(), 5_000_000_000);
+        for bad in ["", "-1", "+1", "MiB", "1.5GiB", "10XB", "999999999TiB"] {
+            assert!(parse_byte_size(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

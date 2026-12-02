@@ -7,7 +7,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const TRAIN_MAX_ROWS: usize = 1 << 17;
+pub const TRAIN_MAX_ROWS: usize = 1 << 17;
 use super::rows::{parse_manifest, tenant_prefix};
 use super::{decode_block_rows, ingest_raw::WrittenObjMeta, parse_json_val, TslogObject, BlockDecoder};
 use crate::digest::sha256_hex;
@@ -664,6 +664,52 @@ pub fn live_objects(store: &dyn ObjectStore, root: &str, tenant: &str) -> Result
 
 // ---- CLI --------------------------------------------------------------------
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProfileAction {
+    Show,
+    Train { sample_bytes: u64, max_rows: usize },
+    Set { hash: String },
+}
+
+pub fn run_profile_action(
+    store: &dyn ObjectStore,
+    root: &str,
+    tenant: &str,
+    action: ProfileAction,
+) -> Result<(), String> {
+    let ps = ProfileStore::new(store, root);
+    match action {
+        ProfileAction::Show => {
+            let cur = ps.load_current(tenant)?.map(|c| c.0);
+            match &cur {
+                Some(c) => println!("current {}", c.to_json()),
+                None => println!("current none"),
+            }
+            for h in ps.list_profiles(tenant)? {
+                let mark = if cur.as_ref().is_some_and(|c| c.hash == h) { " *" } else { "" };
+                println!("{h}{mark}");
+            }
+            Ok(())
+        }
+        ProfileAction::Train { sample_bytes, max_rows } => {
+            let live = live_objects(store, root, tenant)?;
+            let prior = ps.load_current(tenant)?.map(|c| c.1);
+            match train_and_publish(&ps, tenant, &live, prior.as_deref(), sample_bytes, max_rows, now_ms())? {
+                Some(c) => println!("current {}", c.to_json()),
+                None => println!("no new profile ({} live objects)", live.len()),
+            }
+            Ok(())
+        }
+        ProfileAction::Set { hash } => {
+            let bytes = ps.load_profile(tenant, &hash)?.ok_or_else(|| format!("no profile {hash}"))?;
+            let cur = Current { hash, at_ms: now_ms(), edition: profile_edition(&bytes)?, ..Current::default() };
+            ps.set_current(tenant, &cur)?;
+            println!("current {}", cur.to_json());
+            Ok(())
+        }
+    }
+}
+
 pub fn try_run_cli(args: &[String]) -> Option<Result<(), String>> {
     (args.get(1).map(String::as_str) == Some("profile")).then(|| run_profile(&args[2..]))
 }
@@ -694,7 +740,7 @@ fn run_profile(args: &[String]) -> Result<(), String> {
         if let Some(v) = a.strip_prefix("--root=") {
             root = v.to_string();
         } else if let Some(v) = a.strip_prefix("--sample-bytes=") {
-            sample_bytes = v.parse().map_err(|_| usage.to_string())?;
+            sample_bytes = crate::resources::parse_byte_size(v).map_err(|_| usage.to_string())?;
         } else if let Some(v) = a.strip_prefix("--max-rows=") {
             max_rows = v.parse().map_err(|_| usage.to_string())?;
         } else if a.starts_with("--") {
@@ -708,38 +754,13 @@ fn run_profile(args: &[String]) -> Result<(), String> {
         _ => return Err(usage.into()),
     };
     let store = open_store(loc)?;
-    let ps = ProfileStore::new(&*store, &root);
-    match (cmd, &pos[3..]) {
-        ("show", []) => {
-            let cur = ps.load_current(tenant)?.map(|c| c.0);
-            match &cur {
-                Some(c) => println!("current {}", c.to_json()),
-                None => println!("current none"),
-            }
-            for h in ps.list_profiles(tenant)? {
-                let mark = if cur.as_ref().is_some_and(|c| c.hash == h) { " *" } else { "" };
-                println!("{h}{mark}");
-            }
-            Ok(())
-        }
-        ("train", []) => {
-            let live = live_objects(&*store, &root, tenant)?;
-            let prior = ps.load_current(tenant)?.map(|c| c.1);
-            match train_and_publish(&ps, tenant, &live, prior.as_deref(), sample_bytes, max_rows, now_ms())? {
-                Some(c) => println!("current {}", c.to_json()),
-                None => println!("no new profile ({} live objects)", live.len()),
-            }
-            Ok(())
-        }
-        ("set", [hash]) => {
-            let bytes = ps.load_profile(tenant, hash)?.ok_or_else(|| format!("no profile {hash}"))?;
-            let cur = Current { hash: hash.to_string(), at_ms: now_ms(), edition: profile_edition(&bytes)?, ..Current::default() };
-            ps.set_current(tenant, &cur)?;
-            println!("current {}", cur.to_json());
-            Ok(())
-        }
-        _ => Err(usage.into()),
-    }
+    let action = match (cmd, &pos[3..]) {
+        ("show", []) => ProfileAction::Show,
+        ("train", []) => ProfileAction::Train { sample_bytes, max_rows },
+        ("set", [hash]) => ProfileAction::Set { hash: (*hash).to_string() },
+        _ => return Err(usage.into()),
+    };
+    run_profile_action(&*store, &root, tenant, action)
 }
 
 #[cfg(test)]

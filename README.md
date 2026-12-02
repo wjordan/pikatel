@@ -96,7 +96,7 @@ pikatel ingest <file.ndjson[.gz] | -> --dir=<dir> --tenant=default
 pikatel maintain <dir> --tenant=default
 pikatel sql "SELECT ..." --dir=<dir>          # requires --features sql-datafusion
 pikatel inspect <file.tslog | file.tspan | dir> [--term WORD]
-pikatel profile <dir> <tenant> show|train|set <hash>
+pikatel profile show|train|set <hash> [dir] [--tenant=default] [--s3-bucket=...]
 ```
 
 `inspect --term` shows which blocks the embedded word index selects and how many

@@ -3,7 +3,7 @@ pub use resource_budget::*;
 use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}};
 #[path = "resource_runtime.rs"]
 mod runtime;
-pub use runtime::{ResourceLimits, RuntimeResources};
+pub use runtime::{ResourceLimits, RuntimeResources, parse_byte_size};
 
 /// Reservations outlive intermediate containers and stay attached to the query response.
 /// Retained allocations are charged cumulatively; temporary work uses scoped reservations.
