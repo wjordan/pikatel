@@ -1030,6 +1030,23 @@ fn route_request(
             };
             if let Some(bm25_q) = obj.get("bm25").and_then(|v| v.as_str()) {
                 let hits = db.logs.bm25_search(tenant, bm25_q, min_t, max_t, &[], limit)?;
+                if db.logs.ranked_index_enabled() {
+                    use crate::api_loki::{json_pairs, json_str};
+                    use std::fmt::Write;
+                    let mut out = String::from(r#"{"hits":["#);
+                    for (i, hit) in hits.iter().enumerate() {
+                        if i > 0 { out.push(','); }
+                        write!(out, r#"{{"id":"{}","t":{},"score":{},"line":"#, hit.logical_id(tenant), hit.entry.t, hit.score).unwrap();
+                        json_str(&mut out, &hit.entry.line);
+                        out.push_str(r#","labels":"#);
+                        json_pairs(&mut out, hit.labels.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+                        out.push_str(r#","fields":"#);
+                        json_pairs(&mut out, hit.entry.fields.iter());
+                        out.push('}');
+                    }
+                    out.push_str("]}");
+                    return Ok(out);
+                }
                 let rows: Vec<_> = hits.into_iter().map(|h| log_row(h.entry, Some(h.score))).collect();
                 return Ok(format!("{{\"hits\":[{}]}}", rows.join(",")));
             }
@@ -2116,6 +2133,40 @@ mod tests {
         let response = dispatch(db, method, path, query, "default", "", body.as_bytes());
         assert_eq!(response.status, 200, "{url}: {}", String::from_utf8_lossy(&response.body));
         serde_json::from_slice(&response.body).unwrap()
+    }
+
+    #[test]
+    fn ranked_log_hits_keep_their_identity_across_compaction() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("ranked-route-{}", std::process::id()));
+        let db = UnifiedDb::new(MemBucket::new(), &dir, "w", 1 << 20).unwrap();
+        db.logs.set_log_index_mode(Some(log_object::LogIndexMode::Ranked));
+        let post = |tenant, path, body: &str| {
+            let r = dispatch(&db, "POST", path, "", tenant, "", body.as_bytes());
+            assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+            serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()
+        };
+        let line = "disk \"full\"\n";
+        let batch = json!({"labels":{"app":"worker"},"entries":[
+            {"t":1700000000,"line":line,"fields":{"request":"blocked"}}
+        ]}).to_string();
+        let search = |tenant| post(tenant, "/v1/logs/query", r#"{"bm25":"blocked","limit":1}"#);
+        post("a", "/v1/logs/ingest", &batch);
+        post("b", "/v1/logs/ingest", &batch);
+        let fresh = search("a");
+        let hit = &fresh["hits"][0];
+        assert_eq!(hit["line"], line);
+        assert_eq!(hit["labels"], json!({"app":"worker"}));
+        assert_eq!(hit["fields"], json!({"request":"blocked"}));
+        assert_eq!(hit["id"].as_str().unwrap().len(), 64);
+        assert_ne!(hit["id"], search("b")["hits"][0]["id"]);
+        assert!(hit["score"].as_f64().unwrap() > 0.0);
+        db.flush_logs("a").unwrap();
+        assert_eq!(search("a"), fresh);
+        post("a", "/v1/maintain", r#"{"now_ns":"1700172800000000000"}"#);
+        assert_eq!(search("a"), fresh);
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

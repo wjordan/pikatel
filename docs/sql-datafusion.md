@@ -93,9 +93,14 @@ For example, supplying `'lang', 'rust'` returns the nearest Rust records. Filter
 `attributes['lang']` outside the function can return fewer rows.
 Use `ORDER BY score DESC` for ranked display after a join or other SQL operation.
 
-Log ranking scores messages and fields from eligible blocks and buffered rows. Its
-lexical scorer weights query terms equally and uses BM25 term saturation with fixed
-length normalization. Hybrid search combines lexical rank with similarity rank from
+By default, log search weights query terms equally and uses BM25 term saturation
+with fixed length normalization. Start Pikatel with `--log-term-index=ranked` to
+score lexical queries using tenant-wide document frequencies and average length.
+Compacted objects carry an index over messages and field values. Buffered rows
+and older objects contribute to the same statistics. Time and service filters
+restrict which rows can appear in the results.
+
+Hybrid search combines the default lexical rank with similarity rank from
 hashed words and word pairs using reciprocal rank fusion. A hit matching every query
 word gets one extra point, so it sorts above partial and vector-only matches.
 Ranked results count each distinct combination of stream labels, timestamp, line and

@@ -9,3 +9,7 @@ Version 2.0.
     encoding, gauge/counter detection, the zstd gain threshold) and the
     float-to-decimal mapping are adapted from VictoriaMetrics' lib/encoding
     and lib/decimal packages. The file header lists the modifications.
+
+The ranked log tokenizer includes data from the Unicode Character Database 6.1,
+Copyright 1991–2012 Unicode, Inc. See
+crates/log-object/src/ranked_index/Unicode-LICENSE.txt for the license.

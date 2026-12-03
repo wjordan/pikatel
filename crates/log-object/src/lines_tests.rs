@@ -58,6 +58,36 @@ fn encode_with(rows: RowSpool, lines: &LineOpts) -> Vec<u8> {
     .0
 }
 
+#[test]
+fn ranked_objects_keep_postings_lazy_and_split_only_the_text() {
+    use crate::object_write::{ObjectIndexes, RankedRows, encode_spooled_object_with_indexes};
+    let mut rows = RowSpool::new(Spool::memory());
+    let text = "a study of text ".repeat(400);
+    for i in 0..8 {
+        rows.push(&[("service", "logs")], i, text.as_bytes(), &[]).unwrap();
+    }
+    let budget = resource_budget::Budget::new(8 << 20);
+    let indexes = ObjectIndexes { terms: None, ranked: Some(RankedRows {
+        budget: &budget, add: |builder, rows, i| builder.push_parts([rows.msg(i)]),
+    }) };
+    let mut data = encode_spooled_object_with_indexes(rows, Vec::new(), "", true, indexes,
+        RowOrder::Time, &FieldHints::default(), 1, &LineOpts::default()).unwrap().0;
+    let obj = crate::TslogObject::open(&data, &mut crate::BlockDecoder::new()).unwrap();
+    assert_eq!(obj.entries.len(), 1);
+    assert!(obj.lines.as_ref().unwrap().zblocks() > 1);
+    let plan = open_plan(&data, data.len()).unwrap().unwrap();
+    let (off, len) = open(&data, &ObjectCache::new(1 << 20)).ranked_section().unwrap().unwrap();
+    assert!(crate::store_view::inspect(&data).unwrap().sections.contains(&("ranked postings", len)));
+    assert!(off + len <= plan.tail_off);
+    assert!(plan.ranges.iter().all(|&(start, n)| start >= off + len || start + n <= off));
+    assert_eq!(budget.used(), 0);
+
+    let sections = parse_section_directory(&data[..data.len() - 12], data.len()).unwrap();
+    let at = sections.iter().find(|s| s.kind == crate::format::SEC_RANKED).unwrap().off;
+    data[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert!(NativeView::whole(data).unwrap().ranked_section().is_err());
+}
+
 fn open(data: &[u8], cache: &Arc<ObjectCache>) -> NativeView {
     let plan = open_plan(data, data.len()).unwrap().unwrap();
     let sections = parse_section_directory(&data[..data.len() - 12], data.len()).unwrap();

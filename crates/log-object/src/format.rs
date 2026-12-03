@@ -25,6 +25,8 @@ pub(crate) const SEC_ZINDEX: u16 = 16;
 pub(crate) const SEC_ZROOT: u16 = 17;
 /// Complete logical field names. Version 2 also certifies no fields come from a message.
 pub(crate) const SEC_FIELDS: u16 = 18;
+/// Offset and length of message BM25 postings, which only ranked queries fetch.
+pub(crate) const SEC_RANKED: u16 = 19;
 
 pub fn logical_field_names(data: &[u8]) -> Result<Option<Vec<String>>, String> {
     let end = data.len().checked_sub(12).ok_or("object too small")?;

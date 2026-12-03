@@ -278,6 +278,11 @@ impl NativeView {
     pub fn block_ts_range(&self, b: usize) -> Option<(usize, usize)> {
         self.object().ok().and_then(|o| o.entries.get(b).map(|e| e.ts_range)).filter(|r| r.1 != 0)
     }
+    /// Timestamp columns in physical block order.
+    pub fn timestamp_ranges(&self) -> Result<Vec<(usize, usize)>, String> {
+        Ok(self.object()?.entries.iter().map(|e| e.ts_range).collect())
+    }
+
     /// A view over `meta`, the object's bytes from `meta_off` to its end; `blocks_end` is where
     /// its blocks stop (`meta_bounds`). Bytes between the two stay unread.
     pub fn open(size: usize, blocks_end: usize, meta_off: usize, meta: &[u8]) -> Result<Self, String> {
@@ -414,6 +419,13 @@ impl NativeView {
         let secs = parse_section_directory(&self.buf[..self.buf.len() - FOOTER_LEN], self.buf.len())?;
         let s = secs.iter().find(|s| s.kind == term_index::SECTION && s.version <= term_index::SECTION_VERSION);
         Ok(s.map(|s| (s.off as u64, s.len as u64)))
+    }
+
+    /// Ranked postings are read only on demand, from a range disjoint from every named section.
+    pub fn ranked_section(&self) -> Result<Option<(usize, usize)>, String> {
+        let end = self.buf.len() - FOOTER_LEN;
+        let sections = parse_section_directory(&self.buf[..end], self.buf.len())?;
+        ranked_range(&self.buf[..end], &sections)
     }
 
     /// Per block of `within`: whether it may hold every needle, using indexes and compressed
@@ -1418,12 +1430,32 @@ pub fn inspect_term(data: &[u8], word: &[u8]) -> Result<TermInspection, String> 
     Ok(TermInspection::Hit { rows: hit.df, blocks, merged: hit.merged })
 }
 
+fn ranked_range(body: &[u8], sections: &[super::format::Section]) -> Result<Option<(usize, usize)>, String> {
+    let mut matches = sections.iter().filter(|s| s.kind == super::format::SEC_RANKED);
+    let Some(s) = matches.next() else { return Ok(None) };
+    if matches.next().is_some() { return Err("duplicate ranked index descriptor".into()); }
+    if s.version != 1 { return Ok(None); }
+    if s.len != 16 || s.off + s.len > body.len() { return Err("invalid ranked index descriptor".into()); }
+    let descriptor = &body[s.off..s.off + s.len];
+    let read = |bytes: &[u8]| usize::try_from(u64::from_le_bytes(bytes.try_into().unwrap())).map_err(|_| "ranked range overflow");
+    let off = read(&descriptor[..8])?;
+    let len = read(&descriptor[8..])?;
+    let stop = off.checked_add(len).ok_or("ranked range overflow")?;
+    if len == 0 || stop > s.off || sections.iter().any(|p| p.len != 0 && p.off < stop && off < p.off + p.len) {
+        return Err("invalid ranked postings range".into());
+    }
+    Ok(Some((off, len)))
+}
+
 pub fn inspect(data: &[u8]) -> Result<Inspection, String> {
     let mut zdec = BlockDecoder::new();
     let obj = TslogObject::open(data, &mut zdec)?;
     let end = data.len() - FOOTER_LEN;
     let secs = parse_section_directory(&data[..end], data.len())?;
     let mut out = Inspection { blocks: obj.entries.len(), ..Default::default() };
+    if let Some((_, len)) = ranked_range(&data[..end], &secs)? {
+        out.sections.push(("ranked postings", len));
+    }
     for s in &secs {
         let name = match s.kind {
             SEC_BLOCKS => "blocks",
@@ -1434,6 +1466,7 @@ pub fn inspect(data: &[u8]) -> Result<Inspection, String> {
             super::SEC_FIELDS => "fields",
             SEC_NUMRANGE => "numranges",
             term_index::SECTION => "terms",
+            super::format::SEC_RANKED => "ranked index descriptor",
             super::ident_index::SECTION => "identifiers",
             super::SEC_ZLINES => "line data",
             super::SEC_ZINDEX => "line index",

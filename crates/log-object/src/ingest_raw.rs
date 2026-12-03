@@ -1160,6 +1160,7 @@ pub struct ObjectAssembler<W: Write> {
     block_blooms: Vec<Vec<BlockBloom>>,
     identifiers: Vec<Vec<u8>>,
     terms: Option<super::term_index::RowTokens>,
+    ranked: Option<super::ranked_index::Builder>,
     /// The lines' zform file: its data region in a spool at (offset, length), and its index.
     lines: Option<(super::spool::Spool, u64, u64, Vec<u8>)>,
     field_names: Option<Vec<String>>,
@@ -1176,6 +1177,7 @@ impl<W: Write> ObjectAssembler<W> {
             block_blooms: Vec::new(),
             identifiers: Vec::new(),
             terms: None,
+            ranked: None,
             lines: None,
             field_names: None,
             fields_stored: true,
@@ -1192,6 +1194,10 @@ impl<W: Write> ObjectAssembler<W> {
     /// Writes a term index of the rows `terms` was fed, as the object's term-index section.
     pub fn set_term_index(&mut self, terms: super::term_index::RowTokens) {
         self.terms = Some(terms);
+    }
+
+    pub(super) fn set_ranked_index(&mut self, ranked: super::ranked_index::Builder) {
+        self.ranked = Some(ranked);
     }
 
     /// Writes the zform file whose data region is `len` bytes at `off` of `spool` as the object's
@@ -1284,6 +1290,15 @@ impl<W: Write> ObjectAssembler<W> {
             sections.push(Section { kind: super::term_index::SECTION, version: super::term_index::SECTION_VERSION, required: false, off: self.written, len });
             self.written += len;
         }
+        // Readers predating ranked search fetch unfamiliar sections eagerly. Keep only a
+        // 16-byte descriptor in the directory; the payload is a gap before the lazy lines.
+        let ranked_range = if let Some(ranked) = self.ranked.take() {
+            self.flush_buf()?;
+            let off = self.written;
+            let len = ranked.finish_to(&mut self.sink)?;
+            self.written += len;
+            Some((off, len))
+        } else { None };
         // Lines follow for the same reason: a reader fetches the parts of them it needs.
         let mut line_root = Vec::new();
         if let Some((mut spool, off, len, index)) = self.lines.take() {
@@ -1316,6 +1331,11 @@ impl<W: Write> ObjectAssembler<W> {
 
         // The footer's index region starts here, so an open's tail read includes the directory.
         let index_region_off = out.len();
+        if let Some((off, len)) = ranked_range {
+            sections.push(Section { kind: super::format::SEC_RANKED, version: 1, required: false, off: base + out.len(), len: 16 });
+            out.extend_from_slice(&(off as u64).to_le_bytes());
+            out.extend_from_slice(&(len as u64).to_le_bytes());
+        }
         // Readers open the block filters with the directory and fetch identifiers on demand.
         let (bsec, bloom_dir, bloom_cols) =
             append_bloom_section(out, base, &built_entries, &block_blooms);

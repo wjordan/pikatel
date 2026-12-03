@@ -76,6 +76,29 @@ fn logs(t: i64) -> Vec<StreamData> {
 }
 
 #[test]
+fn fleet_ranked_bm25_uses_rows_outside_the_time_filter_for_statistics() {
+    let dir = Dir::new();
+    let d = db(MemBucket::new(), &dir, "w");
+    let f = Fleet::from_json(&config("w", "writer", &[("w", "http://127.0.0.1:1".into())])).unwrap();
+    let t = 1_000_000_000;
+    for i in 1..=4 {
+        let mut stream = logs(i * t);
+        stream[0].entries[0].line = if i == 1 { "marigold" } else { "weather" }.into();
+        d.append_logs("t", &stream).unwrap();
+    }
+    d.logs.set_log_index_mode(Some(log_object::LogIndexMode::Ranked));
+    let target = "/v1/logs/query?";
+    let body = br#"{"bm25":"marigold","min_t":1,"max_t":1}"#;
+    let view = f.query_view(&d, &f.tenants[0], 2, false, target, body).unwrap();
+    let score = |db: &UnifiedDb| db.logs.bm25_search("t", "marigold", t, t, &[], 1).unwrap()[0].score;
+    assert_eq!(score(&d), score(&view));
+
+    d.logs.set_log_index_mode(None);
+    let legacy = f.query_view(&d, &f.tenants[0], 2, false, target, body).unwrap();
+    assert_eq!(legacy.logs.query("t", &LogQuery::default()).unwrap()[0].entries.len(), 1);
+}
+
+#[test]
 fn strict_configuration_and_tenant_credentials() {
     let json = config("g", "gateway", &[("w", "http://127.0.0.1:1".into())]);
     let f = Fleet::from_json(&json).unwrap();

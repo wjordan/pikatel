@@ -9,9 +9,29 @@ pub mod lines;
 mod lines_tests;
 pub mod training_policy;
 pub mod object_write;
+pub mod ranked_index;
 pub mod spool;
 pub mod store_view;
 pub mod term_index;
+
+/// Optional lexical index written when compacting logs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogIndexMode {
+    /// Maximum number of matching row offsets to record per word and block.
+    Words(u32),
+    Ranked,
+}
+
+impl LogIndexMode {
+    pub fn from_flag(value: Option<&str>) -> Result<Self, String> {
+        match value {
+            None => Ok(Self::Words(term_index::OFFSETS_K)),
+            Some("counts") => Ok(Self::Words(0)),
+            Some("ranked") => Ok(Self::Ranked),
+            Some(v) => Err(format!("unknown log index mode {v:?} (expected counts, ranked, or no value)")),
+        }
+    }
+}
 
 pub mod platform;
 pub use platform::*;

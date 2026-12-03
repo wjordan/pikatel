@@ -38,6 +38,8 @@ pub struct CompactOpts {
     /// Also write a term index of the rows: exact word counts and block lists, plus row offsets
     /// for blocks holding at most K of a word's rows (Some(0): none).
     pub term_index: Option<u32>,
+    /// Embed message BM25 postings, including the logical row's field values.
+    pub ranked_index: bool,
     pub row_order: RowOrder,
     pub hints: FieldHints,
     /// Where the row spool's (unlinked) temp file goes; keep it off tmpfs for large inputs.
@@ -57,6 +59,7 @@ impl Default for CompactOpts {
             draft: false,
             no_text: true,
             term_index: None,
+            ranked_index: false,
             row_order: RowOrder::Time,
             hints: FieldHints::default(),
             spool_dir: std::env::temp_dir(),
@@ -77,7 +80,7 @@ pub struct CompactReport {
 }
 
 /// Merges objects into one object under the supplied profile's codec. Rows spool to a temp
-/// file, so memory holds one block's rows plus codec state. Stores the profile under
+/// file. The optional ranked index accumulates postings under the compaction budget. Stores the profile under
 /// `_codec/v1/` but leaves manifest publication to the caller.
 pub fn compact(
     tenant: &str,
@@ -184,12 +187,16 @@ pub(crate) fn compact_inputs(
     let tmp = dst.temp_path(&prefix, &opts.spool_dir)?;
     let sink = crate::resources::StagingFile::create(&tmp, opts.resources.scratch())
         .map_err(|e| super::spool::io_msg(&format!("{tmp:?}"), e))?;
-    let encoded = encode_spooled_object(
+    let indexes = ObjectIndexes {
+        terms: opts.term_index.map(|k| (opts.spool_dir.as_path(), Some(opts.resources.scratch().disk.clone()), Some(budget.clone()), k)),
+        ranked: opts.ranked_index.then_some(RankedRows { budget, add: crate::logs::index_ranked_log_row }),
+    };
+    let encoded = encode_spooled_object_with_indexes(
         rows_out,
         sink,
         &profile_hash,
         opts.no_text,
-        opts.term_index.map(|k| (opts.spool_dir.as_path(), Some(opts.resources.scratch().disk.clone()), Some(opts.resources.compaction().clone()), k)),
+        indexes,
         opts.row_order.clone(),
         &opts.hints,
         if opts.draft { DRAFT_ZSTD_LEVEL } else { opts.zstd_level },
@@ -297,6 +304,20 @@ pub fn compact_store_dir(
     zstd_level: i32,
     limits: crate::resources::ResourceLimits,
 ) -> Result<(usize, usize, f64, f64), String> {
+    compact_store_dir_with_index(raw_store_dir, out_store_dir, codec_profile_path, no_text,
+        term_index.map(log_object::LogIndexMode::Words), row_order, zstd_level, limits)
+}
+
+pub fn compact_store_dir_with_index(
+    raw_store_dir: &Path,
+    out_store_dir: &Path,
+    codec_profile_path: Option<&Path>,
+    no_text: bool,
+    index: Option<log_object::LogIndexMode>,
+    row_order: RowOrder,
+    zstd_level: i32,
+    limits: crate::resources::ResourceLimits,
+) -> Result<(usize, usize, f64, f64), String> {
     let t0 = Instant::now();
     let cpu0 = cpu_time_sec();
 
@@ -313,7 +334,8 @@ pub fn compact_store_dir(
         unit,
         zstd_level,
         no_text,
-        term_index,
+        term_index: match index { Some(log_object::LogIndexMode::Words(k)) => Some(k), _ => None },
+        ranked_index: index == Some(log_object::LogIndexMode::Ranked),
         row_order,
         spool_dir: out_store_dir.to_path_buf(),
         resources: crate::resources::RuntimeResources::new(limits),

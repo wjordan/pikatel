@@ -134,9 +134,9 @@ pub fn run_native_cli(args: &[String]) {
     if cmd == "compact" {
         if args.len() < 5 {
             eprintln!(
-                "Usage: {} compact <raw_store_dir> <out_store_dir> <codec_profile_path|--no-profile> [zstd_level=6] [--term-index[=counts]] [--cluster=field:NAME[:BUCKET_TICKS]] [--scratch-disk-bytes=N] [--temporary-disk-bytes=N] [--memory-bytes=N] [--compaction-memory-bytes=N] [--scratch-memory-bytes=N]\n  \
+                "Usage: {} compact <raw_store_dir> <out_store_dir> <codec_profile_path|--no-profile> [zstd_level=6] [--term-index[=counts|ranked]] [--cluster=field:NAME[:BUCKET_TICKS]] [--scratch-disk-bytes=N] [--temporary-disk-bytes=N] [--memory-bytes=N] [--compaction-memory-bytes=N] [--scratch-memory-bytes=N]\n  \
                  --term-index          word counts, block lists and row offsets\n  \
-                 --term-index=counts   word counts and block lists only, less than half the size",
+                 --term-index=counts   word counts and block lists only, less than half the size\n                 --term-index=ranked   term frequencies and row lengths for BM25 retrieval",
                 args[0]
             );
             std::process::exit(1);
@@ -165,16 +165,12 @@ pub fn run_native_cli(args: &[String]) {
         if !given("--temporary-disk-bytes") {
             limits.temporary_disk_bytes = u64::MAX;
         }
-        let term_index = match args[5..].iter().find(|a| a.starts_with("--term-index")).map(|a| a.as_str()) {
-            None => None,
-            Some("--term-index") => Some(term_index::OFFSETS_K),
-            Some("--term-index=counts") => Some(0),
-            Some(v) => {
-                eprintln!("Unknown term index option {v:?}: use --term-index or --term-index=counts");
-                std::process::exit(1);
-            }
-        };
-        if let Err(e) = object_write::compact_store_dir(raw_dir, out_dir, prof_path, true, term_index, row_order, zlevel, limits) {
+        let term_index = args[5..].iter().find(|a| a.starts_with("--term-index")).map(|a| {
+            if a == "--term-index" { log_object::LogIndexMode::from_flag(None) }
+            else if let Some(v) = a.strip_prefix("--term-index=") { log_object::LogIndexMode::from_flag(Some(v)) }
+            else { Err(format!("unknown option {a}")) }
+        }).transpose().unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+        if let Err(e) = super::compaction::compact_store_dir_with_index(raw_dir, out_dir, prof_path, true, term_index, row_order, zlevel, limits) {
             eprintln!("Compact error: {}", e);
             std::process::exit(1);
         }

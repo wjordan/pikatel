@@ -66,6 +66,21 @@ Unstructured HDFS logs (400,000 lines) settle <!--claim hdfs-raw-ratio-->43x<!--
 
 Tenant is selected via `X-Scope-OrgID` (default `default`). Set `--auth-token=TOKEN` or `PIKATEL_TOKEN` to require `Authorization: Bearer TOKEN` on every route except `/healthz`.
 
+For ranked text search over a tenant's log history, start the server with
+`pikatel serve ./data --log-term-index=ranked`. This request returns the five
+best matching log entries with their original text, labels and fields.
+
+```sh
+curl -sS localhost:8080/v1/logs/query --json '{"bm25":"recover a stuck writer","limit":5}'
+```
+
+BM25 scores words in the message and field values using their frequency across
+the tenant's live logs. Compaction writes the index alongside the source rows.
+Fresh writes and older objects use the same scorer and are searchable immediately.
+Each hit includes a tenant-scoped `id` that survives compaction. To index an
+existing archive, run `pikatel maintain ./data --tenant=NAME --recompact --log-term-index=ranked`.
+Use the same flag on subsequent server and maintenance runs.
+
 <details>
 <summary>vector namespace queries</summary>
 

@@ -18,6 +18,8 @@ use std::sync::{Arc, Mutex};
 pub use crate::log_fields::{Fields, FieldsBuilder};
 use crate::mem_gauges;
 
+mod ranked;
+
 const TSLOG_FOOTER_LEN: usize = store_view::FOOTER_LEN;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -263,6 +265,32 @@ pub struct ScoredLogHit {
     pub entry: LogEntry,
 }
 
+impl ScoredLogHit {
+    /// A tenant-scoped logical row ID. Physical ordinals change when objects merge.
+    pub fn logical_id(&self, tenant: &str) -> String {
+        use crate::digest::{Sha256, hex_encode};
+        fn part(hash: &mut Sha256, value: &str) {
+            hash.update(&(value.len() as u64).to_le_bytes());
+            hash.update(value.as_bytes());
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"pikatel/log-row/1");
+        part(&mut hash, tenant);
+        hash.update(&(self.labels.len() as u64).to_le_bytes());
+        for (key, value) in &self.labels {
+            part(&mut hash, key);
+            part(&mut hash, value);
+        }
+        hash.update(&self.entry.t.to_le_bytes());
+        part(&mut hash, &self.entry.line);
+        for (key, value) in &self.entry.fields {
+            part(&mut hash, key);
+            part(&mut hash, value);
+        }
+        hex_encode(&hash.finish())
+    }
+}
+
 pub(crate) fn log_attribute<'a>(labels: &'a Labels, fields: &'a Fields, key: &str) -> Option<&'a str> {
     labels.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()).or_else(|| fields.get(key))
 }
@@ -309,21 +337,32 @@ fn extract_json_beside(line: &str, existing: &Fields, fields: &mut BTreeMap<Stri
         return true;
     };
     if let Some(obj) = val.as_obj() {
-        extract_json_obj_fields(obj, existing, fields);
-        // A literal dotted key can collide with one derived from a nested object.
-        return !obj.keys().any(|key| key.contains('.'));
+        let dotted = obj.keys().any(|key| key.contains('.'));
+        extract_json_obj_fields(obj, existing, fields, dotted);
+        return !dotted;
     }
     true
 }
 
-/// The extraction half of `auto_extract_json_fields`, for callers that already parsed the line.
+/// A longer literal prefix is more specific when several paths flatten to the same key.
+fn log_members<K: AsRef<str>, V>(mut members: impl Iterator<Item = (K, V)>, dotted: bool) -> impl Iterator<Item = (K, V)> {
+    let ordered = if dotted {
+        let mut ordered: Vec<_> = members.by_ref().collect();
+        ordered.sort_unstable_by_key(|(key, _)| std::cmp::Reverse(key.as_ref().len()));
+        ordered
+    } else { Vec::new() };
+    ordered.into_iter().chain(members)
+}
+
 fn extract_json_obj_fields(
     obj: &HashMap<String, crate::text::JsonVal>,
     existing: &Fields,
     fields: &mut BTreeMap<String, String>,
+    dotted: bool,
 ) {
-    let has = |fields: &BTreeMap<String, String>, k: &str| fields.contains_key(k) || existing.contains_key(k);
-    for (k, v) in obj {
+    let can_collide = dotted || !fields.is_empty() || !existing.is_empty();
+    let has = |fields: &BTreeMap<String, String>, k: &str| can_collide && (fields.contains_key(k) || existing.contains_key(k));
+    for (k, v) in log_members(obj.iter(), dotted) {
         if k.is_empty() || has(fields, k) {
             continue;
         }
@@ -489,27 +528,45 @@ fn stored_fields<'a>(e: &'a LogEntry, derived: &mut BTreeMap<String, String>, ou
 /// `want`, only those fields, and the line is parsed only when one of them is not stored.
 pub(crate) fn entry_from_row(t: i64, msg: Vec<u8>, cols: &[(String, Vec<Vec<u8>>)], i: usize, want: Option<&[&str]>) -> LogEntry {
     let line = String::from_utf8(msg).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    let stored = cols.iter().map(|(k, vs)| (k.as_str(), vs[i].as_slice()));
+    let fields = logical_fields(&line, stored, want);
+    LogEntry { t, line, fields: fields.into_iter().collect() }
+}
+
+fn logical_fields<'a>(
+    line: &str, cols: impl Iterator<Item = (&'a str, &'a [u8])> + Clone, want: Option<&[&str]>,
+) -> BTreeMap<String, String> {
     fn name(n: &str) -> &str { if n == MSG_FIELD { "_msg" } else { n } }
-    let stored = |k: &str| cols.iter().any(|(n, v)| name(n) == k && !v[i].is_empty());
+    let stored = |k: &str| cols.clone().any(|(n, v)| name(n) == k && !v.is_empty());
     let mut fields = BTreeMap::new();
-    if !cols.iter().any(|(n, v)| n == WHOLE_FIELDS && !v[i].is_empty())
+    if !cols.clone().any(|(n, v)| n == WHOLE_FIELDS && !v.is_empty())
         && want.is_none_or(|w| w.iter().any(|k| !stored(k)))
     {
-        auto_extract_json_fields(&line, &mut fields);
+        auto_extract_json_fields(line, &mut fields);
         if let Some(w) = want {
             fields.retain(|k, _| w.contains(&k.as_str()));
         }
     }
     for (n, v) in cols {
-        if v[i].is_empty() || n == WHOLE_FIELDS {
+        if v.is_empty() || n == WHOLE_FIELDS {
             continue;
         }
         let k = name(n);
         if want.is_none_or(|w| w.contains(&k)) {
-            fields.insert(k.to_string(), String::from_utf8_lossy(&v[i]).into_owned());
+            fields.insert(k.to_string(), String::from_utf8_lossy(v).into_owned());
         }
     }
-    LogEntry { t, line, fields: fields.into_iter().collect() }
+    fields
+}
+
+pub(crate) fn index_ranked_log_row(
+    index: &mut log_object::ranked_index::Builder, rows: &log_object::spool::BlockRows, i: usize,
+) -> Result<(), String> {
+    let line = String::from_utf8_lossy(rows.msg(i));
+    let stored = rows.names.iter().enumerate().map(|(c, name)| (name.as_str(), rows.val(c, i)));
+    let fields = logical_fields(&line, stored, None);
+    index.push_parts(std::iter::once(line.as_bytes()).chain(fields.iter()
+        .filter(|(k, v)| !k.is_empty() && !v.is_empty()).map(|(_, v)| v.as_bytes())))
 }
 
 /// The stored column holding field `k`.
@@ -856,6 +913,7 @@ pub struct LogsCodec {
     pub trainer: AutoTrainer,
     /// When set, compaction embeds a term index with row offsets up to this many hits per block.
     pub term_index: Mutex<Option<u32>>,
+    pub(crate) ranked_index: std::sync::atomic::AtomicBool,
     /// Each tenant's current profile as one maintenance pass read it: its merges share one read.
     pub(crate) profiles: Mutex<HashMap<String, Option<Arc<(Current, Vec<u8>)>>>>,
     /// None: profiles are used but never trained.
@@ -920,6 +978,10 @@ impl LogsCodec {
                 profile = Some(published);
             }
         }
+        let (term_index, ranked_index) = {
+            let words = self.term_index.lock().unwrap();
+            (*words, self.ranked_index.load(std::sync::atomic::Ordering::Relaxed))
+        };
         let opts = CompactOpts {
             root: job.keys.root.clone(),
             owner: job.owner.to_string(),
@@ -930,7 +992,8 @@ impl LogsCodec {
             resources: job.resources.clone(),
             row_order: self.row_order.clone(),
             hints: self.hints.clone(),
-            term_index: *self.term_index.lock().unwrap(),
+            term_index,
+            ranked_index,
             draft: job.level == LEVEL_DRAFT,
             ..CompactOpts::default()
         };
@@ -1387,7 +1450,20 @@ impl LogsStore {
 
     /// `CompactOpts::term_index` for every later compaction; None (the default) writes none.
     pub fn set_term_index(&self, k: Option<u32>) {
-        *self.engine.codec().term_index.lock().unwrap() = k;
+        self.set_log_index_mode(k.map(log_object::LogIndexMode::Words));
+    }
+
+    /// Selects the index for future compactions and the BM25 scorer for this store.
+    pub fn set_log_index_mode(&self, mode: Option<log_object::LogIndexMode>) {
+        use log_object::LogIndexMode;
+        let codec = self.engine.codec();
+        let mut words = codec.term_index.lock().unwrap();
+        *words = match mode { Some(LogIndexMode::Words(k)) => Some(k), _ => None };
+        codec.ranked_index.store(mode == Some(LogIndexMode::Ranked), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn ranked_index_enabled(&self) -> bool {
+        self.engine.codec().ranked_index.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// See `whole_open`; off by default.
@@ -1567,7 +1643,8 @@ fn parse_ndjson_general(line_trim: &str, now_ns: i64) -> Option<(Labels, LogEntr
 
             let mut labels = Vec::new();
             let mut fields = BTreeMap::new();
-            for (k, v) in obj {
+            let dotted = obj.keys().any(|key| key.contains('.'));
+            for (k, v) in log_members(obj.iter(), dotted) {
                 if matches!(
                     k.as_str(),
                     "_time"
@@ -1589,7 +1666,7 @@ fn parse_ndjson_general(line_trim: &str, now_ns: i64) -> Option<(Labels, LogEntr
                     for (sk, sv) in sub {
                         let dotted = format!("{}.{}", k, sk);
                         if let Some(vs) = json_scalar_text(sv) {
-                            fields.insert(dotted, vs);
+                            fields.entry(dotted).or_insert(vs);
                         }
                     }
                     continue;
@@ -1614,7 +1691,7 @@ fn parse_ndjson_general(line_trim: &str, now_ns: i64) -> Option<(Labels, LogEntr
             // What `append` would extract from the line, without parsing it again.
             if whole_line {
                 if line_trim.ends_with('}') {
-                    extract_json_obj_fields(obj, &Fields::default(), &mut fields);
+                    extract_json_obj_fields(obj, &Fields::default(), &mut fields, dotted);
                 }
             } else {
                 auto_extract_json_fields(&line_str, &mut fields);
@@ -1770,12 +1847,13 @@ fn take_structured_log(mut obj: HashMap<String, crate::text::JsonVal>, message_k
     let line = std::mem::take(message);
     let mut labels = Vec::new();
     let mut fields = BTreeMap::new();
-    for (k, v) in obj {
+    let dotted = obj.keys().any(|key| key.contains('.'));
+    for (k, v) in log_members(obj.into_iter(), dotted) {
         if matches!(k.as_str(), "_time" | "timestamp" | "time" | "ts" | "t" | "@timestamp"
             | "_msg" | "message" | "msg" | "line" | "body" | "log") { continue; }
         if let JsonVal::Obj(sub) = v {
             for (sk, sv) in sub {
-                if let Some(value) = json_scalar(sv) { fields.insert(format!("{k}.{sk}"), value); }
+                if let Some(value) = json_scalar(sv) { fields.entry(format!("{k}.{sk}")).or_insert(value); }
             }
         } else if let Some(value) = json_scalar(v) {
             if matches!(k.as_str(), "service" | "service.name" | "app" | "env" | "host" | "job" | "stream") {
@@ -3557,6 +3635,9 @@ impl LogsStore {
         &self, tenant: &str, query: &str, rank: LogRank, filter: &RankedLogFilter<'_>, top_k: usize,
     ) -> Result<Vec<ScoredLogHit>, StoreError> {
         if top_k == 0 || filter.time.0 > filter.time.1 { return Ok(Vec::new()); }
+        if matches!(rank, LogRank::Bm25) && self.ranked_index_enabled() {
+            return self.indexed_bm25(tenant, query, filter, top_k);
+        }
         let terms = tokenize_terms(query);
         if terms.is_empty() { return Ok(Vec::new()); }
         let mut counts = vec![0; terms.len()];
@@ -3645,6 +3726,38 @@ impl RankedLogHits {
 mod tests {
     use super::*;
     use crate::storage::{LEVEL_1D, MemBucket};
+
+    #[test]
+    fn literal_dotted_fields_survive_derivation_and_storage() {
+        for pairs in [r#""a.b":"literal","a":{"b":"nested","c":"sibling"}"#, r#""a":{"b":"nested","c":"sibling"},"a.b":"literal""#] {
+            let line = format!("{{{pairs}}}");
+            let mut fields = BTreeMap::new();
+            auto_extract_json_fields(&line, &mut fields);
+            assert_eq!(fields["a.b"], "literal");
+            assert_eq!(fields["a.c"], "sibling");
+            let (_, parsed) = parse_ndjson_line(&line, 1).unwrap();
+            assert_eq!(parsed.fields.get("a.b"), Some("literal"));
+            let (_, structured) = parse_ndjson_line(&format!(r#"{{"_msg":"record",{pairs}}}"#), 1).unwrap();
+            assert_eq!(structured.fields.get("a.b"), Some("literal"));
+
+            let mut overridden = parsed;
+            overridden.fields.insert("a.b", "override");
+            let mut stored = Vec::new();
+            stored_fields(&overridden, &mut BTreeMap::new(), &mut stored);
+            let restored = logical_fields(&line, stored.iter().copied(), None);
+            assert_eq!(restored["a.b"], "override");
+            assert_eq!(restored["a.c"], "sibling");
+        }
+        for pairs in [r#""a":{"b.c":"short"},"a.b":{"c":"long"}"#, r#""a.b":{"c":"long"},"a":{"b.c":"short"}"#] {
+            let mut derived = BTreeMap::new();
+            auto_extract_json_fields(&format!("{{{pairs}}}"), &mut derived);
+            assert_eq!(derived["a.b.c"], "long");
+            for line in [format!("{{{pairs}}}"), format!(r#"{{"_msg":"record",{pairs}}}"#)] {
+                let (_, parsed) = parse_ndjson_line(&line, 0).unwrap();
+                assert_eq!(parsed.fields.get("a.b.c"), Some("long"));
+            }
+        }
+    }
 
     #[test]
     fn ranked_cutoff_keeps_ties_across_objects_and_flushing_heads() {

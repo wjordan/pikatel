@@ -218,7 +218,7 @@ Compaction & Object Reads:
 Signal & Codec Tuning:
       --metrics-cache-series <n>       Cached series hints per worker, 0 = off [default: 4096]
       --metrics-no-histogram-groups    Disable batched histogram groups
-      --log-term-index[=counts]        Embed word index in compacted logs (=counts omits offsets)
+      --log-term-index[=counts|ranked] Index compacted logs: words, counts, or corpus-ranked BM25
       --log-whole-open                 Read log object dictionaries whole at open
       --no-auto-train                  Disable automatic zform profile training
       --train-min-bytes <size>         Min live log bytes before auto-training [default: 256MiB]
@@ -415,7 +415,7 @@ struct DbOpts {
     train_sample: Option<u64>,
     no_auto_train: bool,
     whole_open: bool,
-    term_index: Option<u32>,
+    term_index: Option<log_object::LogIndexMode>,
 }
 
 impl DbOpts {
@@ -482,12 +482,8 @@ impl DbOpts {
         let train_sample = opts.size("--train-sample-bytes")?;
         let no_auto_train = opts.flag("--no-auto-train")?;
         let whole_open = opts.flag("--log-whole-open")?;
-        let term_index = match opts.opt_val("--log-term-index") {
-            None => None,
-            Some(None) => Some(pikatel::text::term_index::OFFSETS_K),
-            Some(Some(v)) if v == "counts" => Some(0),
-            Some(Some(v)) => return Err(format!("--log-term-index={v}: use --log-term-index or --log-term-index=counts")),
-        };
+        let term_index = opts.opt_val("--log-term-index")
+            .map(|v| log_object::LogIndexMode::from_flag(v.as_deref())).transpose()?;
         Ok(Self {
             s3, bucket_dir, owner, cfg, retire_delay, cache_dir, cache_disk, cache_mem,
             metrics_cache_series, no_hist_groups, train_min, train_sample, no_auto_train,
@@ -534,7 +530,7 @@ impl DbOpts {
         let mut policy = TrainPolicy::default();
         if let Some(n) = self.train_min { policy.min_live_bytes = n; }
         if let Some(n) = self.train_sample { policy.sample_bytes = n; }
-        db.logs.set_term_index(self.term_index);
+        db.logs.set_log_index_mode(self.term_index);
         db.logs.set_whole_open(self.whole_open);
         db.traces.logs_store().set_train_policy((!self.no_auto_train).then_some(policy.clone()));
         db.logs.set_train_policy((!self.no_auto_train).then_some(policy));

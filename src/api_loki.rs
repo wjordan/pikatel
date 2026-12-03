@@ -209,8 +209,12 @@ pub(crate) fn json_str(out: &mut String, s: &str) {
 }
 
 fn json_labels(out: &mut String, labels: &[(String, String)]) {
+    json_pairs(out, labels.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+}
+
+pub(crate) fn json_pairs<'a>(out: &mut String, pairs: impl Iterator<Item = (&'a str, &'a str)>) {
     out.push('{');
-    for (i, (k, v)) in labels.iter().enumerate() {
+    for (i, (k, v)) in pairs.enumerate() {
         if i > 0 {
             out.push(',');
         }

@@ -234,12 +234,40 @@ pub fn encode_object(
 /// Where a term index spills, its disk and memory budgets, and its row-offset limit.
 pub type TermSpill<'a> = (&'a Path, Option<std::sync::Arc<resource_budget::Budget>>, Option<std::sync::Arc<resource_budget::Budget>>, u32);
 
+pub struct RankedRows<'a> {
+    pub budget: &'a std::sync::Arc<resource_budget::Budget>,
+    /// The caller reconstructs the same logical fields as its mutable-head reader.
+    pub add: fn(&mut super::ranked_index::Builder, &BlockRows, usize) -> Result<(), String>,
+}
+
+pub struct ObjectIndexes<'a> {
+    pub terms: Option<TermSpill<'a>>,
+    pub ranked: Option<RankedRows<'a>>,
+}
+
 pub fn encode_spooled_object<W: Write>(
     rows: RowSpool,
     sink: W,
     profile_hash: &str,
     no_text: bool,
     term_index: Option<TermSpill<'_>>,
+    row_order: RowOrder,
+    hints: &FieldHints,
+    zstd_level: i32,
+    lines: &LineOpts,
+) -> Result<(W, usize, usize, i64, i64, Vec<u8>, Vec<u8>, PlanFit), String> {
+    encode_spooled_object_with_indexes(
+        rows, sink, profile_hash, no_text, ObjectIndexes { terms: term_index, ranked: None },
+        row_order, hints, zstd_level, lines,
+    )
+}
+
+pub fn encode_spooled_object_with_indexes<W: Write>(
+    rows: RowSpool,
+    sink: W,
+    profile_hash: &str,
+    no_text: bool,
+    indexes: ObjectIndexes<'_>,
     row_order: RowOrder,
     hints: &FieldHints,
     zstd_level: i32,
@@ -323,14 +351,19 @@ pub fn encode_spooled_object<W: Write>(
     let mut asm = ObjectAssembler::new(sink);
     if let Some(names) = field_names { asm.set_field_names(names); }
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(TERM_THREADS);
-    let mut terms = term_index.map(|t| super::term_index::RowTokens::new(t.0, threads, t.1, t.2, t.3)).transpose()?;
+    let mut terms = indexes.terms.map(|t| super::term_index::RowTokens::new(t.0, threads, t.1, t.2, t.3)).transpose()?;
+    let mut ranked = indexes.ranked.map(|r| (super::ranked_index::Builder::with_budget(Some(r.budget.clone())), r.add));
     let mut routing_hashes = HashSet::with_capacity(65536);
     // Fields can reference the completed message file, so encode messages first.
-    let mut written = if hints.message_column && lines.profile.is_none() && terms.is_none() {
+    let mut written = if hints.message_column && lines.profile.is_none() && terms.is_none() && ranked.is_none() {
         None
     } else {
         let local = if lines.profile.is_none() { local_profile(&blocks, &mut spool)? } else { None };
-        let mut survey = LineSurvey::new(lines, local, zstd_level, super::ingest_raw::block_byte_limit())?;
+        // Top-k reads decompress only the text frames containing the winning rows. The
+        // timestamp and attribute columns keep their ordinary, larger blocks.
+        let block_bytes = super::ingest_raw::block_byte_limit();
+        let frame_bytes = if ranked.is_some() { block_bytes.min(8 << 10) } else { block_bytes };
+        let mut survey = LineSurvey::new(lines, local, zstd_level, frame_bytes)?;
         if survey.reads() {
             for spec in &blocks {
                 survey.add(&load_rows(spec, &mut spool)?.msgs());
@@ -339,6 +372,9 @@ pub fn encode_spooled_object<W: Write>(
         let mut lw = survey.writer();
         for spec in &blocks {
             let rows = load_rows(spec, &mut spool)?;
+            if let Some((builder, add)) = &mut ranked {
+                for i in 0..rows.len() { add(builder, &rows, i)?; }
+            }
             let msgs = rows.msgs();
             let (pushed, tokenized) = std::thread::scope(|s| {
                 let tok = terms.as_mut().map(|t| s.spawn(|| t.add_block(&msgs)));
@@ -379,6 +415,9 @@ pub fn encode_spooled_object<W: Write>(
     drop(streams);
     if let Some(t) = terms {
         asm.set_term_index(t);
+    }
+    if let Some((builder, _)) = ranked {
+        asm.set_ranked_index(builder);
     }
     let (sink, total, idx_len, routing_summary) = asm.finish(
         &routing_hashes,

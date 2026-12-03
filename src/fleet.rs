@@ -911,6 +911,14 @@ impl Fleet {
     ) -> Result<UnifiedDb, String> {
         let mut combined = Snapshot::default();
         if !archive_only {
+            // BM25 uses the whole tenant for IDF and document lengths. Ask even older
+            // peers for an unfiltered head while evaluating the client's time range here.
+            let request_corpus = db.logs.ranked_index_enabled()
+                && target.split('?').next() == Some("/v1/logs/query")
+                && parse_json_val(body, &mut 0).is_ok_and(|v| {
+                    v.as_obj().and_then(|o| o.get("bm25")).and_then(|q| q.as_str()).is_some()
+                });
+            let body = if request_corpus { b"{}".as_slice() } else { body };
             let next = std::sync::atomic::AtomicUsize::new(0);
             let results = Mutex::new(Vec::new());
             let work = || loop {
