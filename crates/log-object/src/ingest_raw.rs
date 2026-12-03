@@ -1160,7 +1160,7 @@ pub struct ObjectAssembler<W: Write> {
     block_blooms: Vec<Vec<BlockBloom>>,
     identifiers: Vec<Vec<u8>>,
     terms: Option<super::term_index::RowTokens>,
-    ranked: Option<super::ranked_index::Builder>,
+    ranked: Option<super::ranked_index::FieldBuilders>,
     /// The lines' zform file: its data region in a spool at (offset, length), and its index.
     lines: Option<(super::spool::Spool, u64, u64, Vec<u8>)>,
     field_names: Option<Vec<String>>,
@@ -1196,7 +1196,7 @@ impl<W: Write> ObjectAssembler<W> {
         self.terms = Some(terms);
     }
 
-    pub(super) fn set_ranked_index(&mut self, ranked: super::ranked_index::Builder) {
+    pub(super) fn set_ranked_index(&mut self, ranked: super::ranked_index::FieldBuilders) {
         self.ranked = Some(ranked);
     }
 
@@ -1294,10 +1294,7 @@ impl<W: Write> ObjectAssembler<W> {
         // 16-byte descriptor in the directory; the payload is a gap before the lazy lines.
         let ranked_range = if let Some(ranked) = self.ranked.take() {
             self.flush_buf()?;
-            let off = self.written;
-            let len = ranked.finish_to(&mut self.sink)?;
-            self.written += len;
-            Some((off, len))
+            Some(ranked.write(&mut self.sink, &mut self.written)?)
         } else { None };
         // Lines follow for the same reason: a reader fetches the parts of them it needs.
         let mut line_root = Vec::new();
@@ -1331,10 +1328,19 @@ impl<W: Write> ObjectAssembler<W> {
 
         // The footer's index region starts here, so an open's tail read includes the directory.
         let index_region_off = out.len();
-        if let Some((off, len)) = ranked_range {
-            sections.push(Section { kind: super::format::SEC_RANKED, version: 1, required: false, off: base + out.len(), len: 16 });
-            out.extend_from_slice(&(off as u64).to_le_bytes());
-            out.extend_from_slice(&(len as u64).to_le_bytes());
+        if let Some(ranked) = ranked_range {
+            use super::ranked_index::Descriptor;
+            match ranked {
+                Descriptor::Aggregate { offset, len } => {
+                    sections.push(Section { kind: super::format::SEC_RANKED, version: 1, required: false, off: base + out.len(), len: 16 });
+                    out.extend_from_slice(&(offset as u64).to_le_bytes());
+                    out.extend_from_slice(&(len as u64).to_le_bytes());
+                }
+                Descriptor::Fields(dir) => {
+                    sections.push(Section { kind: super::format::SEC_RANKED_FIELDS, version: 1, required: false, off: base + out.len(), len: dir.len() });
+                    out.extend_from_slice(&dir);
+                }
+            }
         }
         // Readers open the block filters with the directory and fetch identifiers on demand.
         let (bsec, bloom_dir, bloom_cols) =

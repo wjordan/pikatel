@@ -1,5 +1,71 @@
 # Agent memory benchmarks
 
+## search a transcript and a named field
+
+`local_retrieval.py` searches a tenant's log messages and one configured string field.
+The client requests up to 60 source references per field. A source at rank `r` earns
+`1 / (60 + r)` from that field. A source found in both fields gets the sum.
+Lexical mode reads the five winners in one batch. With a local MiniLM model, the client
+reads 15 candidates in one batch. It scores the first 512 characters of both views
+and returns five original rows. It keeps 60% of the normalized lexical score and 40% of the
+normalized cross-encoder score. Install the model once to run inference offline on CPU.
+
+Start Pikatel with `--log-term-index=ranked --log-ranked-fields=user_text`. Ingest one
+row per source with the original transcript in `line` and the user messages in
+`fields.user_text`. Run a query against an existing tenant.
+
+```sh
+python3 bench/agent_memory/local_retrieval.py --tenant demo --field user_text 'When did the build fail?'
+```
+
+The client accepts `--endpoint`, `--field-limit` (60 by default), and the
+`PIKATEL_TOKEN` environment variable. Python callers can import
+`retrieve(post, question, field, reranker=None, *, passages=None, field_limit=60)`.
+`post(path, body)` is a tenant-bound JSON transport. The optional `passages(row)`
+returns two strings to score when the application's source format includes markup.
+Pass each hit's `id` and nanosecond timestamp string `t` unchanged to the batch read.
+
+To reproduce the local neural run with Python 3.12 on Linux x86-64, install the CPU dependencies and
+download the pinned model files. The ONNX export below targets AVX-512 VNNI. For
+other CPUs, save the matching ARM64 or AVX2 export as `model.onnx`. [Available exports](https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2/tree/233902d25c440f23af6f7d6e94d2946bac0bee0a/onnx)
+
+```sh
+python3.12 -m venv /tmp/pikatel-rerank
+/tmp/pikatel-rerank/bin/pip install 'onnxruntime==1.32.0' 'tokenizers==0.23.3' 'numpy==2.5.5'
+model_dir="$HOME/.cache/pikatel-bench/minilm-l6"
+model_url=https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2/resolve/233902d25c440f23af6f7d6e94d2946bac0bee0a
+mkdir -p "$model_dir"
+curl -fL "$model_url/onnx/model_qint8_avx512_vnni.onnx" -o "$model_dir/model.onnx"
+curl -fL "$model_url/tokenizer.json" -o "$model_dir/tokenizer.json"
+cargo build --release --bin pikatel
+OPENBLAS_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false taskset -c 0-3 \
+  /tmp/pikatel-rerank/bin/python bench/agent_memory/field_bench.py \
+  --model-dir "$model_dir" --out /tmp/pikatel-field-results
+```
+
+Omit `--model-dir` to run lexical retrieval with the Python standard library. The
+benchmark compacts the store, reopens it, and scores 470 answerable LongMemEval-S
+questions. Use `--split medium` for the same questions with roughly ten times as
+many sessions. A question passes when the first five results contain every labeled
+evidence session.
+
+BM25 sees the date and role markers in each source. For neural scoring, the
+benchmark's `passages(row)` removes those markers before taking the two prefixes.
+The standalone CLI uses the raw field and line prefixes. The runner uses synthetic
+timestamps to check results and verifies returned transcripts, fields and labels
+against the fixture. The client joins the rankings by source ID.
+
+The report gives wall time for the first two field queries per tenant after reopen.
+These queries can use the OS page cache warmed by writes and inspection. Warm
+retrieval times include the source read and any local inference. The runner hashes
+the dataset before ingestion and reads the fixture outside timed queries.
+
+The output includes per-question evidence, HTTP payload sizes, client and engine
+CPU time, write and compaction time, and settled object section sizes. Peak engine
+RSS covers queries. Peak client RSS covers the whole replay, including corpus
+parsing and model loading. Set `TMPDIR` to choose the storage filesystem. On
+Linux the runner records its type with `findmnt`.
+
 ## Compare session retrieval against a published system
 
 Run Pikatel in the same evaluation harness that AgentMemory used to publish its LongMemEval-S BM25 and grep results. The harness asks for five distinct sessions per question. A success requires every labeled session among those five. It runs 500 questions, including 30 abstention cases that only count toward completion. [Published results and per-question records](https://github.com/rohitg00/agentmemory/blob/da093fa47bc8d47e9f528a881c6a1b0485b842a8/docs/benchmarks/2026-10-28-retrieval-evaluation.md)

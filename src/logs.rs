@@ -3,8 +3,9 @@
 use crate::bloom::token_hash;
 use crate::cache::{ObjectCache, Piece};
 use crate::metrics::{
-    LabelMatcher, Labels, canonical_labels, labels_key,
+    LabelMatcher, Labels, canonical_labels,
 };
+use log_object::spool::stream_key;
 use crate::text::store_view::{self, BlockRows as NativeRows, Edge, NativeView, RawObject};
 #[cfg(test)]
 use crate::text::store_view::RawBuilder;
@@ -19,6 +20,8 @@ pub use crate::log_fields::{Fields, FieldsBuilder};
 use crate::mem_gauges;
 
 mod ranked;
+mod source_reads;
+pub(crate) use source_reads::{SourceRefs, group_source_refs};
 
 const TSLOG_FOOTER_LEN: usize = store_view::FOOTER_LEN;
 
@@ -258,6 +261,13 @@ pub struct StreamStat {
     pub bytes: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct RankedLogRef {
+    pub id: [u8; 32],
+    pub t: i64,
+    pub score: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct ScoredLogHit {
     pub score: f32,
@@ -268,27 +278,40 @@ pub struct ScoredLogHit {
 impl ScoredLogHit {
     /// A tenant-scoped logical row ID. Physical ordinals change when objects merge.
     pub fn logical_id(&self, tenant: &str) -> String {
-        use crate::digest::{Sha256, hex_encode};
-        fn part(hash: &mut Sha256, value: &str) {
-            hash.update(&(value.len() as u64).to_le_bytes());
-            hash.update(value.as_bytes());
-        }
-        let mut hash = Sha256::new();
-        hash.update(b"pikatel/log-row/1");
-        part(&mut hash, tenant);
-        hash.update(&(self.labels.len() as u64).to_le_bytes());
-        for (key, value) in &self.labels {
-            part(&mut hash, key);
-            part(&mut hash, value);
-        }
-        hash.update(&self.entry.t.to_le_bytes());
-        part(&mut hash, &self.entry.line);
-        for (key, value) in &self.entry.fields {
-            part(&mut hash, key);
-            part(&mut hash, value);
-        }
-        hex_encode(&hash.finish())
+        crate::digest::hex_encode(&self.entry.digest(tenant, &self.labels))
     }
+}
+
+impl LogEntry {
+    fn digest(&self, tenant: &str, labels: &Labels) -> [u8; 32] {
+        logical_row_digest(tenant, labels, self.t, &self.line, self.fields.iter())
+    }
+}
+
+pub(crate) fn logical_row_digest<'a>(
+    tenant: &str, labels: &[(String, String)], t: i64, line: &str,
+    fields: impl Iterator<Item = (&'a str, &'a str)>,
+) -> [u8; 32] {
+    use crate::digest::Sha256;
+    fn part(hash: &mut Sha256, value: &str) {
+        hash.update(&(value.len() as u64).to_le_bytes());
+        hash.update(value.as_bytes());
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"pikatel/log-row/1");
+    part(&mut hash, tenant);
+    hash.update(&(labels.len() as u64).to_le_bytes());
+    for (key, value) in labels {
+        part(&mut hash, key);
+        part(&mut hash, value);
+    }
+    hash.update(&t.to_le_bytes());
+    part(&mut hash, line);
+    for (key, value) in fields {
+        part(&mut hash, key);
+        part(&mut hash, value);
+    }
+    hash.finish()
 }
 
 pub(crate) fn log_attribute<'a>(labels: &'a Labels, fields: &'a Fields, key: &str) -> Option<&'a str> {
@@ -297,6 +320,12 @@ pub(crate) fn log_attribute<'a>(labels: &'a Labels, fields: &'a Fields, key: &st
 
 #[derive(Clone, Copy)]
 pub(crate) enum LogRank { Bm25, Vector, Hybrid }
+
+#[derive(Clone, Copy, Debug)]
+pub enum Bm25Field<'a> {
+    Line,
+    Field(&'a str),
+}
 
 pub(crate) struct RankedLogFilter<'a> {
     pub time: (i64, i64),
@@ -560,13 +589,15 @@ fn logical_fields<'a>(
 }
 
 pub(crate) fn index_ranked_log_row(
-    index: &mut log_object::ranked_index::Builder, rows: &log_object::spool::BlockRows, i: usize,
+    index: &mut log_object::ranked_index::FieldBuilders, tenant: &str, labels: &[(String, String)],
+    rows: &log_object::spool::BlockRows, i: usize,
 ) -> Result<(), String> {
     let line = String::from_utf8_lossy(rows.msg(i));
     let stored = rows.names.iter().enumerate().map(|(c, name)| (name.as_str(), rows.val(c, i)));
     let fields = logical_fields(&line, stored, None);
-    index.push_parts(std::iter::once(line.as_bytes()).chain(fields.iter()
-        .filter(|(k, v)| !k.is_empty() && !v.is_empty()).map(|(_, v)| v.as_bytes())))
+    index.push_projected(line.as_bytes(), &fields, || {
+        logical_row_digest(tenant, labels, rows.ts[i], &line, fields.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+    })
 }
 
 /// The stored column holding field `k`.
@@ -668,8 +699,7 @@ fn encode_raw(streams: Vec<StreamData>, summary_fields: &[String]) -> Result<Opt
     let mut grouped: BTreeMap<String, (Labels, Vec<LogEntry>)> = BTreeMap::new();
     for mut s in streams {
         canonical_labels(&mut s.labels);
-        let mut key = String::new();
-        for (k, v) in &s.labels { key.push_str(k); key.push('='); key.push_str(v); key.push('\0'); }
+        let key = stream_key(&s.labels);
         let group = &mut grouped.entry(key).or_insert_with(|| (s.labels, Vec::new())).1;
         if group.is_empty() { *group = s.entries } else { group.append(&mut s.entries) }
     }
@@ -742,7 +772,7 @@ fn encode_raw_borrowed<'a>(streams: impl Iterator<Item = &'a StreamData>, summar
     for s in streams {
         let mut labels = s.labels.clone();
         canonical_labels(&mut labels);
-        let key = labels_key(&labels);
+        let key = stream_key(&labels);
         grouped.entry(key).or_insert_with(|| (labels, Vec::new())).1.extend(s.entries.iter());
     }
     let mut asm = ObjectAssembler::new(Vec::with_capacity(4 << 20));
@@ -914,6 +944,7 @@ pub struct LogsCodec {
     /// When set, compaction embeds a term index with row offsets up to this many hits per block.
     pub term_index: Mutex<Option<u32>>,
     pub(crate) ranked_index: std::sync::atomic::AtomicBool,
+    pub(crate) ranked_fields: Mutex<Vec<String>>,
     /// Each tenant's current profile as one maintenance pass read it: its merges share one read.
     pub(crate) profiles: Mutex<HashMap<String, Option<Arc<(Current, Vec<u8>)>>>>,
     /// None: profiles are used but never trained.
@@ -994,6 +1025,7 @@ impl LogsCodec {
             hints: self.hints.clone(),
             term_index,
             ranked_index,
+            ranked_fields: self.ranked_fields.lock().unwrap().clone(),
             draft: job.level == LEVEL_DRAFT,
             ..CompactOpts::default()
         };
@@ -1052,7 +1084,7 @@ impl SignalCodec for LogsCodec {
         for &raw in raws {
             for sd in decode_object(raw)? {
                 let entry = by_stream
-                    .entry(labels_key(&sd.labels))
+                    .entry(stream_key(&sd.labels))
                     .or_insert_with(|| StreamData { labels: sd.labels.clone(), entries: Vec::new() });
                 entry.entries.extend(sd.entries);
             }
@@ -1297,6 +1329,14 @@ pub(crate) enum ColumnBatch<'a> {
     Row(i64, &'a [&'a [u8]]),
 }
 
+enum HeadScan { Skip, Borrow, Snapshot }
+
+fn projected_value<'a>(entry: &'a LogEntry, field: &str, lines_only: bool) -> &'a [u8] {
+    if field == "_msg" { entry.line.as_bytes() }
+    else if lines_only { &[] }
+    else { entry.fields.get(field).map_or(&[], |value| value.as_bytes()) }
+}
+
 enum ScanSink<'cb> {
     Rows(&'cb mut dyn FnMut(&Labels, i64, &[&[u8]]) -> bool),
     Cols(&'cb mut dyn FnMut(&Labels, ColumnBatch<'_>) -> bool),
@@ -1304,13 +1344,13 @@ enum ScanSink<'cb> {
 
 impl ScanSink<'_> {
     fn emit_entry(&mut self, labels: &Labels, e: &LogEntry, fields: &[&str]) -> bool {
-        let vals: Vec<&[u8]> = fields
-            .iter()
-            .map(|k| if *k == "_msg" { e.line.as_bytes() } else { e.fields.get(*k).map_or(&[][..], |v| v.as_bytes()) })
-            .collect();
+        let vals: Vec<_> = fields.iter().map(|field| projected_value(e, field, false)).collect();
+        self.emit_values(labels, e.t, &vals)
+    }
+    fn emit_values(&mut self, labels: &Labels, t: i64, values: &[&[u8]]) -> bool {
         match self {
-            ScanSink::Rows(f) => f(labels, e.t, &vals),
-            ScanSink::Cols(cf) => cf(labels, ColumnBatch::Row(e.t, &vals)),
+            ScanSink::Rows(f) => f(labels, t, values),
+            ScanSink::Cols(cf) => cf(labels, ColumnBatch::Row(t, values)),
         }
     }
 }
@@ -1462,6 +1502,15 @@ impl LogsStore {
         codec.ranked_index.store(mode == Some(LogIndexMode::Ranked), std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Extra logical string fields with independently materialized BM25 statistics.
+    /// The original line also receives its own postings whenever this list is nonempty.
+    pub fn set_ranked_fields(&self, mut names: Vec<String>) {
+        names.retain(|name| !name.is_empty());
+        names.sort_unstable();
+        names.dedup();
+        *self.engine.codec().ranked_fields.lock().unwrap() = names;
+    }
+
     pub fn ranked_index_enabled(&self) -> bool {
         self.engine.codec().ranked_index.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -1538,7 +1587,7 @@ impl LogsStore {
                 }
                 let mut lbls = sd.labels;
                 canonical_labels(&mut lbls);
-                let key = labels_key(&lbls);
+                let key = stream_key(&lbls);
                 let entry = th.streams.entry(key).or_insert_with(|| {
                     new_streams += crate::ingestion::stream_bytes(&lbls);
                     StreamData { labels: lbls, entries: Vec::new() }
@@ -1568,7 +1617,7 @@ impl LogsStore {
     /// to stream labels and splitting all other fields into typed columnar columns.
     pub fn parse_ndjson_to_streams(ndjson: &[u8]) -> Result<(Vec<StreamData>, usize), String> {
         let text = std::str::from_utf8(ndjson).map_err(|e| e.to_string())?;
-        let mut by_stream: BTreeMap<String, StreamData> = BTreeMap::new();
+        let mut by_stream: BTreeMap<Labels, Vec<LogEntry>> = BTreeMap::new();
         let mut count = 0usize;
         let now_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1581,16 +1630,13 @@ impl LogsStore {
             let Some((labels, entry)) = parse_ndjson_line(raw_line, now_ns.saturating_add(count as i64)) else {
                 continue;
             };
-            let skey = labels_key(&labels);
-            let sd = by_stream.entry(skey).or_insert_with(|| StreamData {
-                labels,
-                entries: Vec::new(),
-            });
-            sd.entries.push(entry);
+            by_stream.entry(labels).or_default().push(entry);
             count += 1;
         }
 
-        let streams: Vec<StreamData> = by_stream.into_values().collect();
+        // Match the established stream order, encoding only the distinct label sets.
+        let mut streams: Vec<_> = by_stream.into_iter().map(|(labels, entries)| StreamData { labels, entries }).collect();
+        streams.sort_by_cached_key(|sd| stream_key(&sd.labels));
         Ok((streams, count))
     }
 }
@@ -1931,12 +1977,17 @@ impl LogsStore {
         res
     }
 
-    pub(crate) fn owned_snapshot(&self, tenant: &str, known: u64, filter: Option<&LogQuery>, trace_ids: &[String], budget: &mut crate::fleet::SnapshotBudget) -> Result<(Vec<StreamData>, u64, Option<Vec<ObjMeta>>), StoreError> {
+    pub(crate) fn owned_snapshot(&self, tenant: &str, known: u64, filter: Option<&LogQuery>, source_refs: Option<&SourceRefs>, trace_ids: &[String], budget: &mut crate::fleet::SnapshotBudget) -> Result<(Vec<StreamData>, u64, Option<Vec<ObjMeta>>), StoreError> {
         self.engine.ensure_loaded(tenant)?;
         let head = self.head.lock().unwrap();
         let pending = self.pending.lock().unwrap();
         let mut rows = Vec::new();
+        let mut copied_sources = HashSet::new();
         let mut take = |sd: &StreamData| -> Result<(), StoreError> {
+            if let Some(refs) = source_refs {
+                rows.extend(source_reads::snapshot_source_stream(tenant, sd, refs, &mut copied_sources, budget)?);
+                return Ok(());
+            }
             if filter.is_some_and(|q| !q.matchers.iter().all(|m| m.matches_labels(&sd.labels))) { return Ok(()); }
             let keeps = |e: &&LogEntry| filter.is_none_or(|q| q.matches_entry(e))
                 && (trace_ids.is_empty() || e.fields.get(crate::traces::F_TRACE_ID).is_some_and(|id| trace_ids.iter().any(|candidate| candidate == id)));
@@ -2893,16 +2944,23 @@ impl LogsStore {
 
     /// `head_streams` narrowed to the entries `pred` accepts, tested before they are copied.
     fn head_streams_where(&self, tenant: &str, q: &LogQuery, pred: &dyn Fn(&LogEntry) -> bool) -> Vec<StreamData> {
-        let mut out = BTreeMap::<String, StreamData>::new();
-        self.visit_head(tenant, q, |labels, entry| {
-            if pred(entry) {
-                let entry = match q.lines_only {
-                    true => LogEntry { t: entry.t, line: entry.line.clone(), fields: Fields::default() },
-                    false => entry.clone(),
-                };
-                out.entry(labels_key(labels)).or_insert_with(|| StreamData { labels: labels.clone(), entries: Vec::new() }).entries.push(entry);
+        let head = self.head.lock().unwrap();
+        let pending = self.pending.lock().unwrap();
+        let mut out = BTreeMap::<&str, StreamData>::new();
+        for h in head.get(tenant).into_iter().chain(pending.get(tenant).into_iter().flatten().map(Arc::as_ref)) {
+            for (key, sd) in &h.streams {
+                if !q.matchers.iter().all(|m| m.matches_labels(&sd.labels)) { continue; }
+                let mut matches = sd.entries.iter().filter(|e| q.matches_entry(e) && pred(e)).map(|e| {
+                    if q.lines_only { LogEntry { t: e.t, line: e.line.clone(), fields: Fields::default() } }
+                    else { e.clone() }
+                });
+                if let Some(first) = matches.next() {
+                    let group = out.entry(key).or_insert_with(|| StreamData { labels: sd.labels.clone(), entries: Vec::new() });
+                    group.entries.push(first);
+                    group.entries.extend(matches);
+                }
             }
-        });
+        }
         out.into_values().collect()
     }
 
@@ -3095,7 +3153,7 @@ impl LogsStore {
             }
             if !entries.is_empty() {
                 by_stream
-                    .entry(labels_key(labels))
+                    .entry(stream_key(labels))
                     .or_insert_with(|| StreamData { labels: labels.clone(), entries: Vec::new() })
                     .entries
                     .extend(entries);
@@ -3182,7 +3240,7 @@ impl LogsStore {
                 }
                 matched_count += sd.entries.len();
                 by_stream
-                    .entry(labels_key(&sd.labels))
+                    .entry(stream_key(&sd.labels))
                     .or_insert_with(|| StreamData { labels: sd.labels.clone(), entries: Vec::new() })
                     .entries
                     .extend(sd.entries);
@@ -3213,8 +3271,29 @@ impl LogsStore {
         self.scan_fields(tenant, q, &[field], &[], &mut |l, t, v| f(l, t, v[0]))
     }
 
+    fn scan_head_projection(&self, tenant: &str, q: &LogQuery, fields: &[&str],
+        pred: &dyn Fn(&LogEntry) -> bool, sink: &mut ScanSink<'_>) {
+        let head = self.head.lock().unwrap();
+        let pending = self.pending.lock().unwrap();
+        // Match snapshot order: stream key, then active rows ahead of detached rows.
+        let mut streams: Vec<_> = head.get(tenant).into_iter()
+            .chain(pending.get(tenant).into_iter().flatten().map(Arc::as_ref))
+            .flat_map(|h| &h.streams).collect();
+        streams.sort_by(|(a,_), (b,_)| a.cmp(b));
+        let mut values = Vec::with_capacity(fields.len());
+        for (_, sd) in streams {
+            if !q.matchers.iter().all(|m| m.matches_labels(&sd.labels)) { continue; }
+            for e in sd.entries.iter().filter(|e| q.matches_entry(e) && pred(e)) {
+                values.clear();
+                values.extend(fields.iter().map(|field| projected_value(e, field, q.lines_only)));
+                if !sink.emit_values(&sd.labels, e.t, &values) { return; }
+            }
+        }
+    }
+
     /// `scan_fields` additionally constrained to entries whose exact `_msg` line equals `line_eq`
-    /// and, given `set`, whose field holds one of its values.
+    /// and, given `set`, whose field holds one of its values. Head values are borrowed;
+    /// the callback must not re-enter this store.
     pub(crate) fn scan_fields_line_eq(
         &self,
         tenant: &str,
@@ -3233,7 +3312,7 @@ impl LogsStore {
             planned.retain(|o| values.iter().any(|v| !o.pruned_by(&[(field, v)])));
         }
         let vals: Vec<&[u8]> = set.iter().flat_map(|(_, vs)| vs.iter().map(|v| v.as_bytes())).collect();
-        self.scan_planned_with(tenant, q, line_eq, fields, planned, set.map(|(k, _)| (k, &vals[..])), ScanSink::Rows(f), true)
+        self.scan_planned_with(tenant, q, line_eq, fields, planned, set.map(|(k, _)| (k, &vals[..])), ScanSink::Rows(f), HeadScan::Borrow)
     }
 
     /// Streams `(labels, t, values)` of `fields` for the entries `q` matches, the line as `_msg`
@@ -3256,6 +3335,7 @@ impl LogsStore {
     /// Batch field scan over `planned` objects and, with `head`, the head buffer,
     /// passing compressed `BlockCol` columns per block where `fields_stored` holds and falling back
     /// to `ColumnBatch::Row` for head or derived-field blocks. No `set` reads every row.
+    /// The callback must not re-enter this store when borrowing head values.
     pub(crate) fn scan_columns_in(
         &self,
         tenant: &str,
@@ -3268,6 +3348,7 @@ impl LogsStore {
         let whole = LogQuery { min_t: i64::MIN, max_t: i64::MAX, ..Default::default() };
         planned.sort_by(|a, b| a.min_t.cmp(&b.min_t).then_with(|| a.key.cmp(&b.key)));
         let vals: Vec<&[u8]> = set.iter().flat_map(|(_, vs)| vs.iter().map(|v| v.as_bytes())).collect();
+        let head = if head { HeadScan::Borrow } else { HeadScan::Skip };
         self.scan_planned_with(tenant, &whole, None, fields, planned, set.map(|(k, _)| (k, &vals[..])), ScanSink::Cols(f), head)
     }
 
@@ -3296,7 +3377,7 @@ impl LogsStore {
         set: Option<(&str, &[&[u8]])>,
         f: &mut dyn FnMut(&Labels, i64, &[&[u8]]) -> bool,
     ) -> Result<ScanStats, StoreError> {
-        self.scan_planned_with(tenant, q, None, fields, planned, set, ScanSink::Rows(f), true)
+        self.scan_planned_with(tenant, q, None, fields, planned, set, ScanSink::Rows(f), HeadScan::Snapshot)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3309,7 +3390,7 @@ impl LogsStore {
         planned: Vec<ObjMeta>,
         set: Option<(&str, &[&[u8]])>,
         mut sink: ScanSink<'_>,
-        head: bool,
+        head: HeadScan,
     ) -> Result<ScanStats, StoreError> {
         let mut q = LogQuery { project: fields.iter().copied().chain(set.map(|(k, _)| k)).map(str::to_string).collect(), ..q.clone() };
         if let Some(target) = line_eq && !target.is_empty() {
@@ -3468,9 +3549,13 @@ impl LogsStore {
                 next = end;
             }
         }
-        for sd in if head { self.head_streams_where(tenant, &q, &in_set) } else { Vec::new() } {
-            if !sd.entries.iter().all(|e| sink.emit_entry(&sd.labels, e, fields)) {
-                break;
+        match head {
+            HeadScan::Skip => (),
+            HeadScan::Borrow => self.scan_head_projection(tenant, &q, fields, &in_set, &mut sink),
+            HeadScan::Snapshot => {
+                for sd in self.head_streams_where(tenant, &q, &in_set) {
+                    if !sd.entries.iter().all(|e| sink.emit_entry(&sd.labels, e, fields)) { break; }
+                }
             }
         }
         Ok(stats)
@@ -3487,7 +3572,7 @@ impl LogsStore {
     ) -> Result<Vec<StreamStat>, StoreError> {
         let mut by_stream: BTreeMap<String, StreamStat> = BTreeMap::new();
         let mut add = |labels: &Labels, rows: u64, bytes: u64| {
-            let st = by_stream.entry(labels_key(labels)).or_insert_with(|| StreamStat {
+            let st = by_stream.entry(stream_key(labels)).or_insert_with(|| StreamStat {
                 labels: labels.clone(),
                 ..Default::default()
             });
@@ -3617,6 +3702,17 @@ impl LogsStore {
         self.ranked_search(tenant, query_text, LogRank::Vector, &filter, top_k)
     }
 
+    /// Ranks only the selected projection, with corpus statistics for that projection.
+    /// Missing indexes on earlier objects are reconstructed from the original rows.
+    pub fn bm25_field_search(
+        &self, tenant: &str, query: &str, field: Bm25Field<'_>, min_t: i64, max_t: i64,
+        matchers: &[LabelMatcher], top_k: usize,
+    ) -> Result<Vec<ScoredLogHit>, StoreError> {
+        if top_k == 0 || min_t > max_t { return Ok(Vec::new()); }
+        let filter = RankedLogFilter { time: (min_t, max_t), matchers, attribute: None };
+        self.indexed_bm25(tenant, query, Some(field), &filter, top_k)
+    }
+
     /// Combines lexical and vector ranks with reciprocal rank fusion (k = 60).
     pub fn hybrid_search(
         &self,
@@ -3636,7 +3732,7 @@ impl LogsStore {
     ) -> Result<Vec<ScoredLogHit>, StoreError> {
         if top_k == 0 || filter.time.0 > filter.time.1 { return Ok(Vec::new()); }
         if matches!(rank, LogRank::Bm25) && self.ranked_index_enabled() {
-            return self.indexed_bm25(tenant, query, filter, top_k);
+            return self.indexed_bm25(tenant, query, None, filter, top_k);
         }
         let terms = tokenize_terms(query);
         if terms.is_empty() { return Ok(Vec::new()); }
@@ -3674,7 +3770,7 @@ impl LogsStore {
                     }
                 }
                 let mut hits: Vec<_> = scores.into_iter().map(|((labels, entry), (complete, rrf))| {
-                    (labels_key(&labels), ScoredLogHit { labels, entry, score: f32::from(complete) + rrf })
+                    (stream_key(&labels), ScoredLogHit { labels, entry, score: f32::from(complete) + rrf })
                 }).collect();
                 hits.sort_by(|(ak, a), (bk, b)| b.score.total_cmp(&a.score)
                     .then_with(|| ak.cmp(bk))
@@ -4113,6 +4209,34 @@ mod tests {
         check();
         store.maintain("t", 25 * 3_600 * 1_000_000_000).unwrap();
         check();
+    }
+
+    #[test]
+    fn borrowed_head_projections_preserve_snapshot_order_and_early_stop() {
+        let store = LogsStore::new(MemBucket::new(),EngineConfig::default(),0);
+        let stream = |group: &str, t: i64| StreamData {
+            labels: vec![("group".into(),group.into())],
+            entries: vec![LogEntry { t, line:t.to_string(), fields: Fields::from([("k","v")]) }],
+        };
+        store.append("t",&[stream("b",1),stream("a",2)]);
+        let pending = store.detach("t",false).unwrap();
+        store.append("t",&[stream("b",3),stream("c",4)]);
+        let q = LogQuery::default();
+        let fields = ["_msg", "k", "absent"];
+        let mut expected = Vec::new();
+        store.scan_fields("t",&q,&fields,&[],&mut |labels,t,values| {
+            assert!(store.head.try_lock().is_ok());
+            expected.push((labels[0].1.clone(),t,values.iter().map(|v|v.to_vec()).collect::<Vec<_>>()));
+            true
+        }).unwrap();
+        assert_eq!(expected.iter().map(|(_,t,_)|*t).collect::<Vec<_>>(),[2,3,1,4]);
+        let mut got = Vec::new();
+        store.scan_fields_line_eq("t",&q,None,&fields,None,&mut |labels,t,values| {
+            got.push((labels[0].1.clone(),t,values.iter().map(|v|v.to_vec()).collect::<Vec<_>>()));
+            got.len() < 3
+        }).unwrap();
+        assert_eq!(got,expected[..3]);
+        store.persist("t",pending).unwrap();
     }
 
     #[test]

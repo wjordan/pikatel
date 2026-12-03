@@ -10,6 +10,42 @@ use std::path::Path;
 use super::ingest_raw::{append_bytes, append_uvarint};
 use super::{read_uvarint, xxh64};
 
+/// A transient grouping key. Ordinary labels keep their existing order. A NUL prefix
+/// distinguishes the length-prefixed form when a label contains a delimiter.
+pub fn stream_key(labels: &[(String, String)]) -> String {
+    let mut key = String::with_capacity(labels.iter().map(|(k,v)| k.len()+v.len()+2).sum());
+    write_stream_key(&mut key, labels);
+    key
+}
+
+fn write_stream_key<K: AsRef<str>, V: AsRef<str>>(key: &mut String, labels: &[(K,V)]) {
+    key.clear();
+    for (k,v) in labels {
+        let (k,v) = (k.as_ref(),v.as_ref());
+        if k.bytes().any(|b| b == b'=' || b == 0) || v.as_bytes().contains(&0) {
+            return write_escaped_stream_key(key, labels);
+        }
+        key.push_str(k);
+        key.push('=');
+        key.push_str(v);
+        key.push('\0');
+    }
+}
+
+#[cold]
+fn write_escaped_stream_key<K: AsRef<str>, V: AsRef<str>>(key: &mut String, labels: &[(K,V)]) {
+    let mut len = itoa::Buffer::new();
+    key.clear();
+    key.push('\0');
+    for (k,v) in labels {
+        for part in [k.as_ref(),v.as_ref()] {
+            key.push_str(len.format(part.len()));
+            key.push(':');
+            key.push_str(part);
+        }
+    }
+}
+
 const FLUSH_BYTES: usize = 1 << 20;
 
 /// Keeps budget refusals (`WouldBlock`) under the "resource exhausted:" prefix that
@@ -312,20 +348,23 @@ impl RowSpool {
         let row = SpoolRow { ts, off, len: rec.len() as u32, bytes: bytes as u32, id: row_id };
 
         let key = &mut self.stream_key;
-        key.clear();
-        for (k, v) in labels {
-            key.push_str(k.as_ref());
-            key.push('=');
-            key.push_str(v.as_ref());
-            key.push('\0');
-        }
-        let new = !self.streams.contains_key(key.as_str());
-        if new {
-            let labels = labels.iter().map(|(k, v)| (k.as_ref().to_string(), v.as_ref().to_string()));
-            let s = SpoolStream { labels: labels.collect(), keys: Vec::new(), rows: Vec::new() };
-            self.streams.insert(key.clone(), s);
-        }
-        let s = self.streams.get_mut(key.as_str()).unwrap();
+        // Rows from one input block share labels. Keep its encoded key and reuse the
+        // stream directly until a different label set arrives.
+        let (s, new) = if let Some(previous) = self.streams.get_mut(key.as_str())
+            && previous.labels.len() == labels.len()
+            && previous.labels.iter().zip(labels).all(|((k, v), (key, value))| k == key.as_ref() && v == value.as_ref())
+        {
+            (previous, false)
+        } else {
+            write_stream_key(key, labels);
+            if let Some(known) = self.streams.get_mut(key.as_str()) {
+                (known, false)
+            } else {
+                let labels = labels.iter().map(|(k, v)| (k.as_ref().to_owned(), v.as_ref().to_owned())).collect();
+                let stream = SpoolStream { labels, keys: Vec::new(), rows: Vec::new() };
+                (self.streams.entry(key.clone()).or_insert(stream), true)
+            }
+        };
         for &id in &ids {
             let w = id as usize / 64;
             if s.keys.len() <= w {

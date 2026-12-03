@@ -219,6 +219,7 @@ Signal & Codec Tuning:
       --metrics-cache-series <n>       Cached series hints per worker, 0 = off [default: 4096]
       --metrics-no-histogram-groups    Disable batched histogram groups
       --log-term-index[=counts|ranked] Index compacted logs: words, counts, or corpus-ranked BM25
+      --log-ranked-fields <names>       Comma-separated log fields to index separately in ranked mode
       --log-whole-open                 Read log object dictionaries whole at open
       --no-auto-train                  Disable automatic zform profile training
       --train-min-bytes <size>         Min live log bytes before auto-training [default: 256MiB]
@@ -416,6 +417,7 @@ struct DbOpts {
     no_auto_train: bool,
     whole_open: bool,
     term_index: Option<log_object::LogIndexMode>,
+    ranked_fields: Vec<String>,
 }
 
 impl DbOpts {
@@ -484,10 +486,22 @@ impl DbOpts {
         let whole_open = opts.flag("--log-whole-open")?;
         let term_index = opts.opt_val("--log-term-index")
             .map(|v| log_object::LogIndexMode::from_flag(v.as_deref())).transpose()?;
+        let mut ranked_fields = Vec::new();
+        if let Some(names) = opts.val(&["--log-ranked-fields"])? {
+            if term_index != Some(log_object::LogIndexMode::Ranked) {
+                return Err("--log-ranked-fields requires --log-term-index=ranked".into());
+            }
+            for name in names.split(',').map(str::trim) {
+                if name.is_empty() {
+                    return Err("--log-ranked-fields requires nonempty field names".into());
+                }
+                ranked_fields.push(name.to_owned());
+            }
+        }
         Ok(Self {
             s3, bucket_dir, owner, cfg, retire_delay, cache_dir, cache_disk, cache_mem,
             metrics_cache_series, no_hist_groups, train_min, train_sample, no_auto_train,
-            whole_open, term_index,
+            whole_open, term_index, ranked_fields,
         })
     }
 
@@ -531,6 +545,7 @@ impl DbOpts {
         if let Some(n) = self.train_min { policy.min_live_bytes = n; }
         if let Some(n) = self.train_sample { policy.sample_bytes = n; }
         db.logs.set_log_index_mode(self.term_index);
+        db.logs.set_ranked_fields(self.ranked_fields);
         db.logs.set_whole_open(self.whole_open);
         db.traces.logs_store().set_train_policy((!self.no_auto_train).then_some(policy.clone()));
         db.logs.set_train_policy((!self.no_auto_train).then_some(policy));

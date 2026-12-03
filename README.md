@@ -58,7 +58,7 @@ Unstructured HDFS logs (400,000 lines) settle <!--claim hdfs-raw-ratio-->43x<!--
 | ingest logs | `POST /loki/api/v1/push`, `POST /v1/logs` (OTLP/JSON), `POST /insert/jsonline`, `POST /v1/logs/ingest` |
 | ingest metrics | `POST /api/v1/write` (remote-write protobuf v1/v2, text exposition, JSON), `POST /v1/metrics` (OTLP/JSON) |
 | ingest traces | `POST /v1/traces` (OTLP/HTTP JSON or protobuf), `POST /v1/traces/ingest` |
-| query | `POST /v1/logs/query` (BM25 or substring), Prometheus `/api/v1/query`, `query_range`, `labels`, `series`; Loki `/loki/api/v1/query_range`, `labels`, `series`, `index/volume`; Tempo `/api/traces/{id}`, `/api/search`, `/api/v2/search/tags`; optional `POST /v1/sql` |
+| query | `POST /v1/logs/query` (BM25 or substring), `POST /v1/logs/read` (batch by reference), Prometheus `/api/v1/query`, `query_range`, `labels`, `series`; Loki `/loki/api/v1/query_range`, `labels`, `series`, `index/volume`; Tempo `/api/traces/{id}`, `/api/search`, `/api/v2/search/tags`; optional `POST /v1/sql` |
 | batch query | [`POST /api/v1/query_batch`](docs/fleet.md#batch-promql-queries) evaluates up to 64 PromQL expressions at one instant or on one range grid |
 | vector namespaces | `GET /v1/namespaces`, `POST /v1/namespaces/:ns/upsert`, `POST /v1/namespaces/:ns/query` |
 | agent tools | `POST /mcp`: hybrid log search (BM25 and token-hash embeddings), trace lookup, PromQL, optional SQL |
@@ -80,6 +80,37 @@ Fresh writes and older objects use the same scorer and are searchable immediatel
 Each hit includes a tenant-scoped `id` that survives compaction. To index an
 existing archive, run `pikatel maintain ./data --tenant=NAME --recompact --log-term-index=ranked`.
 Use the same flag on subsequent server and maintenance runs.
+
+<details>
+<summary>rank individual fields and read the source rows</summary>
+
+Start Pikatel with `--log-term-index=ranked --log-ranked-fields=user_text`. Ingest the
+full transcript as `line` and the user messages as `fields.user_text` on the same entry.
+Rank either view with its own document frequencies and lengths.
+
+```sh
+curl -sS localhost:8080/v1/logs/query --json \
+  '{"bm25":"stuck writer","field":"user_text","refs_only":true,"limit":60}' |
+  jq '{refs: [.hits[:5][] | {id,t}]}' |
+  curl -sS localhost:8080/v1/logs/read --json @-
+```
+
+Use `"line_only":true` to score the message, or omit both selectors to search the
+message and all field values together. With `refs_only`, each hit carries a tenant-scoped
+ID, a nanosecond timestamp as a decimal string, and a score. Send the ID and timestamp
+back under the same tenant. The batch returns one entry per reference in request order.
+A missing or expired reference returns `null`.
+
+List multiple indexed fields with commas. Each field adds compressed postings at compaction.
+The message and combined ranking have their own postings. A query loads the postings for
+its selected field. Missing or empty field values do not count toward that field's corpus.
+
+Older objects and fields without an index remain searchable through a scan. Use the same
+flags with `pikatel maintain ./data --tenant=NAME --recompact` to index an existing archive.
+To combine two rankings and optionally rerank their candidates on CPU, see the
+[local retrieval client](bench/agent_memory/README.md).
+
+</details>
 
 <details>
 <summary>vector namespace queries</summary>

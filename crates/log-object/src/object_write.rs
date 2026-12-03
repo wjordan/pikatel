@@ -236,8 +236,10 @@ pub type TermSpill<'a> = (&'a Path, Option<std::sync::Arc<resource_budget::Budge
 
 pub struct RankedRows<'a> {
     pub budget: &'a std::sync::Arc<resource_budget::Budget>,
+    pub tenant: &'a str,
+    pub fields: &'a [String],
     /// The caller reconstructs the same logical fields as its mutable-head reader.
-    pub add: fn(&mut super::ranked_index::Builder, &BlockRows, usize) -> Result<(), String>,
+    pub add: fn(&mut super::ranked_index::FieldBuilders, &str, &[(String, String)], &BlockRows, usize) -> Result<(), String>,
 }
 
 pub struct ObjectIndexes<'a> {
@@ -352,7 +354,10 @@ pub fn encode_spooled_object_with_indexes<W: Write>(
     if let Some(names) = field_names { asm.set_field_names(names); }
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(TERM_THREADS);
     let mut terms = indexes.terms.map(|t| super::term_index::RowTokens::new(t.0, threads, t.1, t.2, t.3)).transpose()?;
-    let mut ranked = indexes.ranked.map(|r| (super::ranked_index::Builder::with_budget(Some(r.budget.clone())), r.add));
+    let mut ranked = match indexes.ranked {
+        Some(r) => Some((super::ranked_index::FieldBuilders::new(r.budget, r.fields)?, r.tenant, r.add)),
+        None => None,
+    };
     let mut routing_hashes = HashSet::with_capacity(65536);
     // Fields can reference the completed message file, so encode messages first.
     let mut written = if hints.message_column && lines.profile.is_none() && terms.is_none() && ranked.is_none() {
@@ -372,8 +377,8 @@ pub fn encode_spooled_object_with_indexes<W: Write>(
         let mut lw = survey.writer();
         for spec in &blocks {
             let rows = load_rows(spec, &mut spool)?;
-            if let Some((builder, add)) = &mut ranked {
-                for i in 0..rows.len() { add(builder, &rows, i)?; }
+            if let Some((builder, tenant, add)) = &mut ranked {
+                for i in 0..rows.len() { add(builder, tenant, spec.labels, &rows, i)?; }
             }
             let msgs = rows.msgs();
             let (pushed, tokenized) = std::thread::scope(|s| {
@@ -416,7 +421,7 @@ pub fn encode_spooled_object_with_indexes<W: Write>(
     if let Some(t) = terms {
         asm.set_term_index(t);
     }
-    if let Some((builder, _)) = ranked {
+    if let Some((builder, _, _)) = ranked {
         asm.set_ranked_index(builder);
     }
     let (sink, total, idx_len, routing_summary) = asm.finish(

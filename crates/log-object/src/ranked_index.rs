@@ -4,9 +4,14 @@
 //! directory of 32-bit offsets into the sorted term records. A record stores a
 //! length-prefixed term, document frequency, and (row delta, frequency) pairs.
 //! A trailing IEEE CRC-32 covers all preceding bytes.
+//! RBM2 adds a missing-document count after total tokens. A row length of u32::MAX
+//! marks a missing projection, which is excluded from that field's corpus statistics.
 //! Physical row order is the order in which the compactor pushes documents.
 
 mod analyzer;
+mod fields;
+pub(crate) use fields::Descriptor;
+pub use fields::{FieldBuilders, FieldDirectory, FieldPostings};
 mod porter_rules;
 mod unicode_table;
 
@@ -23,6 +28,8 @@ use std::{
 
 const MAGIC: &[u8; 4] = b"RBM1";
 const HEADER: usize = 20;
+const SPARSE_MAGIC: &[u8; 4] = b"RBM2";
+const MISSING: u32 = u32::MAX;
 const CHECKSUM: usize = 4;
 
 struct CheckedWriter<W> {
@@ -164,10 +171,58 @@ impl Postings {
     }
 }
 
+fn visit_tokens(
+    part: &[u8],
+    mut emit: impl FnMut(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    for chunk in part.utf8_chunks() {
+        analyzer::tokens(chunk.valid(), &mut emit)?;
+    }
+    Ok(())
+}
+
+struct BuildingRow<'a> {
+    builder: &'a mut Builder,
+    ordinal: u32,
+    length: u32,
+}
+
+impl BuildingRow<'_> {
+    fn add(&mut self, term: &str) -> Result<(), String> {
+        self.length = self.length.checked_add(1).ok_or_else(too_large)?;
+        let builder = &mut self.builder;
+        if let Some(entry) = builder.terms.get_mut(term) {
+            entry.add(self.ordinal, &mut builder.memory)?;
+        } else {
+            // Allow two B-tree slots per key, including child pointers, so
+            // partially filled internal nodes consume the shared budget.
+            let slot = size_of::<(String, Postings)>() + size_of::<usize>();
+            builder.memory.reserve(2 * slot + term.len())?;
+            builder
+                .terms
+                .insert(term.to_owned(), Postings::first(self.ordinal));
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), String> {
+        if self.length == MISSING {
+            return Err(too_large());
+        }
+        let builder = self.builder;
+        builder.memory.grow(&mut builder.lengths, 1)?;
+        builder.lengths.push(self.length);
+        builder.tokens += u64::from(self.length);
+        builder.failed = false;
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub struct Builder {
     terms: BTreeMap<String, Postings>,
     lengths: Vec<u32>,
+    missing: u32,
     tokens: u64,
     memory: BuilderMemory,
     failed: bool,
@@ -193,6 +248,30 @@ impl Builder {
         &mut self,
         parts: impl IntoIterator<Item = &'a [u8]>,
     ) -> Result<(), String> {
+        let mut row = self.begin_row()?;
+        for part in parts {
+            visit_tokens(part, |term| row.add(term))?;
+        }
+        row.finish()
+    }
+
+    fn begin_row(&mut self) -> Result<BuildingRow<'_>, String> {
+        if self.failed {
+            return Err("ranked index builder has an incomplete row".into());
+        }
+        self.failed = true;
+        let ordinal = u32::try_from(self.lengths.len()).map_err(|_| too_large())?;
+        if ordinal == u32::MAX {
+            return Err(too_large());
+        }
+        Ok(BuildingRow {
+            builder: self,
+            ordinal,
+            length: 0,
+        })
+    }
+
+    fn push_missing(&mut self) -> Result<(), String> {
         if self.failed {
             return Err("ranked index builder has an incomplete row".into());
         }
@@ -200,29 +279,10 @@ impl Builder {
         if self.lengths.len() >= u32::MAX as usize {
             return Err(too_large());
         }
-        let row = self.lengths.len() as u32;
-        let mut length = 0u32;
-        for part in parts {
-            for chunk in part.utf8_chunks() {
-                analyzer::tokens(chunk.valid(), |term| {
-                    length = length.checked_add(1).ok_or_else(too_large)?;
-                    if let Some(entry) = self.terms.get_mut(term) {
-                        entry.add(row, &mut self.memory)?;
-                    } else {
-                        // Allow two B-tree slots per key, including child pointers,
-                        // so partially filled internal nodes consume the shared budget.
-                        let slot = size_of::<(String, Postings)>() + size_of::<usize>();
-                        self.memory.reserve(2 * slot + term.len())?;
-                        self.terms.insert(term.to_owned(), Postings::first(row));
-                    }
-                    Ok::<_, String>(())
-                })?;
-            }
-        }
         self.memory.grow(&mut self.lengths, 1)?;
-        self.lengths.push(length);
-        self.tokens += u64::from(length);
+        self.lengths.push(MISSING);
         self.failed = false;
+        self.missing += 1;
         Ok(())
     }
 
@@ -245,11 +305,20 @@ impl Builder {
         };
         let mut sink = BufWriter::new(&mut checked);
         let write_err = |e: io::Error| format!("ranked index write: {e}");
-        sink.write_all(MAGIC).map_err(write_err)?;
+        sink.write_all(if self.missing == 0 {
+            MAGIC
+        } else {
+            SPARSE_MAGIC
+        })
+        .map_err(write_err)?;
         sink.write_all(&rows.to_le_bytes()).map_err(write_err)?;
         sink.write_all(&terms.to_le_bytes()).map_err(write_err)?;
         sink.write_all(&self.tokens.to_le_bytes())
             .map_err(write_err)?;
+        if self.missing != 0 {
+            sink.write_all(&self.missing.to_le_bytes())
+                .map_err(write_err)?;
+        }
         for length in self.lengths {
             sink.write_all(&length.to_le_bytes()).map_err(write_err)?;
         }
@@ -271,7 +340,7 @@ impl Builder {
             .write_all(&checked.crc.to_le_bytes())
             .map_err(write_err)?;
         usize::try_from(
-            (HEADER + CHECKSUM) as u64
+            (HEADER + CHECKSUM + usize::from(self.missing != 0) * 4) as u64
                 + 4 * (u64::from(rows) + u64::from(terms) + 1)
                 + u64::from(offset),
         )
@@ -350,11 +419,22 @@ pub struct RowTerms {
 }
 
 impl RowTerms {
+    /// A missing named field contributes neither a document nor tokens to that field's corpus.
+    pub fn absent() -> Self {
+        Self {
+            length: u64::MAX,
+            counts: Vec::new(),
+        }
+    }
+
     pub fn heap_bytes(&self) -> usize {
         self.counts.capacity() * size_of::<u64>()
     }
 
     pub fn add_stats(&self, corpus: &mut CorpusStats) {
+        if self.length == u64::MAX {
+            return;
+        }
         corpus.weights.take();
         corpus.documents += 1;
         corpus.tokens += u128::from(self.length);
@@ -458,7 +538,7 @@ impl Record<'_> {
             }
             let frequency = read_u32(self.pairs, &mut pos)?;
             let length = u32_at(index.lengths, row as usize);
-            if frequency == 0 || frequency > length {
+            if frequency == 0 || frequency > length || length == MISSING {
                 return Err(corrupt());
             }
             visit(row as usize, frequency, length);
@@ -474,6 +554,7 @@ impl Record<'_> {
 /// Every traversed term record checks its own byte and physical row bounds.
 pub struct Index<'a> {
     lengths: &'a [u8],
+    documents: usize,
     offsets: &'a [u8],
     records: &'a [u8],
     tokens: u64,
@@ -487,12 +568,27 @@ impl<'a> Index<'a> {
         if crc32_ieee(body) != u32::from_le_bytes(checksum.try_into().unwrap()) {
             return Err(corrupt());
         }
-        Self::open(bytes)
+        let index = Self::open(bytes)?;
+        if body.starts_with(SPARSE_MAGIC) {
+            let mut documents = 0;
+            let mut tokens = 0u64;
+            for word in index.lengths.chunks_exact(4) {
+                let length = u32::from_le_bytes(word.try_into().unwrap());
+                if length != MISSING {
+                    documents += 1;
+                    tokens += u64::from(length);
+                }
+            }
+            if documents != index.documents || tokens != index.tokens {
+                return Err(corrupt());
+            }
+        }
+        Ok(index)
     }
 
     pub fn open(bytes: &'a [u8]) -> Result<Self, String> {
         let bytes = &bytes[..bytes.len().checked_sub(CHECKSUM).ok_or_else(corrupt)?];
-        if bytes.len() < HEADER || &bytes[..4] != MAGIC {
+        if bytes.len() < HEADER || (&bytes[..4] != MAGIC && &bytes[..4] != SPARSE_MAGIC) {
             return Err(corrupt());
         }
         let rows = u32_at(bytes, 1) as usize;
@@ -501,9 +597,21 @@ impl<'a> Index<'a> {
         if tokens > rows as u64 * u64::from(u32::MAX) || terms as u64 > tokens {
             return Err(corrupt());
         }
+        let (header, documents) = if &bytes[..4] == SPARSE_MAGIC {
+            if bytes.len() < HEADER + 4 {
+                return Err(corrupt());
+            }
+            (
+                HEADER + 4,
+                rows.checked_sub(u32_at(bytes, 5) as usize)
+                    .ok_or_else(corrupt)?,
+            )
+        } else {
+            (HEADER, rows)
+        };
         let length_end = rows
             .checked_mul(4)
-            .and_then(|n| HEADER.checked_add(n))
+            .and_then(|n| header.checked_add(n))
             .ok_or_else(corrupt)?;
         let dir_size = terms
             .checked_add(1)
@@ -513,7 +621,7 @@ impl<'a> Index<'a> {
         if directory_end > bytes.len() {
             return Err(corrupt());
         }
-        let lengths = &bytes[HEADER..length_end];
+        let lengths = &bytes[header..length_end];
         let offsets = &bytes[length_end..directory_end];
         let records = &bytes[directory_end..];
         if u32_at(offsets, 0) != 0 || u32_at(offsets, terms) as usize != records.len() {
@@ -521,6 +629,7 @@ impl<'a> Index<'a> {
         }
         Ok(Self {
             lengths,
+            documents,
             offsets,
             records,
             tokens,
@@ -539,7 +648,11 @@ impl<'a> Index<'a> {
         let key = read_bytes(bytes, &mut at)?;
         let df = read_u32(bytes, &mut at)?;
         let pairs = &bytes[at..];
-        if key.is_empty() || df == 0 || df as usize > self.rows() || df as usize > pairs.len() / 2 {
+        if key.is_empty()
+            || df == 0
+            || df as usize > self.documents
+            || df as usize > pairs.len() / 2
+        {
             return Err(corrupt());
         }
         Ok(Record { key, df, pairs })
@@ -563,7 +676,7 @@ impl<'a> Index<'a> {
     /// Whole-segment corpus statistics need only the header and the query terms' directory entries.
     pub fn add_stats(&self, query: &Query, corpus: &mut CorpusStats) -> Result<(), String> {
         corpus.weights.take();
-        corpus.documents += self.rows() as u128;
+        corpus.documents += self.documents as u128;
         corpus.tokens += u128::from(self.tokens);
         for (term, df) in query.terms.iter().zip(&mut corpus.df) {
             if let Some(record) = self.find(term)? {
@@ -582,9 +695,10 @@ impl<'a> Index<'a> {
     ) -> Result<(), String> {
         corpus.weights.take();
         for row in 0..self.rows() {
-            if include(row) {
+            let length = u32_at(self.lengths, row);
+            if length != MISSING && include(row) {
                 corpus.documents += 1;
-                corpus.tokens += u128::from(u32_at(self.lengths, row));
+                corpus.tokens += u128::from(length);
             }
         }
         for (term, df) in query.terms.iter().zip(&mut corpus.df) {

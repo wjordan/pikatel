@@ -270,11 +270,11 @@ impl UnifiedDb {
             snapshot.metrics = rows; snapshot.revisions[0] = revision; snapshot.objects[0] = objects;
         }
         if mask & 2 != 0 {
-            let (rows, revision, objects) = self.logs.owned_snapshot(tenant, known[1], filter.logs.as_ref(), &[], &mut budget)?;
+            let (rows, revision, objects) = self.logs.owned_snapshot(tenant, known[1], filter.logs.as_ref(), filter.source_refs.as_ref(), &[], &mut budget)?;
             snapshot.logs = rows; snapshot.revisions[1] = revision; snapshot.objects[1] = objects;
         }
         if mask & 4 != 0 {
-            let (rows, revision, objects) = self.traces.logs_store().owned_snapshot(tenant, known[2], None, &filter.traces, &mut budget)?;
+            let (rows, revision, objects) = self.traces.logs_store().owned_snapshot(tenant, known[2], None, None, &filter.traces, &mut budget)?;
             snapshot.traces = rows; snapshot.revisions[2] = revision; snapshot.objects[2] = objects;
         }
         snapshot.charges.push(budget.charge);

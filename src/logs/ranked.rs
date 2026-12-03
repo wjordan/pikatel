@@ -1,7 +1,7 @@
 //! BM25 over one tenant's live object set and unflushed rows.
 use super::*;
 use crate::cache::CacheRef;
-use crate::text::ranked_index::{Index, Query, RowTerms};
+use crate::text::ranked_index::{FieldPostings, Index, Query, RowTerms};
 use std::cmp::Ordering;
 
 struct Block {
@@ -31,8 +31,28 @@ impl Layout {
 
 struct DiskLayout {
     layout: Layout,
-    index: Option<Vec<u8>>,
+    index: Option<FieldPostings>,
+    fields: BTreeMap<String, FieldPostings>,
+    ids: Vec<u8>,
     duplicates: HashSet<usize>,
+}
+
+impl DiskLayout {
+    fn key(om: &ObjMeta) -> String {
+        format!("ranked-layout:{}:{}", om.size, om.key)
+    }
+
+    fn logical_id(&self, row: usize) -> Option<&[u8; 32]> {
+        self.ids.chunks_exact(32).nth(row)?.try_into().ok()
+    }
+    fn postings(&self, field: Option<Bm25Field<'_>>) -> Option<FieldPostings> {
+        match field {
+            None => self.index,
+            Some(Bm25Field::Line) => self.fields.get("").copied(),
+            Some(Bm25Field::Field(name)) if !name.is_empty() => self.fields.get(name).copied(),
+            Some(_) => None,
+        }
+    }
 }
 
 enum Source {
@@ -47,12 +67,6 @@ impl Source {
             Self::Disk(_, disk) => &disk.layout,
         }
     }
-    fn index(&self) -> Result<Option<Index<'_>>, String> {
-        match self {
-            Self::Disk(_, disk) => disk.index.as_deref().map(Index::open).transpose(),
-            Self::Head(_, _) => Ok(None),
-        }
-    }
     fn read(&self, store: &LogsStore, rows: &[usize]) -> Result<Vec<LogEntry>, String> {
         match self {
             Self::Head(_, entries) => Ok(rows.iter().map(|&i| entries[i].clone()).collect()),
@@ -63,13 +77,34 @@ impl Source {
 
 struct Segment {
     source: Source,
+    index: Option<CacheRef<Vec<u8>>>,
     // Fallback rows carry query-term frequencies only. Text stays in its original location.
     terms: Vec<RowTerms>,
     _terms_charge: crate::resources::Reservation,
     excluded: HashSet<usize>,
 }
 
-fn analyze(query: &Query, entry: &LogEntry) -> RowTerms {
+impl Segment {
+    fn index(&self) -> Result<Option<Index<'_>>, String> {
+        self.index
+            .as_ref()
+            .map(|bytes| Index::open(bytes))
+            .transpose()
+    }
+}
+
+fn analyze(query: &Query, entry: &LogEntry, field: Option<Bm25Field<'_>>) -> RowTerms {
+    match field {
+        Some(Bm25Field::Line) => return query.analyze_row(entry.line.as_bytes()),
+        Some(Bm25Field::Field(name)) => {
+            return entry
+                .fields
+                .get(name)
+                .filter(|v| !name.is_empty() && !v.is_empty())
+                .map_or_else(RowTerms::absent, |v| query.analyze_row(v.as_bytes()));
+        }
+        None => {}
+    }
     query.analyze_parts(
         std::iter::once(entry.line.as_bytes()).chain(
             entry
@@ -144,12 +179,76 @@ impl LogsStore {
         Ok(entries)
     }
 
+    /// Own indexed bytes so the typed cache entry never pins an uncharged, evicted range.
+    fn ranked_bytes(&self, om: &ObjMeta, off: usize, len: usize) -> Result<Vec<u8>, String> {
+        let off = off as u64;
+        let bytes = match self
+            .cache
+            .pieces(&om.key, off, len as u64)
+            .into_iter()
+            .find(|(start, buf)| *start <= off && start + buf.len() as u64 >= off + len as u64)
+        {
+            Some((start, buf)) => {
+                buf[(off - start) as usize..(off - start) as usize + len].to_vec()
+            }
+            None => self
+                .engine
+                .bucket()
+                .get_range(&om.key, off, len as u64)
+                .map_err(|e| e.to_string())?,
+        };
+        if bytes.len() != len {
+            return Err("incomplete ranked index range".into());
+        }
+        Ok(bytes)
+    }
+
+    /// A preceding ranked query already loaded the timestamp table. When the object
+    /// also stores logical IDs, a shared timestamp need not materialize unrelated lines.
+    pub(super) fn cached_ranked_selection(
+        &self,
+        om: &ObjMeta,
+        view: &mut NativeView,
+        wanted: &super::SourceRefs,
+    ) -> Option<Vec<usize>> {
+        let disk = self.cache.get_typed::<DiskLayout>(&DiskLayout::key(om))?;
+        let mut blocks = Vec::new();
+        for (b, info) in view.blocks.iter().enumerate() {
+            if wanted.range(info.min_t..=info.max_t).next().is_none() {
+                continue;
+            }
+            let first = disk.layout.blocks[b].first;
+            let times = &disk.layout.times[first..disk.layout.end(b)];
+            let rows: Vec<_> = times
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| {
+                    let ids = wanted.get(t)?;
+                    disk.logical_id(first + i)
+                        .is_none_or(|id| ids.contains(id))
+                        .then_some(i)
+                })
+                .collect();
+            if !rows.is_empty() {
+                blocks.push(b);
+                view.narrowed.insert(b, rows);
+            }
+        }
+        Some(blocks)
+    }
+
     fn ranked_disk_layout(&self, om: &ObjMeta) -> Result<CacheRef<DiskLayout>, String> {
-        let key = format!("ranked-layout:{}:{}", om.size, om.key);
+        let key = DiskLayout::key(om);
         self.cache
             .load_typed_accounted(&key, 0, |charge| {
                 let mut view = self.open_object(om)?;
-                let section = view.ranked_section()?;
+                let directory = view.ranked_fields()?;
+                let index = match directory.aggregate {
+                    Some(aggregate) => Some(aggregate),
+                    None => view
+                        .ranked_section()?
+                        .map(|(off, len)| FieldPostings::raw(off, len)),
+                };
                 let rows = view
                     .blocks
                     .iter()
@@ -170,37 +269,28 @@ impl LogsStore {
                             .saturating_mul(std::mem::size_of::<Block>()),
                     )
                     .saturating_add(std::mem::size_of::<DiskLayout>());
+                let fields_size = directory
+                    .fields
+                    .keys()
+                    .map(|k| k.capacity() + 2 * std::mem::size_of::<(String, FieldPostings)>())
+                    .sum::<usize>();
+                let size = size.saturating_add(fields_size);
                 self.cache.reserve_construction(
                     charge,
-                    size.saturating_add(section.map_or(0, |(_, len)| len)),
+                    size.saturating_add(directory.ids.map_or(0, |(_, len, _)| len)),
                 )?;
-                // Own and charge the payload with the typed entry. A retained slice could
-                // otherwise pin an evicted range outside the configured cache capacity.
-                let index = section
-                    .map(|(off, len)| -> Result<_, String> {
-                        let off = off as u64;
-                        let bytes = match self
-                            .cache
-                            .pieces(&om.key, off, len as u64)
-                            .into_iter()
-                            .find(|(start, buf)| {
-                                *start <= off && start + buf.len() as u64 >= off + len as u64
-                            }) {
-                            Some((start, buf)) => {
-                                buf[(off - start) as usize..(off - start) as usize + len].to_vec()
-                            }
-                            None => self
-                                .engine
-                                .bucket()
-                                .get_range(&om.key, off, len as u64)
-                                .map_err(|e| e.to_string())?,
-                        };
-                        if bytes.len() != len || Index::admit(&bytes)?.rows() != rows {
-                            return Err("ranked index and object sizes disagree".into());
-                        }
-                        Ok(bytes)
-                    })
-                    .transpose()?;
+                let ids = if let Some((off, len, crc)) = directory.ids {
+                    if rows.checked_mul(32) != Some(len) {
+                        return Err("ranked id count does not match rows".into());
+                    }
+                    let ids = self.ranked_bytes(om, off, len)?;
+                    if !crate::text::ranked_index::FieldDirectory::valid_ids(&ids, crc) {
+                        return Err("corrupt ranked row IDs".into());
+                    }
+                    ids
+                } else {
+                    Vec::new()
+                };
                 let ts_ranges = view.timestamp_ranges()?;
                 let mut layout = Layout {
                     blocks: Vec::with_capacity(view.blocks.len()),
@@ -253,18 +343,28 @@ impl LogsStore {
                     })?;
                 }
                 let collisions = local_collisions(&layout);
-                let duplicates = local_duplicates(
-                    &layout,
-                    &collisions,
-                    self.read_ranked_rows(om, &layout, &collisions)?,
-                );
+                let duplicates = if ids.is_empty() {
+                    local_duplicates(
+                        &layout,
+                        &collisions,
+                        self.read_ranked_rows(om, &layout, &collisions)?,
+                    )
+                } else {
+                    let mut seen = HashSet::new();
+                    collisions
+                        .into_iter()
+                        .filter(|i| !seen.insert(&ids[i * 32..i * 32 + 32]))
+                        .collect()
+                };
                 let size = size
-                    + index.as_ref().map_or(0, Vec::capacity)
+                    + ids.capacity()
                     + duplicates.capacity() * (std::mem::size_of::<usize>() + 1);
                 Ok((
                     DiskLayout {
                         layout,
                         index,
+                        fields: directory.fields,
+                        ids,
                         duplicates,
                     },
                     size,
@@ -286,6 +386,7 @@ impl LogsStore {
         &self,
         query: &Query,
         entries: &[LogEntry],
+        field: Option<Bm25Field<'_>>,
         terms: &mut Vec<RowTerms>,
         retained: &mut crate::resources::Reservation,
     ) -> Result<(), String> {
@@ -297,7 +398,7 @@ impl LogsStore {
                 Some(charge) => charge,
                 None => self.ranked_reserve(query.row_heap_bound())?,
             };
-            let terms_for_row = analyze(query, entry);
+            let terms_for_row = analyze(query, entry, field);
             if terms_for_row.heap_bytes() == 0 {
                 spare = Some(charge);
             } else {
@@ -309,9 +410,32 @@ impl LogsStore {
         Ok(())
     }
 
-    fn disk_segment(&self, om: &ObjMeta, query: &Query) -> Result<Segment, String> {
+    fn disk_segment(
+        &self,
+        om: &ObjMeta,
+        query: &Query,
+        field: Option<Bm25Field<'_>>,
+    ) -> Result<Segment, String> {
         let disk = self.ranked_disk_layout(om)?;
-        let fallback_rows = if disk.index.is_none() {
+        let index = if let Some(postings) = disk.postings(field) {
+            let (off, len) = (postings.offset, postings.stored);
+            let key = format!("ranked-postings:{}:{off}:{len}:{}", om.size, om.key);
+            let admission = postings.read_budget();
+            let (bytes, _) = self
+                .cache
+                .load_typed_accounted(&key, admission as u64, |_| {
+                    let bytes = postings.unpack(self.ranked_bytes(om, off, len)?)?;
+                    if Index::admit(&bytes)?.rows() != disk.layout.times.len() {
+                        return Err("ranked index and object sizes disagree".into());
+                    }
+                    let size = bytes.capacity();
+                    Ok((bytes, size))
+                })?;
+            Some(bytes)
+        } else {
+            None
+        };
+        let fallback_rows = if index.is_none() {
             disk.layout.times.len()
         } else {
             0
@@ -325,7 +449,7 @@ impl LogsStore {
             for batch in blocks.chunks(16) {
                 let mut analyzed = Ok(());
                 self.read_blocks(om, &mut view, batch, None, None, &mut |_, entries, _| {
-                    analyzed = self.fallback_terms(query, &entries, &mut terms, &mut charge);
+                    analyzed = self.fallback_terms(query, &entries, field, &mut terms, &mut charge);
                     analyzed.is_ok()
                 })?;
                 analyzed?;
@@ -337,6 +461,7 @@ impl LogsStore {
         Ok(Segment {
             excluded: disk.duplicates.clone(),
             source: Source::Disk(om.clone(), disk),
+            index,
             terms,
             _terms_charge: charge,
         })
@@ -346,9 +471,58 @@ impl LogsStore {
         &self,
         tenant: &str,
         input: &str,
+        field: Option<Bm25Field<'_>>,
         filter: &RankedLogFilter<'_>,
         top_k: usize,
     ) -> Result<Vec<ScoredLogHit>, StoreError> {
+        self.run_bm25(
+            tenant,
+            input,
+            field,
+            filter,
+            top_k,
+            |segments, candidates| {
+                self.materialize_ranked_rows(segments, candidates, filter, top_k)
+            },
+        )
+    }
+
+    pub fn bm25_refs(
+        &self,
+        tenant: &str,
+        input: &str,
+        field: Option<Bm25Field<'_>>,
+        min_t: i64,
+        max_t: i64,
+        top_k: usize,
+    ) -> Result<Vec<RankedLogRef>, StoreError> {
+        let filter = RankedLogFilter {
+            time: (min_t, max_t),
+            matchers: &[],
+            attribute: None,
+        };
+        self.run_bm25(
+            tenant,
+            input,
+            field,
+            &filter,
+            top_k,
+            |segments, candidates| self.materialize_refs(tenant, segments, candidates, top_k),
+        )
+    }
+
+    fn run_bm25<T>(
+        &self,
+        tenant: &str,
+        input: &str,
+        field: Option<Bm25Field<'_>>,
+        filter: &RankedLogFilter<'_>,
+        top_k: usize,
+        finish: impl Fn(&[Segment], &[Candidate]) -> Result<Vec<T>, String>,
+    ) -> Result<Vec<T>, StoreError> {
+        if top_k == 0 || filter.time.0 > filter.time.1 {
+            return Ok(Vec::new());
+        }
         let query = Query::new(input);
         if query.is_empty() {
             return Ok(Vec::new());
@@ -400,7 +574,9 @@ impl LogsStore {
                     charge,
                 )
             };
-            let result = self.rank_snapshot(&objects, streams, &query, filter, top_k);
+            let result = self.rank_snapshot(
+                tenant, &objects, streams, &query, field, filter, top_k, &finish,
+            );
             // GC can remove an old object between planning and winner materialization.
             if let Err(e) = result {
                 if attempt == 0 && revision != self.engine.revision(tenant) {
@@ -417,16 +593,19 @@ impl LogsStore {
         unreachable!()
     }
 
-    fn rank_snapshot(
+    fn rank_snapshot<T>(
         &self,
+        tenant: &str,
         objects: &[ObjMeta],
         streams: Vec<StreamData>,
         query: &Query,
+        field: Option<Bm25Field<'_>>,
         filter: &RankedLogFilter<'_>,
         top_k: usize,
-    ) -> Result<Vec<ScoredLogHit>, String> {
+        finish: &impl Fn(&[Segment], &[Candidate]) -> Result<Vec<T>, String>,
+    ) -> Result<Vec<T>, String> {
         let mut segments = self.engine.config().fetch().each(objects, |om| {
-            self.disk_segment(om, query)
+            self.disk_segment(om, query, field)
                 .map_err(|e| format!("{}: {e}", om.key))
         })?;
         if !streams.is_empty() {
@@ -444,14 +623,7 @@ impl LogsStore {
             // Match the row a flush would return, including any JSON-derived replacement.
             let mut derived = BTreeMap::new();
             for entry in &mut entries {
-                if entry.fields.iter().any(|(k, v)| {
-                    k.is_empty() || v.is_empty() || matches!(k, WHOLE_FIELDS | MSG_FIELD)
-                }) {
-                    let mut stored = Vec::new();
-                    stored_fields(entry, &mut derived, &mut stored);
-                    let fields = logical_fields(&entry.line, stored.into_iter(), None);
-                    entry.fields = fields.into_iter().collect();
-                }
+                entry.normalize_source_fields(&mut derived);
             }
             let mut charge = self.ranked_reserve(
                 entries
@@ -459,7 +631,7 @@ impl LogsStore {
                     .saturating_mul(std::mem::size_of::<RowTerms>()),
             )?;
             let mut terms = Vec::with_capacity(entries.len());
-            self.fallback_terms(query, &entries, &mut terms, &mut charge)?;
+            self.fallback_terms(query, &entries, field, &mut terms, &mut charge)?;
             let collisions = local_collisions(&layout);
             let excluded = local_duplicates(
                 &layout,
@@ -468,16 +640,17 @@ impl LogsStore {
             );
             segments.push(Segment {
                 source: Source::Head(layout, entries),
+                index: None,
                 terms,
                 _terms_charge: charge,
                 excluded,
             });
         }
-        self.exclude_replays(&mut segments)?;
+        self.exclude_replays(tenant, &mut segments)?;
 
         let mut stats = query.stats();
         for segment in &segments {
-            if let Some(index) = segment.source.index()? {
+            if let Some(index) = segment.index()? {
                 if segment.excluded.is_empty() {
                     index.add_stats(query, &mut stats)?;
                 } else {
@@ -508,7 +681,7 @@ impl LogsStore {
                     .len()
                     .saturating_mul(std::mem::size_of::<f64>()),
             )?;
-            let scores = match segment.source.index()? {
+            let scores = match segment.index()? {
                 Some(index) => index.scores(query, &stats)?,
                 None => segment.terms.iter().map(|t| t.score(&stats)).collect(),
             };
@@ -560,8 +733,18 @@ impl LogsStore {
             Candidate::cut(&mut candidates, top_k);
         }
         candidates.sort_unstable_by(Candidate::compare);
+        finish(&segments, &candidates)
+    }
+
+    fn materialize_ranked_rows(
+        &self,
+        segments: &[Segment],
+        candidates: &[Candidate],
+        filter: &RankedLogFilter<'_>,
+        top_k: usize,
+    ) -> Result<Vec<ScoredLogHit>, String> {
         let mut hits = Vec::new();
-        let mut remaining = &candidates[..];
+        let mut remaining = candidates;
         let mut batch_size = top_k;
         while !remaining.is_empty() && hits.len() < top_k {
             let mut n = batch_size.min(remaining.len());
@@ -606,7 +789,106 @@ impl LogsStore {
         Ok(hits.into_iter().take(top_k).map(|(_, hit)| hit).collect())
     }
 
-    fn exclude_replays(&self, segments: &mut [Segment]) -> Result<(), String> {
+    fn materialize_refs(
+        &self,
+        tenant: &str,
+        segments: &[Segment],
+        candidates: &[Candidate],
+        top_k: usize,
+    ) -> Result<Vec<RankedLogRef>, String> {
+        let source = |c: Candidate| &segments[c.src].source;
+        let labels = |c: Candidate| source(c).layout().labels(c.row);
+        let compare_keys =
+            |a: &Candidate, b: &Candidate| a.compare(b).then_with(|| labels(*a).cmp(labels(*b)));
+        let mut ordered = std::borrow::Cow::Borrowed(candidates);
+        let _sort_charge;
+        if candidates.windows(2).any(|w| w[0].compare(&w[1]).is_eq()) {
+            _sort_charge = self.ranked_reserve(std::mem::size_of_val(candidates))?;
+            // Physical order within a tied stream lets the decoder batch consecutive requests.
+            ordered.to_mut().sort_unstable_by(|a, b| {
+                compare_keys(a, b).then_with(|| (a.src, a.row).cmp(&(b.src, b.row)))
+            });
+        }
+
+        let mut refs = Vec::with_capacity(top_k.min(candidates.len()));
+        let mut legacy = BTreeMap::<usize, Vec<(usize, usize)>>::new();
+        let make_ref = |c: Candidate, id| RankedLogRef {
+            id,
+            t: c.t,
+            score: c.score as f32,
+        };
+        for group in ordered.chunk_by(|a, b| compare_keys(a, b).is_eq()) {
+            let remaining = top_k - refs.len();
+            if remaining == 0 {
+                break;
+            }
+            if let [c] = group {
+                let id = match source(*c) {
+                    Source::Disk(_, disk) => disk.logical_id(c.row).copied(),
+                    Source::Head(_, rows) => Some(rows[c.row].digest(tenant, labels(*c))),
+                };
+                if id.is_none() {
+                    legacy.entry(c.src).or_default().push((c.row, refs.len()));
+                }
+                refs.push(make_ref(*c, id.unwrap_or_default()));
+                continue;
+            }
+
+            // Only an equal score, timestamp and label set requires reading text. Bound
+            // both the decoder batch and the number of transcripts retained at the cutoff.
+            let keep = remaining.min(group.len());
+            let _heap_charge =
+                self.ranked_reserve(keep.saturating_mul(std::mem::size_of::<TiedRow>()))?;
+            let mut winners = std::collections::BinaryHeap::<TiedRow>::with_capacity(keep);
+            for stream in group.chunk_by(|a, b| a.src == b.src) {
+                for chunk in stream.chunks(keep.min(16)) {
+                    let rows: Vec<_> = chunk.iter().map(|c| c.row).collect();
+                    for (entry, &c) in source(chunk[0]).read(self, &rows)?.into_iter().zip(chunk) {
+                        if winners.len() == keep {
+                            if TiedRow::compare(&entry, &winners.peek().unwrap().entry).is_ge() {
+                                continue;
+                            }
+                            winners.pop();
+                        }
+                        let bytes = entry
+                            .line
+                            .capacity()
+                            .saturating_add(entry.fields.heap_bytes());
+                        let charge = self.ranked_reserve(bytes)?;
+                        winners.push(TiedRow {
+                            entry,
+                            candidate: c,
+                            _charge: charge,
+                        });
+                    }
+                }
+            }
+            for winner in winners.into_sorted_vec() {
+                let c = winner.candidate;
+                let stored = match source(c) {
+                    Source::Disk(_, disk) => disk.logical_id(c.row).copied(),
+                    Source::Head(_, _) => None,
+                };
+                refs.push(make_ref(
+                    c,
+                    stored.unwrap_or_else(|| winner.entry.digest(tenant, labels(c))),
+                ));
+            }
+        }
+        for (src, mut group) in legacy {
+            group.sort_unstable();
+            let source = &segments[src].source;
+            for chunk in group.chunks(32) {
+                let rows: Vec<_> = chunk.iter().map(|&(row, _)| row).collect();
+                for (entry, &(row, i)) in source.read(self, &rows)?.into_iter().zip(chunk) {
+                    refs[i].id = entry.digest(tenant, source.layout().labels(row));
+                }
+            }
+        }
+        Ok(refs)
+    }
+
+    fn exclude_replays(&self, tenant: &str, segments: &mut [Segment]) -> Result<(), String> {
         if segments.len() < 2 {
             return Ok(());
         }
@@ -665,20 +947,29 @@ impl LogsStore {
             .filter(|(src, _)| overlap.contains(src))
         {
             let layout = segment.source.layout();
-            let rows: Vec<_> = layout
-                .blocks
-                .iter()
-                .enumerate()
-                .flat_map(|(b, block)| {
-                    (block.first..layout.end(b)).filter(|i| {
-                        !segment.excluded.contains(i)
-                            && keys.contains(&(&block.labels, layout.times[*i]))
-                    })
+            let collisions = layout.blocks.iter().enumerate().flat_map(|(b, block)| {
+                (block.first..layout.end(b)).filter(|i| {
+                    !segment.excluded.contains(i)
+                        && keys.contains(&(&block.labels, layout.times[*i]))
                 })
-                .collect();
-            for (row, entry) in rows.iter().zip(segment.source.read(self, &rows)?) {
-                if !seen.insert((layout.labels(*row), entry)) {
-                    excluded.push((src, *row));
+            });
+            let mut need_text = Vec::new();
+            for row in collisions {
+                let digest = match &segment.source {
+                    Source::Disk(_, disk) => disk.logical_id(row).copied(),
+                    Source::Head(_, entries) => {
+                        Some(entries[row].digest(tenant, layout.labels(row)))
+                    }
+                };
+                match digest {
+                    Some(id) if !seen.insert(id) => excluded.push((src, row)),
+                    Some(_) => (),
+                    None => need_text.push(row),
+                }
+            }
+            for (&row, entry) in need_text.iter().zip(segment.source.read(self, &need_text)?) {
+                if !seen.insert(entry.digest(tenant, layout.labels(row))) {
+                    excluded.push((src, row));
                 }
             }
         }
@@ -686,6 +977,36 @@ impl LogsStore {
             segments[src].excluded.insert(row);
         }
         Ok(())
+    }
+}
+
+struct TiedRow {
+    entry: LogEntry,
+    candidate: Candidate,
+    _charge: crate::resources::Reservation,
+}
+
+impl TiedRow {
+    fn compare(a: &LogEntry, b: &LogEntry) -> Ordering {
+        a.line
+            .cmp(&b.line)
+            .then_with(|| a.fields.iter().cmp(b.fields.iter()))
+    }
+}
+impl PartialEq for TiedRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for TiedRow {}
+impl PartialOrd for TiedRow {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for TiedRow {
+    fn cmp(&self, other: &Self) -> Ordering {
+        Self::compare(&self.entry, &other.entry)
     }
 }
 
@@ -807,6 +1128,174 @@ mod tests {
         let reopened = LogsStore::new(bucket, EngineConfig::default(), 8 << 20);
         enable(&reopened);
         assert_eq!(query(&reopened, None, 10), expected);
+    }
+
+    #[test]
+    fn field_rankings_preserve_independent_scores_and_source_ids() {
+        let bucket = MemBucket::new();
+        let store = LogsStore::new(bucket.clone(), EngineConfig::default(), 8 << 20);
+        let configure = |s: &LogsStore| {
+            s.set_log_index_mode(Some(log_object::LogIndexMode::Ranked));
+            s.set_ranked_fields(vec!["user".into(), "line".into()]);
+        };
+        configure(&store);
+        let make = |t, line: &str, user: Option<&str>| {
+            let mut e = row(t, line, "worker");
+            e.fields.insert("line", "named-only");
+            if let Some(text) = user {
+                e.fields.insert("user", text);
+            }
+            e
+        };
+        let entries = vec![
+            make(1, "rare line", Some("rare rare")),
+            make(2, "quiet line", Some("other")),
+            make(3, "rare but no user", None),
+            make(4, "busy", Some("third")),
+            make(5, "busy", Some("punctuation")),
+            make(6, "quiet", Some("!")),
+            make(3, "another rare line", None),
+        ];
+        let stream = |entries| StreamData {
+            labels: vec![("env".into(), "prod".into())],
+            entries,
+        };
+        let read = |s: &LogsStore, field, query| {
+            let hits = s
+                .bm25_field_search("t", query, field, 0, 10, &[], 20)
+                .unwrap();
+            let refs = s.bm25_refs("t", query, Some(field), 0, 10, 20).unwrap();
+            let result: Vec<_> = hits
+                .iter()
+                .map(|h| (h.entry.t, h.score.to_bits(), h.logical_id("t")))
+                .collect();
+            let lean: Vec<_> = refs
+                .iter()
+                .map(|h| (h.t, h.score.to_bits(), crate::digest::hex_encode(&h.id)))
+                .collect();
+            assert_eq!(lean, result);
+            result
+        };
+        let control = LogsStore::new(MemBucket::new(), EngineConfig::default(), 4 << 20);
+        configure(&control);
+        let projected = entries
+            .iter()
+            .filter_map(|e| {
+                e.fields.get("user").map(|v| LogEntry {
+                    t: e.t,
+                    line: v.to_owned(),
+                    fields: Fields::default(),
+                })
+            })
+            .collect();
+        control.append("t", &[stream(projected)]);
+        let reference = control.bm25_search("t", "rare", 0, 10, &[], 20).unwrap();
+        store.append("t", &[stream(entries.clone())]);
+        let user = Bm25Field::Field("user");
+        let aggregate = |s: &LogsStore| {
+            s.bm25_search("t", "rare", 0, 10, &[], 20)
+                .unwrap()
+                .into_iter()
+                .map(|h| (h.entry.t, h.score.to_bits(), h.logical_id("t")))
+                .collect::<Vec<_>>()
+        };
+        let aggregate_expected = aggregate(&store);
+        let expected = read(&store, user, "rare");
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0].1, reference[0].score.to_bits());
+        let lines = read(&store, Bm25Field::Line, "rare");
+        assert_eq!(lines.len(), 3);
+        assert!(lines.iter().any(|(_, _, id)| *id == expected[0].2));
+        assert_eq!(
+            read(&store, Bm25Field::Field("line"), "named").len(),
+            entries.len()
+        );
+        assert!(read(&store, Bm25Field::Line, "named").is_empty());
+        store.flush("t").unwrap();
+        // A raw object and a replay in the mutable head must contribute a row only once.
+        store.append("t", &[stream(vec![entries[0].clone()])]);
+        assert_eq!(read(&store, user, "rare"), expected);
+        store.flush("t").unwrap();
+        // Simulate an existing installation with just the aggregate postings.
+        store.set_ranked_fields(vec![]);
+        store.maintain("t", 25 * 3600 * 1_000_000_000).unwrap();
+        let objects = store.engine.list_objects("t").unwrap();
+        assert_eq!(objects.len(), 1);
+        let legacy = store.ranked_disk_layout(&objects[0]).unwrap();
+        assert!(legacy.index.is_some() && legacy.fields.is_empty());
+        assert_eq!(read(&store, user, "rare"), expected);
+        // A late write forces the compacted object to be replaced with the configured projections.
+        configure(&store);
+        store.append("t", &[stream(vec![entries[2].clone()])]);
+        store.flush("t").unwrap();
+        store.maintain("t", 26 * 3600 * 1_000_000_000).unwrap();
+        let objects = store.engine.list_objects("t").unwrap();
+        assert_eq!(objects.len(), 1);
+        let disk = store.ranked_disk_layout(&objects[0]).unwrap();
+        assert!(disk.postings(Some(user)).is_some());
+        assert_eq!(disk.ids.len(), disk.layout.times.len() * 32);
+        assert_eq!(aggregate(&store), aggregate_expected);
+        assert_eq!(read(&store, user, "rare"), expected);
+        assert_eq!(read(&store, Bm25Field::Line, "rare"), lines);
+        let reopened = LogsStore::new(bucket, EngineConfig::default(), 8 << 20);
+        configure(&reopened);
+        assert_eq!(aggregate(&reopened), aggregate_expected);
+        assert_eq!(read(&reopened, user, "rare"), expected);
+        assert_eq!(read(&reopened, Bm25Field::Line, "rare"), lines);
+        // Even a field absent from the allowlist can be ranked from its original values.
+        assert_eq!(
+            read(&reopened, Bm25Field::Field("worker"), "worker").len(),
+            entries.len()
+        );
+    }
+
+    #[test]
+    fn reference_cutoff_uses_labels_before_text_and_charges_only_retained_ties() {
+        let mut config = EngineConfig::default();
+        config.resources =
+            crate::resources::RuntimeResources::new(crate::resources::ResourceLimits {
+                request_memory_bytes: 12 << 10,
+                ..Default::default()
+            });
+        let store = LogsStore::new(MemBucket::new(), config, 4 << 20);
+        store.set_log_index_mode(Some(log_object::LogIndexMode::Ranked));
+        store.set_ranked_fields(vec!["worker".into()]);
+        let stream = |label: &str, entries| StreamData {
+            labels: vec![("group".into(), label.into())],
+            entries,
+        };
+        let long = "x".repeat(8 << 10);
+        let ties: Vec<_> = (0..12)
+            .rev()
+            .map(|i| row(1, &format!("{i:02}{long}"), "wanted"))
+            .collect();
+        let first = ties
+            .last()
+            .unwrap()
+            .digest("same", &vec![("group".into(), "b".into())]);
+        let tied = stream("b", ties);
+        store.append("same", std::slice::from_ref(&tied));
+        let large = row(1, &"y".repeat(24 << 10), "wanted");
+        let expected = large.digest("labels", &vec![("group".into(), "a".into())]);
+        store.append("labels", &[tied, stream("a", vec![large])]);
+        for tenant in ["same", "labels"] {
+            store.flush(tenant).unwrap();
+            store.maintain(tenant, 25 * 3600 * 1_000_000_000).unwrap();
+        }
+        let search = |tenant, k| {
+            store.bm25_refs(tenant, "wanted", Some(Bm25Field::Field("worker")), 0, 2, k)
+        };
+        // The singleton "a" sorts first and its ID is sufficient even though the row exceeds the request budget.
+        assert_eq!(search("labels", 1).unwrap()[0].id, expected);
+        assert_eq!(search("same", 1).unwrap()[0].id, first);
+        // Retaining two 8 KiB transcripts is over budget. A subsequent request can reuse the reservation.
+        assert!(
+            search("same", 2)
+                .unwrap_err()
+                .to_string()
+                .contains("resource exhausted")
+        );
+        assert_eq!(search("same", 1).unwrap()[0].id, first);
     }
 
     #[test]

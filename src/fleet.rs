@@ -488,6 +488,7 @@ fn hash(bytes: &[u8]) -> u64 {
 pub(crate) struct HeadFilter {
     pub metrics: Option<Vec<HeadSelection>>,
     pub logs: Option<crate::logs::LogQuery>,
+    pub source_refs: Option<crate::logs::SourceRefs>,
     pub traces: Vec<String>,
 }
 pub(crate) struct HeadSelection {
@@ -543,6 +544,10 @@ impl HeadFilter {
                 traces: crate::api_tempo::trace_candidates(id),
                 ..Default::default()
             };
+        }
+        if path == "/v1/logs/read" {
+            let refs = crate::server::log_reads::parse_refs(body).unwrap_or_default();
+            return Self { source_refs: Some(crate::logs::group_source_refs(refs)), ..Default::default() };
         }
         if path == "/v1/logs/query" {
             let mut pos = 0;
@@ -1052,7 +1057,7 @@ pub(crate) fn ingest_path(method: &str, path: &str) -> bool {
 }
 /// Only signals this request can read are fetched. Unsupported surfaces fail closed in fleet mode.
 pub(crate) fn query_mask(path: &str, body: &[u8]) -> Option<u8> {
-    if path.starts_with("/loki/api/") || path == "/v1/logs/query" {
+    if path.starts_with("/loki/api/") || matches!(path, "/v1/logs/query" | "/v1/logs/read") {
         return Some(2);
     }
     if path.starts_with("/api/v1/")

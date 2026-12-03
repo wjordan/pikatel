@@ -99,6 +99,46 @@ fn fleet_ranked_bm25_uses_rows_outside_the_time_filter_for_statistics() {
 }
 
 #[test]
+fn fleet_source_reads_filter_exact_ids_before_snapshot_admission() {
+    use serde_json::json;
+    let dir = Dir::new();
+    let bucket = MemBucket::new();
+    let d = db(bucket.clone(), &dir, "w");
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let members = [("w", format!("http://{}", socket.local_addr().unwrap()))];
+    let mut writer = Fleet::from_json(&config("w","writer",&members)).unwrap();
+    Arc::get_mut(&mut writer).unwrap().max_snapshot_bytes = 2048;
+    let mut rows = logs(1);
+    let mut selected = rows[0].entries[0].clone();
+    selected.line = r#"{"message":"needle"}"#.into();
+    selected.fields.insert("empty", "");
+    rows[0].entries[0].line = "large ".repeat(4096);
+    rows[0].entries.push(selected.clone());
+    rows[0].entries.push(selected);
+    d.append_logs("t", &rows).unwrap();
+    d.logs.set_log_index_mode(Some(log_object::LogIndexMode::Ranked));
+    let hits = d.logs.bm25_search("t","needle",i64::MIN,i64::MAX,&[],1).unwrap();
+    let id = hits[0].logical_id("t");
+    let body = json!({"refs":[{"id":id,"t":"1"},{"id":"f".repeat(64),"t":1},{"id":id,"t":1}]}).to_string();
+    let mask = query_mask("/v1/logs/read",body.as_bytes()).unwrap();
+    assert_eq!(mask,2);
+    let server = crate::server::HttpServer::new(d).with_fleet(writer).unwrap();
+    let worker = std::thread::spawn(move || server.serve_listener(socket,Some(1)).unwrap());
+    let f = Fleet::from_json(&config("g","gateway",&members)).unwrap();
+    let view = f.query_view(&db(bucket,&dir,"g"), &f.tenants[0], mask, false, "/v1/logs/read?",body.as_bytes()).unwrap();
+    assert_eq!(view.logs.query("t", &LogQuery::default()).unwrap()[0].entries.len(),1);
+    let response = crate::server::dispatch(&view,"POST","/v1/logs/read","","t","",body.as_bytes());
+    assert_eq!(response.status,200);
+    let result: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(result["entries"][0]["id"],id);
+    assert_eq!(result["entries"][0]["fields"],json!({}));
+    assert!(result["entries"][1].is_null());
+    assert_eq!(result["entries"][2],result["entries"][0]);
+    drop(f);
+    worker.join().unwrap();
+}
+
+#[test]
 fn strict_configuration_and_tenant_credentials() {
     let json = config("g", "gateway", &[("w", "http://127.0.0.1:1".into())]);
     let f = Fleet::from_json(&json).unwrap();

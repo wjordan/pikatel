@@ -16,6 +16,7 @@ use crate::text::{JsonVal, parse_json_val};
 use crate::db::UnifiedDb;
 use crate::traces::{SearchRequest, Span, SpanKind, StatusCode};
 mod namespaces;
+pub(crate) mod log_reads;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -354,6 +355,9 @@ fn handle_request(db: &Arc<UnifiedDb>, stream: &mut TcpStream, token: Option<&st
     let view;
     let db = if let (Some(fleet), Some(selected)) = (fleet, fleet_tenant.as_ref()) {
         if !ingest {
+            if path == "/v1/logs/read" && let Err(e) = log_reads::parse_refs(body) {
+                return close(write_json_response(stream, 400, &serde_json::json!({"error": e}).to_string()));
+            }
             let Some(mask) = crate::fleet::query_mask(path, body) else {
                 return close(write_json_response(stream, 403, "{\"error\":\"operation is not exposed by the tenant service\"}"));
             };
@@ -598,6 +602,16 @@ pub(crate) fn dispatch_stream(
         return match prepare_batch(method, body, crate::text::profile_store::now_ms()) {
             Ok(batch) => batch_response(db, tenant, batch),
             Err(resp) => resp,
+        };
+    }
+    if method == "POST" && path == "/v1/logs/read" {
+        fn fail(error: String) -> Resp {
+            Resp::json(crate::remote_write::exhausted_status(&error).unwrap_or(400), serde_json::json!({"error": error}).to_string())
+        }
+        let memory = crate::resources::QueryMemory::new(db.resources().requests().clone());
+        return match log_reads::read(&db.logs, tenant, body, &memory) {
+            Ok(body) => Resp { query_memory: Some(memory), ..Resp::json_body(body, fail) },
+            Err(e) => fail(e),
         };
     }
     if method == "POST" && path == "/v1/sql" {
@@ -1028,8 +1042,41 @@ fn route_request(
                 row.push('}');
                 row
             };
-            if let Some(bm25_q) = obj.get("bm25").and_then(|v| v.as_str()) {
-                let hits = db.logs.bm25_search(tenant, bm25_q, min_t, max_t, &[], limit)?;
+            let flag = |key: &str| -> Result<bool, String> {
+                obj.get(key).map(|v| v.as_bool().ok_or_else(|| format!("{key} must be a boolean")))
+                    .transpose().map(|v| v.unwrap_or(false))
+            };
+            let refs_only = flag("refs_only")?;
+            let line_only = flag("line_only")?;
+            let name = obj.get("field").map(|v| v.as_str().filter(|s| !s.is_empty())
+                .ok_or("field must be a nonempty string")).transpose()?;
+            let field = match (line_only, name) {
+                (true, None) => Some(crate::logs::Bm25Field::Line),
+                (false, Some(name)) => Some(crate::logs::Bm25Field::Field(name)),
+                (true, Some(_)) => return Err("choose either line_only or field".into()),
+                (false, None) => None,
+            };
+            let bm25 = obj.get("bm25").and_then(|v| v.as_str());
+            if refs_only || field.is_some() {
+                if bm25.is_none() { return Err("field selection and refs_only require a BM25 query".into()); }
+                if !db.logs.ranked_index_enabled() { return Err("field selection and refs_only require --log-term-index=ranked".into()); }
+            }
+            if let Some(bm25_q) = bm25 {
+                if refs_only {
+                    use std::fmt::Write;
+                    let refs = db.logs.bm25_refs(tenant, bm25_q, field, min_t, max_t, limit)?;
+                    let mut out = String::from(r#"{"hits":["#);
+                    for (i, r) in refs.iter().enumerate() {
+                        if i > 0 { out.push(','); }
+                        write!(out, r#"{{"id":"{}","t":"{}","score":{}}}"#, crate::digest::hex_encode(&r.id), r.t, r.score).unwrap();
+                    }
+                    out.push_str("]}");
+                    return Ok(out);
+                }
+                let hits = match field {
+                    Some(f) => db.logs.bm25_field_search(tenant, bm25_q, f, min_t, max_t, &[], limit)?,
+                    None => db.logs.bm25_search(tenant, bm25_q, min_t, max_t, &[], limit)?,
+                };
                 if db.logs.ranked_index_enabled() {
                     use crate::api_loki::{json_pairs, json_str};
                     use std::fmt::Write;
@@ -2165,6 +2212,93 @@ mod tests {
         assert_eq!(search("a"), fresh);
         post("a", "/v1/maintain", r#"{"now_ns":"1700172800000000000"}"#);
         assert_eq!(search("a"), fresh);
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ranked_field_references_preserve_order_and_identity_across_compaction() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("field-refs-{}", std::process::id()));
+        let db = UnifiedDb::new(MemBucket::new(), &dir, "w", 1 << 20).unwrap();
+        let post = |path, body: serde_json::Value| {
+            let body = body.to_string();
+            let resp = dispatch(&db, "POST", path, "", "acme", "", body.as_bytes());
+            assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+            serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()
+        };
+        let request = json!({"bm25":"sleep", "field":"prompt","refs_only":true});
+        assert_eq!(
+            dispatch(
+                &db,
+                "POST",
+                "/v1/logs/query",
+                "",
+                "acme",
+                "",
+                request.to_string().as_bytes()
+            )
+            .status,
+            400
+        );
+        db.logs
+            .set_log_index_mode(Some(log_object::LogIndexMode::Ranked));
+        db.logs.set_ranked_fields(vec!["prompt".to_string()]);
+        post(
+            "/v1/logs/ingest",
+            json!({"labels":{"agent":"test"},"entries":[
+                {"t":1700000000,"line":"zeta","fields":{"prompt":"sleep"}},
+                {"t":1700000000,"line":"beta","fields":{"prompt":"sleep"}},
+                {"t":1700000001,"line":"sleep"}
+            ]}),
+        );
+        let check = || {
+            let refs = post("/v1/logs/query", request.clone())["hits"]
+                .as_array()
+                .unwrap()
+                .clone();
+            assert_eq!(refs.len(), 2);
+            let rows = post("/v1/logs/query", json!({"bm25":"sleep","field":"prompt"}));
+            assert_eq!(rows["hits"][0]["line"], "beta");
+            for (r, h) in refs.iter().zip(rows["hits"].as_array().unwrap()) {
+                assert_eq!(
+                    r,
+                    &json!({"id":h["id"],"score":h["score"],"t":h["t"].to_string()})
+                );
+            }
+            let line = post(
+                "/v1/logs/query",
+                json!({"bm25":"sleep","line_only":true,"refs_only":true}),
+            );
+            assert_eq!(line["hits"].as_array().unwrap().len(), 1);
+            assert_ne!(line["hits"][0]["id"], refs[0]["id"]);
+            refs
+        };
+        let expect = check();
+        db.flush_logs("acme").unwrap();
+        assert_eq!(expect, check());
+        post("/v1/maintain", json!({"now_ns":"1700172800000000000"}));
+        assert_eq!(expect, check());
+        for bad in [
+            json!({"bm25":"x","line_only":true,"field":"x"}),
+            json!({"field":"x"}),
+            json!({"bm25":"x","refs_only":1}),
+            json!({"bm25":"x","field":""}),
+        ] {
+            assert_eq!(
+                dispatch(
+                    &db,
+                    "POST",
+                    "/v1/logs/query",
+                    "",
+                    "acme",
+                    "",
+                    bad.to_string().as_bytes()
+                )
+                .status,
+                400
+            );
+        }
         drop(db);
         fs::remove_dir_all(dir).unwrap();
     }

@@ -68,7 +68,7 @@ fn ranked_objects_keep_postings_lazy_and_split_only_the_text() {
     }
     let budget = resource_budget::Budget::new(8 << 20);
     let indexes = ObjectIndexes { terms: None, ranked: Some(RankedRows {
-        budget: &budget, add: |builder, rows, i| builder.push_parts([rows.msg(i)]),
+        budget: &budget, tenant: "t", fields: &[], add: |builder, _, _, rows, i| builder.push_projected(rows.msg(i), &Default::default(), || unreachable!()),
     }) };
     let mut data = encode_spooled_object_with_indexes(rows, Vec::new(), "", true, indexes,
         RowOrder::Time, &FieldHints::default(), 1, &LineOpts::default()).unwrap().0;

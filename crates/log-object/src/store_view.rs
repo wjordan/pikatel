@@ -428,6 +428,12 @@ impl NativeView {
         ranked_range(&self.buf[..end], &sections)
     }
 
+    pub fn ranked_fields(&self) -> Result<crate::ranked_index::FieldDirectory, String> {
+        let end = self.buf.len() - FOOTER_LEN;
+        let sections = parse_section_directory(&self.buf[..end], self.buf.len())?;
+        field_directory(&self.buf[..end], &sections)
+    }
+
     /// Per block of `within`: whether it may hold every needle, using indexes and compressed
     /// matches. Other blocks are not searched and come back false. With `word` a needle counts
     /// only where no word byte adjoins it, as a JSON value lies in its line.
@@ -1447,14 +1453,44 @@ fn ranked_range(body: &[u8], sections: &[super::format::Section]) -> Result<Opti
     Ok(Some((off, len)))
 }
 
+fn field_directory(
+    body: &[u8], sections: &[super::format::Section],
+) -> Result<crate::ranked_index::FieldDirectory, String> {
+    let mut matches = sections.iter().filter(|s| s.kind == crate::format::SEC_RANKED_FIELDS);
+    let Some(s) = matches.next() else { return Ok(Default::default()); };
+    if matches.next().is_some() { return Err("duplicate ranked field directory".into()); }
+    if s.version != 1 { return Ok(Default::default()); }
+    let dir = body.get(s.off..s.off + s.len).ok_or("invalid ranked field directory")?;
+    let prefix = dir.get(..8).ok_or("missing ranked field base offset")?;
+    let start = usize::try_from(u64::from_le_bytes(prefix.try_into().unwrap())).map_err(|_| "ranked range overflow")?;
+    if start >= s.off || sections.iter().any(|p| p.off <= start && start < p.off + p.len) {
+        return Err("invalid ranked field offset".into());
+    }
+    let bound = sections.iter().filter(|p| p.len > 0 && p.off >= start)
+        .map(|p| p.off).min().ok_or("invalid ranked field range")?;
+    crate::ranked_index::FieldDirectory::decode(dir, start, bound)
+}
+
 pub fn inspect(data: &[u8]) -> Result<Inspection, String> {
     let mut zdec = BlockDecoder::new();
     let obj = TslogObject::open(data, &mut zdec)?;
     let end = data.len() - FOOTER_LEN;
     let secs = parse_section_directory(&data[..end], data.len())?;
     let mut out = Inspection { blocks: obj.entries.len(), ..Default::default() };
-    if let Some((_, len)) = ranked_range(&data[..end], &secs)? {
+    let aggregate = ranked_range(&data[..end], &secs)?;
+    if let Some((_, len)) = aggregate {
         out.sections.push(("ranked postings", len));
+    }
+    let directory = field_directory(&data[..end], &secs)?;
+    if let Some(postings) = directory.aggregate {
+        out.sections.push(("ranked postings", postings.stored));
+    }
+    if let Some((_, len, _)) = directory.ids {
+        out.sections.push(("ranked row IDs", len));
+        for (name, postings) in directory.fields {
+            let section = if name.is_empty() { "ranked line postings" } else { "ranked field postings" };
+            out.sections.push((section, postings.stored));
+        }
     }
     for s in &secs {
         let name = match s.kind {
@@ -1467,6 +1503,7 @@ pub fn inspect(data: &[u8]) -> Result<Inspection, String> {
             SEC_NUMRANGE => "numranges",
             term_index::SECTION => "terms",
             super::format::SEC_RANKED => "ranked index descriptor",
+            super::format::SEC_RANKED_FIELDS => "ranked field directory",
             super::ident_index::SECTION => "identifiers",
             super::SEC_ZLINES => "line data",
             super::SEC_ZINDEX => "line index",

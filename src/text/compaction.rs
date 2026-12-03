@@ -40,6 +40,7 @@ pub struct CompactOpts {
     pub term_index: Option<u32>,
     /// Embed message BM25 postings, including the logical row's field values.
     pub ranked_index: bool,
+    pub ranked_fields: Vec<String>,
     pub row_order: RowOrder,
     pub hints: FieldHints,
     /// Where the row spool's (unlinked) temp file goes; keep it off tmpfs for large inputs.
@@ -60,6 +61,7 @@ impl Default for CompactOpts {
             no_text: true,
             term_index: None,
             ranked_index: false,
+            ranked_fields: Vec::new(),
             row_order: RowOrder::Time,
             hints: FieldHints::default(),
             spool_dir: std::env::temp_dir(),
@@ -189,7 +191,7 @@ pub(crate) fn compact_inputs(
         .map_err(|e| super::spool::io_msg(&format!("{tmp:?}"), e))?;
     let indexes = ObjectIndexes {
         terms: opts.term_index.map(|k| (opts.spool_dir.as_path(), Some(opts.resources.scratch().disk.clone()), Some(budget.clone()), k)),
-        ranked: opts.ranked_index.then_some(RankedRows { budget, add: crate::logs::index_ranked_log_row }),
+        ranked: opts.ranked_index.then_some(RankedRows { budget, tenant, fields: &opts.ranked_fields, add: crate::logs::index_ranked_log_row }),
     };
     let encoded = encode_spooled_object_with_indexes(
         rows_out,
