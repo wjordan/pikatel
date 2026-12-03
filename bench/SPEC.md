@@ -282,6 +282,16 @@ one source title. The run checks the top 20, reports mean reciprocal rank, and m
 one cold query and 24 different warm queries per mode. This measures known-title
 retrieval. Paraphrase relevance and vector-namespace ANN recall need separate ground truth.
 
+## Agent memory replay
+
+The [external session retrieval benchmark](agent_memory/README.md#compare-session-retrieval-against-a-published-system)
+uses a published memory system's loader, scorer, and per-question reference results.
+Run `python3 bench/agent_memory/external.py --pikatel target/release/pikatel --out /tmp/memory-external`.
+
+The [manual agent-memory workload](agent_memory/README.md) measures scoped appends, ranked
+discovery, verbatim context reads and object-store traffic on conversation and tool histories.
+Run it separately with `python3 bench/agent_memory run --out /tmp/memory-run --object-io`.
+
 ## Other seeds
 
 `--seed N` (default 1) picks the query parameters. A seed other than 1 also takes each
