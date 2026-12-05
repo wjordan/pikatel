@@ -354,10 +354,20 @@ impl DiskCache {
             }
         }
         let mut found: Vec<(BlockId, u64, bool, SystemTime)> = Vec::new();
-        for i in 0u8..=255 {
-            let sub = self.dir.join("blocks").join(format!("{i:02x}"));
-            fs::create_dir_all(&sub).map_err(|e| StoreError::Io(e.to_string()))?;
-            for entry in fs::read_dir(&sub).map_err(|e| StoreError::Io(e.to_string()))? {
+        // Shard directories are made by the first block stored in them; a new cache has none.
+        let shards = match fs::read_dir(self.dir.join("blocks")) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(StoreError::Io(e.to_string())),
+        };
+        for shard in shards {
+            let Ok(shard) = shard else { continue };
+            let sub = shard.path();
+            let name = shard.file_name();
+            let Some(i) = name.to_str().and_then(|n| u8::from_str_radix(n, 16).ok().filter(|i| format!("{i:02x}") == n))
+            else { continue };
+            let entries = fs::read_dir(&sub).map_err(|e| StoreError::Io(e.to_string()))?;
+            for entry in entries {
                 let Ok(e) = entry else { continue };
                 let path = e.path();
                 let name = e.file_name();
@@ -435,7 +445,11 @@ impl DiskCache {
             return Ok(());
         }
         let dst = self.block_path(id, last);
-        if let Err(e) = fs::rename(&tmp, &dst) {
+        let renamed = fs::rename(&tmp, &dst).or_else(|e| match dst.parent() {
+            Some(shard) if e.kind() == io::ErrorKind::NotFound => fs::create_dir_all(shard).and_then(|()| fs::rename(&tmp, &dst)),
+            _ => Err(e),
+        });
+        if let Err(e) = renamed {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
