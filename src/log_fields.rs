@@ -154,12 +154,20 @@ impl From<std::collections::BTreeMap<String, String>> for Fields {
     }
 }
 
+/// The key's first 8 bytes, zero-padded, big-endian: ordered as the keys are, ties aside.
+fn prefix(key: &str) -> u64 {
+    let mut p = [0u8; 8];
+    let n = key.len().min(8);
+    p[..n].copy_from_slice(&key.as_bytes()[..n]);
+    u64::from_be_bytes(p)
+}
+
 /// Collects pairs in any order into `Fields` with one final allocation.
 #[derive(Default)]
 pub struct FieldsBuilder {
     buf: String,
-    /// Key start, key end (value start), value end in `buf`.
-    spans: Vec<(u32, u32, u32)>,
+    /// Key prefix, key start, key end (value start), value end in `buf`.
+    spans: Vec<(u64, u32, u32, u32)>,
 }
 
 impl FieldsBuilder {
@@ -173,7 +181,7 @@ impl FieldsBuilder {
         let b = self.buf.len();
         self.buf.push_str(value);
         assert!(self.buf.len() <= u32::MAX as usize, "log row fields exceed 4 GiB");
-        self.spans.push((a as u32, b as u32, self.buf.len() as u32));
+        self.spans.push((prefix(key), a as u32, b as u32, self.buf.len() as u32));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -181,7 +189,7 @@ impl FieldsBuilder {
     }
 
     pub fn contains_key(&self, key: &str) -> bool {
-        self.spans.iter().any(|&(a, b, _)| &self.buf[a as usize..b as usize] == key)
+        self.spans.iter().any(|&(_, a, b, _)| &self.buf[a as usize..b as usize] == key)
     }
 
     /// The fields, a repeated key keeping its last value; true when a key repeated.
@@ -190,22 +198,23 @@ impl FieldsBuilder {
         if spans.is_empty() {
             return (Fields::default(), false);
         }
-        let key = |&(a, b, _): &(u32, u32, u32)| &buf[a as usize..b as usize];
-        // Stable, so equal keys stay in push order and the swap below keeps the last.
-        spans.sort_by(|x, y| key(x).cmp(key(y)));
+        let key = |&(_, a, b, _): &(u64, u32, u32, u32)| &buf[a as usize..b as usize];
+        // Stable, so equal keys stay in push order and the swap below keeps the last. Most
+        // keys differ in their prefixes, which spares the string comparisons.
+        spans.sort_by(|x, y| x.0.cmp(&y.0).then_with(|| key(x).cmp(key(y))));
         let n = spans.len();
-        spans.dedup_by(|later, kept| key(later) == key(kept) && { std::mem::swap(later, kept); true });
-        let bytes: usize = spans.iter().map(|&(a, _, c)| (c - a) as usize).sum();
+        spans.dedup_by(|later, kept| later.0 == kept.0 && key(later) == key(kept) && { std::mem::swap(later, kept); true });
+        let bytes: usize = spans.iter().map(|&(_, a, _, c)| (c - a) as usize).sum();
         let mut out = Vec::with_capacity(4 + 8 * spans.len() + bytes);
         out.extend_from_slice(&(spans.len() as u32).to_le_bytes());
         let mut end = 0;
-        for &(a, b, c) in &spans {
+        for &(_, a, b, c) in &spans {
             end += b - a;
             out.extend_from_slice(&end.to_le_bytes());
             end += c - b;
             out.extend_from_slice(&end.to_le_bytes());
         }
-        for &(a, _, c) in &spans {
+        for &(_, a, _, c) in &spans {
             out.extend_from_slice(&buf.as_bytes()[a as usize..c as usize]);
         }
         (Fields(out.into_boxed_slice()), spans.len() != n)
@@ -242,5 +251,9 @@ mod tests {
         assert_eq!(Fields::from([("x", "")]).remove("x").as_deref(), Some(""));
         assert_eq!(f.text_bytes(), "empty keya5abxc4ä".len());
         assert_eq!(f.heap_bytes(), 4 + 8 * 5 + f.text_bytes());
+        // Keys that tie on, or end inside, their 8-byte prefixes.
+        let long = [("abcdefghij", "1"), ("abcdefgh", "2"), ("abcdefgh\0", "3"), ("ab\0", "4"), ("ab", "5"), ("abcdefghi", "6"), ("abcdefgh", "7")];
+        let want: BTreeMap<&str, &str> = long.into_iter().collect();
+        assert!(Fields::from(long).iter().eq(want.iter().map(|(k, v)| (*k, *v))));
     }
 }
