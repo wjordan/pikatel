@@ -1,20 +1,16 @@
 //! Store discovery, compaction and publication around the byte encoder.
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use super::ingest_raw::{
-    collect_gz_files,
-    extract_gh_event, install_tslog_object,
-    stream_gzip_lines,
-    write_manifest_v3,
+    install_tslog_object,
     ObjectPlacement, WrittenObjMeta,
 };
-use super::rows::{discover_manifests, read_manifest, tenant_prefix, Target, TimeUnit};
+use super::rows::{tenant_prefix, Target, TimeUnit};
 use super::spool::{RowSpool, Spool};
 use log_object::lines::LineOpts;
 use super::{
-    cpu_time_sec, decode_block_rows, peak_rss_bytes,
+    decode_block_rows,
     TslogObject, BlockDecoder, xxh64,
 };
 
@@ -266,186 +262,4 @@ fn write_codec_profile(dst: &Target, prefix: &str, profile: &[u8], hash: &str) -
         super::profile_store::now_ms()
     );
     dst.put(&current_key, current.as_bytes())
-}
-
-/// The one tenant prefix and timestamp unit of a store directory, and every object its manifests list.
-fn store_inputs(store_dir: &Path) -> Result<(String, TimeUnit, Vec<String>), String> {
-    let src = Target::Dir(store_dir);
-    let mut found: Option<(String, TimeUnit)> = None;
-    let mut keys = Vec::new();
-    for (prefix, owner) in discover_manifests(store_dir)? {
-        let (objs, unit) = read_manifest(&src, &prefix, &owner)?;
-        match &found {
-            Some((p, u)) if *p != prefix || *u != unit => {
-                return Err(format!("{store_dir:?} mixes {p} and {prefix}, or time units"));
-            }
-            _ => found = Some((prefix, unit)),
-        }
-        keys.extend(objs.into_iter().map(|o| o.key));
-    }
-    let (prefix, unit) = found.ok_or_else(|| format!("no manifests found in {store_dir:?}"))?;
-    if keys.is_empty() {
-        return Err(format!("no objects found in {:?}", store_dir));
-    }
-    Ok((prefix, unit, keys))
-}
-
-/// `{root}/{tenant}` split at the first `/`.
-fn split_prefix(prefix: &str) -> (&str, &str) {
-    prefix.split_once('/').unwrap_or(("", prefix))
-}
-
-/// CLI compaction: every object in `raw_store_dir` into one `1d` object in a fresh `out_store_dir`.
-pub fn compact_store_dir(
-    raw_store_dir: &Path,
-    out_store_dir: &Path,
-    codec_profile_path: Option<&Path>,
-    no_text: bool,
-    term_index: Option<u32>,
-    row_order: RowOrder,
-    zstd_level: i32,
-    limits: crate::resources::ResourceLimits,
-) -> Result<(usize, usize, f64, f64), String> {
-    compact_store_dir_with_index(raw_store_dir, out_store_dir, codec_profile_path, no_text,
-        term_index.map(log_object::LogIndexMode::Words), row_order, zstd_level, limits)
-}
-
-pub fn compact_store_dir_with_index(
-    raw_store_dir: &Path,
-    out_store_dir: &Path,
-    codec_profile_path: Option<&Path>,
-    no_text: bool,
-    index: Option<log_object::LogIndexMode>,
-    row_order: RowOrder,
-    zstd_level: i32,
-    limits: crate::resources::ResourceLimits,
-) -> Result<(usize, usize, f64, f64), String> {
-    let t0 = Instant::now();
-    let cpu0 = cpu_time_sec();
-
-    let profile = codec_profile_path.map(load_codec_profile).transpose()?;
-    let (prefix, unit, inputs) = store_inputs(raw_store_dir)?;
-    if out_store_dir.exists() {
-        fs::remove_dir_all(out_store_dir).map_err(|e| e.to_string())?;
-    }
-    fs::create_dir_all(out_store_dir).map_err(|e| e.to_string())?;
-
-    let (root, tenant) = split_prefix(&prefix);
-    let opts = CompactOpts {
-        root: root.to_string(),
-        unit,
-        zstd_level,
-        no_text,
-        term_index: match index { Some(log_object::LogIndexMode::Words(k)) => Some(k), _ => None },
-        ranked_index: index == Some(log_object::LogIndexMode::Ranked),
-        row_order,
-        spool_dir: out_store_dir.to_path_buf(),
-        resources: crate::resources::RuntimeResources::new(limits),
-        ..CompactOpts::default()
-    };
-    let dst = Target::Dir(out_store_dir);
-    let rep = compact(
-        tenant,
-        &Target::Dir(raw_store_dir),
-        &inputs,
-        profile.as_ref().map(|p| p.0.as_slice()),
-        &dst,
-        &opts,
-    )?;
-    write_manifest_v3(&dst, &prefix, &opts.owner, std::slice::from_ref(&rep.meta), unit)?;
-    let obj_len = rep.meta.size as usize;
-
-    let wall_s = t0.elapsed().as_secs_f64();
-    let cpu_s = cpu_time_sec() - cpu0;
-    println!(
-        "compact: {} input objects ({} events) -> 1 compacted object ({:.2} MB, {} B) | wall {:.3}s cpu {:.3}s | peak RSS {:.1} MiB",
-        inputs.len(),
-        rep.rows,
-        obj_len as f64 / 1e6,
-        obj_len,
-        wall_s,
-        cpu_s,
-        peak_rss_bytes() as f64 / (1024.0 * 1024.0)
-    );
-    Ok((rep.rows, obj_len, wall_s, cpu_s))
-}
-
-/// GH Archive `*.json.gz` straight to one compacted object, without stage-1 objects.
-pub fn ingest_compacted_dir(
-    input_dir: &Path,
-    tenant: &str,
-    out_store_dir: &Path,
-    codec_profile_path: &Path,
-    no_text: bool,
-    zstd_level: i32,
-) -> Result<(usize, usize, usize, f64, f64), String> {
-    let t0 = Instant::now();
-    let cpu0 = cpu_time_sec();
-
-    let (profile, profile_hash) = load_codec_profile(codec_profile_path)?;
-    let gz_files = collect_gz_files(input_dir)?;
-
-    let mut rows = RowSpool::new(Spool::memory());
-    let mut total_events = 0usize;
-    let mut total_raw_bytes = 0usize;
-
-    for gz_path in &gz_files {
-        stream_gzip_lines(gz_path, |line| {
-            let ev = extract_gh_event(line)
-                .ok_or_else(|| format!("failed to parse GH event in {}", gz_path.display()))?;
-            let type_str = std::str::from_utf8(ev.event_type).map_err(|e| e.to_string())?;
-            let fields: [(&str, &[u8]); 3] = [("actor", ev.actor), ("repo", ev.repo), ("org", ev.org)];
-            let n = if ev.org.is_empty() { 2 } else { 3 };
-            rows.push(&[("type", type_str)], ev.ts_ms, line, &fields[..n])?;
-            total_events += 1;
-            total_raw_bytes += line.len();
-            Ok(())
-        })?;
-    }
-
-    let (obj_bytes, idx_len, min_t, max_t, summary_bloom, routing_summary) = encode_object(
-        rows, &LineOpts { profile: Some(profile.clone()), ..LineOpts::default() }, &profile_hash, no_text, RowOrder::Time, zstd_level,
-    )?;
-
-    if out_store_dir.exists() {
-        fs::remove_dir_all(out_store_dir).map_err(|e| e.to_string())?;
-    }
-    let dst = Target::Dir(out_store_dir);
-    let prefix = tenant_prefix("logs", tenant);
-    write_codec_profile(&dst, &prefix, &profile, &profile_hash)?;
-    let at = ObjectPlacement { prefix: &prefix, level: "1d", owner: "w0", unit: TimeUnit::Millis, id: xxh64(&obj_bytes) };
-    let meta = install_tslog_object(
-        &at,
-        min_t,
-        max_t,
-        |key| dst.put(key, &obj_bytes).map(|_| obj_bytes.len() as u64),
-        idx_len,
-        summary_bloom,
-        routing_summary,
-        &profile_hash,
-    )?;
-    write_manifest_v3(&dst, &prefix, "w0", &[meta], TimeUnit::Millis)?;
-
-    let wall_s = t0.elapsed().as_secs_f64();
-    let cpu_s = cpu_time_sec() - cpu0;
-    println!(
-        "ingest-planned: {} events ({:.2} GB raw) -> 1 compacted object ({:.2} MB, {} B) | wall {:.3}s cpu {:.3}s ({:.1} MB/s) | peak RSS {:.1} MiB",
-        total_events,
-        total_raw_bytes as f64 / 1e9,
-        obj_bytes.len() as f64 / 1e6,
-        obj_bytes.len(),
-        wall_s,
-        cpu_s,
-        (total_raw_bytes as f64 / 1e6) / wall_s,
-        peak_rss_bytes() as f64 / (1024.0 * 1024.0)
-    );
-    Ok((total_events, total_raw_bytes, obj_bytes.len(), wall_s, cpu_s))
-}
-
-/// Validate profile bytes before encoding; storage names always use their content hash.
-pub fn load_codec_profile(path: &Path) -> Result<(Vec<u8>, String), String> {
-    let bytes = fs::read(path).map_err(|e| format!("{path:?}: {e}"))?;
-    zform::Profile::from_bytes(&bytes, &zform::DecodeBudget::default()).map_err(|e| e.to_string())?;
-    let hash = crate::digest::sha256_hex(&bytes);
-    Ok((bytes, hash))
 }

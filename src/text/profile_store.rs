@@ -710,59 +710,6 @@ pub fn run_profile_action(
     }
 }
 
-pub fn try_run_cli(args: &[String]) -> Option<Result<(), String>> {
-    (args.get(1).map(String::as_str) == Some("profile")).then(|| run_profile(&args[2..]))
-}
-
-fn open_store(loc: &str) -> Result<std::sync::Arc<dyn ObjectStore>, String> {
-    use crate::storage::{FsBucket, S3Bucket, S3Config};
-    let Some(bucket) = loc.strip_prefix("s3://") else {
-        return Ok(FsBucket::open(loc).map_err(|e| e.to_string())?);
-    };
-    let env = |ks: &[&str], def: &str| {
-        ks.iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())).unwrap_or_else(|| def.to_string())
-    };
-    Ok(S3Bucket::new(S3Config {
-        endpoint: env(&["PIKA_S3_ENDPOINT", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"], "http://localhost:9000"),
-        region: env(&["PIKA_S3_REGION", "AWS_REGION"], "us-east-1"),
-        bucket: bucket.trim_end_matches('/').to_string(),
-        access_key: env(&["PIKA_S3_ACCESS_KEY", "AWS_ACCESS_KEY_ID"], "minioadmin"),
-        secret_key: env(&["PIKA_S3_SECRET_KEY", "AWS_SECRET_ACCESS_KEY"], "minioadmin"),
-    })
-    .map_err(|e| e.to_string())?)
-}
-
-fn run_profile(args: &[String]) -> Result<(), String> {
-    let usage = "usage: pikatel profile <dir|s3://bucket> <tenant> {show|train|set <hash>} [--root=logs] [--sample-bytes=N] [--max-rows=N]";
-    let (mut root, mut sample_bytes, mut max_rows) = ("logs".to_string(), TrainPolicy::default().sample_bytes, TRAIN_MAX_ROWS);
-    let mut pos = Vec::new();
-    for a in args {
-        if let Some(v) = a.strip_prefix("--root=") {
-            root = v.to_string();
-        } else if let Some(v) = a.strip_prefix("--sample-bytes=") {
-            sample_bytes = crate::resources::parse_byte_size(v).map_err(|_| usage.to_string())?;
-        } else if let Some(v) = a.strip_prefix("--max-rows=") {
-            max_rows = v.parse().map_err(|_| usage.to_string())?;
-        } else if a.starts_with("--") {
-            return Err(format!("unknown flag {a}\n{usage}"));
-        } else {
-            pos.push(a.as_str());
-        }
-    }
-    let (loc, tenant, cmd) = match pos[..] {
-        [l, t, c, ..] => (l, t, c),
-        _ => return Err(usage.into()),
-    };
-    let store = open_store(loc)?;
-    let action = match (cmd, &pos[3..]) {
-        ("show", []) => ProfileAction::Show,
-        ("train", []) => ProfileAction::Train { sample_bytes, max_rows },
-        ("set", [hash]) => ProfileAction::Set { hash: (*hash).to_string() },
-        _ => return Err(usage.into()),
-    };
-    run_profile_action(&*store, &root, tenant, action)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1023,13 +970,8 @@ mod tests {
         let cur = train_and_publish(&ps, "t1", &live, None, 64 << 20, TRAIN_MAX_ROWS, 1000).unwrap().unwrap();
         assert_eq!((cur.edition, cur.objects, cur.rows), (1, live.len() as u64, 300));
         let (_, profile) = ps.load_current("t1").unwrap().unwrap();
-        // The file reader the compaction CLI uses takes it as is.
         let dir = std::env::temp_dir().join(format!("profile-store-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(&cur.hash);
-        std::fs::write(&path, &profile).unwrap();
-        let (raw, hash) = super::super::compaction::load_codec_profile(&path).unwrap();
-        assert_eq!((&raw, &hash), (&profile, &cur.hash));
 
         // Retraining on the same data on top of it is stable: nothing new to publish.
         let keys: Vec<String> = live.iter().map(|o| o.key.clone()).collect();

@@ -4,7 +4,7 @@
 
 pub use crate::text::{
     BYOV_TAIL_COMPACT_THRESHOLD, ByovNamespaceStore, ByovRecordInput, CmpOp, Model2VecWeights,
-    QuantizedVecEntry, SafetensorDtype, VectorFilter, TombstoneIndex, init_model2vec_bundle,
+    QuantizedVecEntry, SafetensorDtype, VectorFilter, TombstoneIndex,
 };
 use crate::storage::ObjectStore;
 

@@ -25,7 +25,7 @@ Compression belongs to zform.
 | `crates/resource-budget` | hierarchical reservations, tracked buffers, spill files, bounded cache and concurrent miss coordination | default database limits, CLI flags, per-query policy |
 | `crates/telemetry-digest` | streaming SHA-256, HMAC-SHA256 and hexadecimal encoding | object-store clients and signing policy |
 | `src/resources.rs`, `resource_runtime.rs` | database budget tree and query lifetime accounting | generic allocation and cache implementation |
-| `src/text` | ingestion adapters, tenant profiles, compaction, offline search and vector namespaces | codec implementation |
+| `src/text` | ingestion adapters, tenant profiles, compaction and vector namespaces | codec implementation |
 | `src/metrics/encoder.rs`, `index.rs` | TSM2 object assembly, histogram families, shared clocks, descriptors and postings | scalar payload codec implementation |
 | `src/storage.rs` | bucket adapters, [object lifecycle](storage.md), manifests, maintenance and WAL | text training or metric payload selection |
 
@@ -45,8 +45,7 @@ Database object consumers use `log-object` interfaces:
 `store_view::NativeView`, object encoders, indexes, and selective decoding.
 Its zform adapter embeds message data and index regions and translates missing byte
 ranges into the host's cache and batched fetch protocol. All compaction writes zform
-messages. Offline ranked search uses a codec-independent vocabulary
-index with row postings, block upper bounds and IVF vector probing.
+messages.
 
 Logs and traces share bounded WAL row batches; recovery does not use database object decoders.
 
@@ -59,18 +58,7 @@ evidence using a default of 32 tried rows and a residual share above 5%.
 Engine adapters supply storage and policy. `src/text/rows.rs` owns store targets and row
 publication; `profile_store.rs` owns tenant profiles; `compaction.rs` owns publication of
 compacted objects. Database CLI dispatch and multi-object query orchestration remain in the engine.
-The term-index library builds one index file; its engine adapter discovers stores and
-handles command-line output.
-
-The binary dispatches database and profile commands. The library's
-`text::run_native_cli` in `src/text/cli.rs` also provides offline ingestion,
-compaction, index building and ranked search over object files.
-
-Offline ranking stores vocabulary and row postings in a compressed `.postings` sidecar
-bound to the object's SHA-256 digest. A missing, stale or pre-digest sidecar is rebuilt
-from the mapped object. A bounded cache holds decoded postings. Only semantic queries
-prepare embeddings and IVF clusters. The offline term-index adapter names its `.tix`
-files by object digest. Rebuild old basename-keyed files with its `ti-build` command.
+The term-index library builds one object section.
 
 A vector namespace stores rows, IVF clusters and tombstones in one snapshot. Bucket
 writes check the previous object's version. Stores without atomic conditional writes

@@ -473,37 +473,6 @@ pub fn read_rows(target: &Target, keys: &[String], unit: TimeUnit) -> Result<Vec
     Ok(out)
 }
 
-/// Every `(prefix, owner)` with a manifest at `{prefix}/_manifest/{owner}.json` under `dir`, up
-/// to three prefix components deep, sorted.
-pub fn discover_manifests(dir: &Path) -> Result<Vec<(String, String)>, String> {
-    fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Vec<(String, String)>) -> Result<(), String> {
-        let Ok(rd) = fs::read_dir(dir) else { return Ok(()) };
-        for ent in rd {
-            let ent = ent.map_err(|e| e.to_string())?;
-            if !ent.file_type().map_err(|e| e.to_string())?.is_dir() {
-                continue;
-            }
-            let name = ent.file_name().to_string_lossy().into_owned();
-            if name == "_manifest" && !rel.is_empty() {
-                for f in fs::read_dir(ent.path()).map_err(|e| e.to_string())? {
-                    let f = f.map_err(|e| e.to_string())?.file_name().to_string_lossy().into_owned();
-                    if let Some(owner) = f.strip_suffix(".json") {
-                        out.push((rel.to_string(), owner.to_string()));
-                    }
-                }
-            } else if depth < 3 && !name.starts_with('.') {
-                let sub = if rel.is_empty() { name } else { format!("{rel}/{name}") };
-                walk(&ent.path(), &sub, depth + 1, out)?;
-            }
-        }
-        Ok(())
-    }
-    let mut out = Vec::new();
-    walk(dir, "", 0, &mut out)?;
-    out.sort();
-    Ok(out)
-}
-
 /// The objects `{prefix}/_manifest/{owner}.json` lists, and their timestamp unit.
 pub fn read_manifest(target: &Target, prefix: &str, owner: &str) -> Result<(Vec<WrittenObjMeta>, TimeUnit), String> {
     parse_manifest(&target.get(&format!("{prefix}/_manifest/{owner}.json"))?)
@@ -567,70 +536,6 @@ pub(crate) fn parse_manifest(data: &[u8]) -> Result<(Vec<WrittenObjMeta>, TimeUn
         });
     }
     Ok((out, unit))
-}
-
-/// One NDJSON line as `LogsStore` parses it; blank lines are skipped.
-fn push_ndjson_line(w: &mut RawWriter, line: &[u8], now_ns: i64) -> Result<bool, String> {
-    let line = std::str::from_utf8(line).map_err(|e| e.to_string())?;
-    let Some((labels, e)) = crate::logs::parse_ndjson_line(line, now_ns) else {
-        return Ok(false);
-    };
-    let labels: Vec<(&str, &str)> = labels.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let fields: Vec<(&str, &[u8])> = e.fields.iter().map(|(k, v)| (k, v.as_bytes())).collect();
-    w.push(e.t, &labels, e.line.as_bytes(), &fields)?;
-    Ok(true)
-}
-
-/// NDJSON (a file, or every file in a directory; `.gz` inflated) into raw objects, one commit per
-/// file. Returns rows, line bytes and the objects; the manifest is the caller's.
-pub fn ingest_ndjson_path(
-    input: &Path,
-    target: &Target,
-    tenant: &str,
-    opts: IngestOpts,
-) -> Result<(u64, u64, Vec<WrittenObjMeta>), String> {
-    use std::io::BufRead;
-    let files: Vec<PathBuf> = if input.is_dir() {
-        let mut v: Vec<PathBuf> = fs::read_dir(input)
-            .map_err(|e| e.to_string())?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_file())
-            .collect();
-        v.sort();
-        v
-    } else {
-        vec![input.to_path_buf()]
-    };
-    let now_ns = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as i64)
-        .unwrap_or(0);
-    let mut w = RawWriter::new(target, tenant, opts)?;
-    let (mut rows, mut bytes) = (0u64, 0u64);
-    for f in &files {
-        let mut on_line = |line: &[u8]| -> Result<(), String> {
-            // As `parse_ndjson_to_streams`: untimed lines get distinct, ordered nanoseconds.
-            rows += push_ndjson_line(&mut w, line, now_ns.saturating_add(rows as i64))? as u64;
-            bytes += line.len() as u64;
-            Ok(())
-        };
-        if f.extension().is_some_and(|x| x == "gz") {
-            super::ingest_raw::stream_gzip_lines(f, on_line)?;
-        } else {
-            let file = fs::File::open(f).map_err(|e| format!("{f:?}: {e}"))?;
-            let mut r = std::io::BufReader::with_capacity(1 << 20, file);
-            let mut buf = Vec::new();
-            while r.read_until(b'\n', &mut buf).map_err(|e| e.to_string())? > 0 {
-                while matches!(buf.last(), Some(b'\n' | b'\r')) {
-                    buf.pop();
-                }
-                on_line(&buf)?;
-                buf.clear();
-            }
-        }
-        w.commit()?;
-    }
-    Ok((rows, bytes, w.finish()?))
 }
 
 #[cfg(test)]
@@ -741,10 +646,6 @@ mod tests {
         let keys: Vec<String> = objs.iter().map(|o| o.key.clone()).collect();
         assert_eq!(sorted(read_rows(&src, &keys, unit).unwrap()), want);
 
-        // Offline readers discover the same objects through the tenant manifest.
-        let metas = super::super::catalog::load_store_objects(&raw, false).unwrap();
-        assert_eq!(metas.iter().map(|m| m.key.clone()).collect::<Vec<_>>(), keys);
-
         let dst = Target::Dir(&out);
         let opts = CompactOpts { unit, spool_dir: dir.clone(), zstd_level: 1, ..CompactOpts::default() };
         let no_input = CompactOpts { resources: crate::resources::RuntimeResources::new(crate::resources::ResourceLimits { compaction_memory_bytes: 1, ..opts.resources.limits() }), ..opts.clone() };
@@ -802,8 +703,14 @@ mod tests {
         let opts = IngestOpts { unit: TimeUnit::Millis, zstd_level: 1, ..IngestOpts::default() };
         let mut w = RawWriter::new(&t, "gh", opts).unwrap();
         let lines: Vec<String> = (0..50).map(|i| line(i, if i % 5 == 0 { "acme" } else { "" })).collect();
-        for l in &lines {
-            super::super::ingest_raw::push_gh_event(&mut w, l.as_bytes()).unwrap();
+        for (i, l) in lines.iter().enumerate() {
+            let (actor, repo) = (format!("a{}", i % 3), format!("o/r{}", i % 4));
+            let mut fields: Vec<(&str, &[u8])> = vec![("actor", actor.as_bytes()), ("repo", repo.as_bytes())];
+            if i % 5 == 0 {
+                fields.push(("org", b"acme"));
+            }
+            let label = [("type", ["PushEvent", "WatchEvent"][i % 2])];
+            w.push(T0 + (i as i64 % 60) * 1_000_000_000, &label, l.as_bytes(), &fields).unwrap();
         }
         let objs = w.finish().unwrap();
         assert_eq!(objs.len(), 1);

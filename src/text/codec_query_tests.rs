@@ -1,6 +1,4 @@
-use super::super::catalog::ObjMeta;
 use std::collections::BTreeMap;
-use std::fs;
 use log_object::{object::TslogObject, lines::LineOpts, object_write::*, spool::*, ingest_raw::*};
 use super::super::*;
 
@@ -315,61 +313,4 @@ use super::super::*;
                 .map(|e| (e.fields.get("repo"), e.fields.get("wide"))).collect();
             assert_eq!(fields, [(Some("r0"), Some("18446744073709551615"))], "{tenant}");
         }
-    }
-
-    #[test]
-    fn vocabulary_ranking_is_independent_of_message_encoding() {
-        let _blocks = super::super::ingest_raw::test_block_bytes(512);
-        let rows: Vec<_> = (0..24).map(|i| {
-            let mut r = row(i, if i % 2 == 0 { "selected" } else { "other" });
-            let body = if i % 3 == 0 { "fix memory leak in query engine" } else { "improve database query performance today" };
-            r.msg = format!(r#"{{"title":"database change","body":"{body}","n":{i}}}"#).into_bytes(); r
-        }).collect();
-        let mut streams = BTreeMap::from([("T".into(), rows)]);
-        let mut raw_rows = spool_rows(&mut streams.clone());
-        let raw = encode_raw_object(&mut raw_rows, &mut BlockEncoder::new(1), true, true).unwrap().unwrap().data;
-        let (compressed, ..) = encode_tslog_object(&mut streams, "", true, RowOrder::Time, 1).unwrap();
-        let objects: Vec<_> = [raw, compressed].into_iter().enumerate().map(|(i, data)| {
-            let path = std::env::temp_dir().join(format!("pikatel-ranking-{}-{i}.tslog", std::process::id()));
-            fs::write(&path, &data).unwrap();
-            ObjMeta { path, key: String::new(), size: data.len() as u64 }
-        }).collect();
-        let answers = |object: &ObjMeta| {
-            let objs = std::slice::from_ref(object);
-            let lexical = run_bm25_query(objs, "memory leak", 5, Some("T"), Some("selected")).unwrap();
-            let vector = run_vector_search(objs, "fix memory leak in query engine", 5, 64, Some("T"), Some("selected")).unwrap();
-            assert!(!lexical.hits.is_empty() && !vector.hits.is_empty());
-            assert!(lexical.hits.iter().chain(&vector.hits).all(|h| h.repo == "selected"));
-            let rows = |hits: Vec<SearchHit>| hits.into_iter().map(|h| (h.block_idx, h.row_idx, h.score.to_bits())).collect::<Vec<_>>();
-            (rows(lexical.hits), rows(vector.hits))
-        };
-        let expected = answers(&objects[0]);
-        assert_eq!(expected, answers(&objects[1]));
-        assert_eq!(expected, answers(&objects[1]));
-        for obj in objects {
-            fs::remove_file(super::super::sidecars::postings_sidecar_path(&obj.path)).unwrap();
-            fs::remove_file(obj.path).unwrap();
-        }
-    }
-
-    #[test]
-    fn offline_ranking_tracks_replaced_objects_and_plain_text() {
-        let root = std::env::temp_dir().join(format!("pikatel-search-replace-{}", std::process::id()));
-        let put = |messages: &[&str]| {
-            let rows = messages.iter().enumerate().map(|(i, msg)| Row {
-                ts_ns: i as i64, msg: msg.to_string(), labels: Vec::new(), fields: Vec::new(),
-            });
-            let obj = ingest_rows("t", rows, &Target::Dir(&root), IngestOpts::default()).unwrap().remove(0);
-            ObjMeta { path: root.join(&obj.key), key: obj.key, size: obj.size }
-        };
-        let original = put(&["connection timeout", "null timeout", r#"{"broken":timeout}"#, r#"{"message":"timeout"}"#]);
-        let query = |obj: &ObjMeta, term| run_bm25_query(std::slice::from_ref(obj), term, 10, None, None).unwrap().hits.len();
-        let postings = super::super::sidecars::postings_sidecar_path(&original.path);
-        fs::write(&postings, b"unbound legacy postings").unwrap();
-        assert_eq!(query(&original, "timeout"), 4);
-        let replacement = put(&["connection refusal", "null refusal", r#"{"broken":refusal}"#, r#"{"message":"refusal"}"#]);
-        assert_eq!(original.path, replacement.path);
-        assert_eq!(query(&replacement, "timeout"), 0);
-        assert_eq!(query(&replacement, "refusal"), 4);
-        fs::remove_dir_all(root).unwrap();
     }

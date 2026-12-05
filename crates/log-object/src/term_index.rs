@@ -1,8 +1,8 @@
-// Term index for one log object, as a sidecar (`ti-build`) or an object section (`compact
-// --term-index`): per term a truncated hash fingerprint, the exact row df, a block list and rows per
-// block. No term bytes and no verify step: a fingerprint hit is the answer. So a count for a word
-// absent from the object is wrong, reporting an indexed term's df, with odds of about keys / 2^48
-// per object (1 in 28M at 10M keys). Log queries verify candidate rows against the word.
+// Term index for one log object, stored as an object section: per term a truncated hash
+// fingerprint, the exact row df, a block list and rows per block. No term bytes and no verify
+// step: a fingerprint hit is the answer. So a count for a word absent from the object is wrong,
+// reporting an indexed term's df, with odds of about keys / 2^48 per object (1 in 28M at 10M
+// keys). Log queries verify candidate rows against the word.
 //
 // Tokens are maximal runs of WORD_BYTES on the row `emit_row` reconstructs, deduped per row, which
 // is exactly what `contains_word_bytes` matches for an all-word-byte needle. Identifier-like tokens
@@ -15,22 +15,15 @@
 // The build spills (hash, row) pairs to an unlinked temp file, one hash-ordered shard at a time, so
 // its memory is the tokenizer buffers plus the largest shards rather than every pair.
 
-use super::platform::{MmapBytes, BlockDecoder, cpu_seconds, peak_rss_bytes};
+use super::platform::BlockDecoder;
 use super::text_search::{is_word_byte, xxh64};
 use super::wire::{read_uvarint};
-use super::object::{TslogObject};
-use super::columns::{decode_any_column};
-use std::{fs, path::Path, time::Instant};
+use std::{fs, path::Path};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use super::ingest_raw::{self, append_uvarint};
-use super::platform::madvise;
 use std::io::Write;
 use std::os::unix::fs::FileExt;
 use std::sync::Mutex;
-
-unsafe extern "C" {
-    fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32;
-}
 
 pub const DEFAULT_FP_BITS: u32 = 48;
 
@@ -294,56 +287,7 @@ fn indexed_words(row: &[u8]) -> impl Iterator<Item = &[u8]> {
     words(row).filter(|w| !is_identifier(w))
 }
 
-pub fn build_tix1_in_memory(rows: &[&[u8]], block_starts: &[u32], fp_bits: u32) -> Result<Vec<u8>, String> {
-    let mut p = Tix1Pairs::default();
-    for r in rows {
-        p.add_row(r);
-    }
-    p.finish(block_starts, fp_bits)
-}
-
-/// Accumulates deduped (term hash, row) pairs one row at a time, so a caller need not keep every
-/// row's text alive until the build.
-#[derive(Default)]
-pub struct Tix1Pairs {
-    pairs: Vec<(u64, u32)>,
-    hs: Vec<u64>,
-    rows: u32,
-}
-
-impl Tix1Pairs {
-    pub fn add_row(&mut self, row: &[u8]) {
-        self.hs.clear();
-        self.hs.extend(indexed_words(row).map(xxh64));
-        self.hs.sort_unstable();
-        self.hs.dedup();
-        let i = self.rows;
-        self.pairs.extend(self.hs.iter().map(|&h| (h, i)));
-        self.rows += 1;
-    }
-
-    pub fn rows(&self) -> u32 {
-        self.rows
-    }
-
-    pub fn finish(mut self, block_starts: &[u32], fp_bits: u32) -> Result<Vec<u8>, String> {
-        let pairs = &mut self.pairs;
-        pairs.sort_unstable();
-        let keys = pairs.chunk_by(|a, b| a.0 == b.0).count() as u64;
-        let mut b = Builder::new(fp_bits, keys, self.rows as u64, block_starts);
-        let mut r_list = Vec::new();
-        for term in pairs.chunk_by(|a, b| a.0 == b.0) {
-            r_list.clear();
-            r_list.extend(term.iter().map(|p| p.1));
-            b.add(term[0].0, &r_list);
-        }
-        let mut out = Vec::new();
-        b.finish(&mut out)?;
-        Ok(out)
-    }
-}
-
-// ---- Sidecar builder ----------------------------------------------------------
+// ---- Builder ----------------------------------------------------------
 
 struct PageEnt {
     rem: u64,
@@ -630,40 +574,6 @@ impl Ranged for [u8] {
     }
 }
 
-// Exact ranged reads with accounting; POSIX_FADV_RANDOM keeps the kernel from reading ahead, the
-// behaviour a bucket-backed reader with range GETs would have.
-pub struct FileSrc {
-    f: fs::File,
-    len: u64,
-    pub ios: AtomicUsize,
-    pub bytes: AtomicUsize,
-}
-
-impl FileSrc {
-    pub fn open(p: &Path) -> Result<Self, String> {
-        use std::os::unix::io::AsRawFd;
-        let f = fs::File::open(p).map_err(|e| format!("{}: {}", p.display(), e))?;
-        unsafe {
-            posix_fadvise(f.as_raw_fd(), 0, 0, 1);
-        }
-        let len = f.metadata().map_err(|e| e.to_string())?.len();
-        Ok(Self { f, len, ios: AtomicUsize::new(0), bytes: AtomicUsize::new(0) })
-    }
-}
-
-impl Ranged for FileSrc {
-    fn read(&self, off: u64, len: usize) -> Result<Vec<u8>, String> {
-        if off.checked_add(len as u64).is_none_or(|end| end > self.len) {
-            return Err("term index read past its end".into());
-        }
-        let mut v = vec![0u8; len];
-        self.f.read_exact_at(&mut v, off).map_err(|e| e.to_string())?;
-        self.ios.fetch_add(1, Relaxed);
-        self.bytes.fetch_add(len, Relaxed);
-        Ok(v)
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Header {
     fp_bits: u32,
@@ -822,8 +732,6 @@ pub fn load_blocks<R: Ranged + ?Sized>(src: &R, h: &Header, hit: &Hit, zdec: &mu
 
 const N_SHARDS: usize = 256;
 const BUF_RECS: usize = 32 * 1024 / std::mem::size_of::<Rec>();
-const RELEASE_MAP_BLOCKS: usize = 64;
-const MADV_DONTNEED: i32 = 4;
 
 // 12 B in memory and on disk, so a shard reads and writes as raw bytes without packing.
 #[derive(Clone, Copy)]
@@ -949,44 +857,6 @@ impl TokState {
     }
 }
 
-fn block_starts_of(obj: &TslogObject<'_>) -> Vec<u32> {
-    let mut s = Vec::with_capacity(obj.entries.len() + 1);
-    let mut acc = 0u32;
-    s.push(0);
-    for e in &obj.entries {
-        acc += e.count as u32;
-        s.push(acc);
-    }
-    s
-}
-
-// Calls `f(row_in_block, bytes)` for every row of block `b`.
-fn for_each_block_row(
-    obj: &mut TslogObject<'_>,
-    b: usize,
-    zdec: &mut BlockDecoder,
-    scratch: &mut Vec<u8>,
-    mut f: impl FnMut(usize, &[u8]) -> Result<(), String>,
-) -> Result<(), String> {
-    if let Some(lines) = &obj.lines {
-        let mut result = Ok(());
-        lines.each(&lines.rows(b, None), |row, message| {
-            if result.is_ok() {
-                result = f((row - lines.starts[b]) as usize, message);
-            }
-        })?;
-        return result;
-    }
-    let rows = obj.entries[b].count;
-    let cr = obj.entries[b].col_ranges.get("_msg").copied().ok_or("no _msg column")?;
-    let raw = obj.column(b, cr, scratch)?;
-    let dense = decode_any_column(raw, rows, zdec)?;
-    for (r, bytes) in dense.iter().enumerate() {
-        f(r, bytes)?;
-    }
-    Ok(())
-}
-
 fn run_workers(threads: usize, f: impl Fn() -> Result<(), String> + Sync) -> Result<(), String> {
     std::thread::scope(|s| {
         let hs: Vec<_> = (0..threads.max(1)).map(|_| s.spawn(&f)).collect();
@@ -994,43 +864,11 @@ fn run_workers(threads: usize, f: impl Fn() -> Result<(), String> + Sync) -> Res
     })
 }
 
-// Spills every row's (hash, row) pairs on `threads` workers; returns the block starts.
-fn tokenize_object(data: &MmapBytes, threads: usize, spool: &Spool) -> Result<Vec<u32>, String> {
-    let starts = {
-        let mut z = BlockDecoder::new();
-        let obj = TslogObject::open(data, &mut z)?;
-        block_starts_of(&obj)
-    };
-    let cursor = AtomicUsize::new(0);
-    let n_blocks = starts.len() - 1;
-    run_workers(threads, || {
-        let mut zdec = BlockDecoder::new();
-        let mut obj = TslogObject::open(data, &mut zdec)?;
-        // Clones share decoded pages, so the workers hold one copy of the dictionaries between them.
-        let mut st = TokState::new(BUF_RECS);
-        let mut scratch = Vec::new();
-        loop {
-            let b = cursor.fetch_add(1, Relaxed);
-            if b >= n_blocks {
-                return st.flush(spool);
-            }
-            // Finished blocks are not read again, so their pages needn't stay in this process's RSS.
-            if b % RELEASE_MAP_BLOCKS == 0 {
-                unsafe { madvise(data.ptr, data.len, MADV_DONTNEED) };
-            }
-            let base = starts[b];
-            for_each_block_row(&mut obj, b, &mut zdec, &mut scratch, |r, bytes| st.add_row(spool, base + r as u32, bytes))?;
-        }
-    })?;
-    Ok(starts)
-}
-
 #[derive(Default)]
 struct SortStats {
     keys: u64,
     pairs: u64,
     max_shard: u64,
-    spool_bytes: u64,
 }
 
 type Mem<'a> = Option<&'a std::sync::Arc<resource_budget::Budget>>;
@@ -1059,7 +897,7 @@ fn shard_bytes(ext: &[(u64, u32)]) -> u64 {
 fn sort_shards(spool: &Spool, threads: usize, memory: Mem) -> Result<SortStats, String> {
     let tail = spool.tail.lock().unwrap();
     let cursor = AtomicUsize::new(0);
-    let total = Mutex::new(SortStats { spool_bytes: tail.len, ..Default::default() });
+    let total = Mutex::new(SortStats::default());
     run_workers(threads, || loop {
         let i = cursor.fetch_add(1, Relaxed);
         let Some(ext) = tail.extents.get(i) else { return Ok(()) };
@@ -1190,61 +1028,6 @@ pub fn word_blocks_in<R: Ranged + ?Sized>(src: &R, word: &[u8]) -> Result<Option
         BlockHits { block: b as usize, rows: r.filter(|_| !hit.merged) }
     });
     Ok(Some(hits.collect()))
-}
-
-/// Statistics from writing one independently readable term-index sidecar.
-pub struct BuildReport {
-    pub rows: u32,
-    pub blocks: usize,
-    pub terms: u64,
-    pub pairs: u64,
-    pub spool_bytes: u64,
-    pub max_shard: u64,
-    pub size: SizeStats,
-    pub tokenize_seconds: f64,
-    pub sort_seconds: f64,
-    pub build_seconds: f64,
-    pub cpu_seconds: f64,
-    pub tokenize_rss: u64,
-    pub peak_rss: u64,
-}
-
-/// Build a sidecar for one object. Store discovery and publication policy belong to the caller.
-pub fn build_file(input: &Path, output: &Path, scratch: &Path, threads: usize, fp_bits: u32) -> Result<BuildReport, String> {
-    build_mapped(&MmapBytes::open(input)?, output, scratch, threads, fp_bits)
-}
-
-/// Builds the index from the same snapshot its caller used to identify the source.
-pub fn build_mapped(data: &MmapBytes, output: &Path, scratch: &Path, threads: usize, fp_bits: u32) -> Result<BuildReport, String> {
-    if !(8..=63).contains(&fp_bits) { return Err("--fp-bits must be in 8..=63".into()); }
-    let (t0, c0) = (Instant::now(), cpu_seconds());
-    let spool = Spool::create(scratch)?;
-    let starts = tokenize_object(data, threads, &spool)?;
-    let (t1, rss1) = (t0.elapsed().as_secs_f64(), peak_rss_bytes());
-    let st = sort_shards(&spool, threads, None)?;
-    let t2 = t0.elapsed().as_secs_f64();
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let (tmp, file) = loop {
-        let tmp = output.with_extension(format!("{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Relaxed)));
-        match fs::File::create_new(&tmp) {
-            Ok(file) => break (tmp, file),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.to_string()),
-        }
-    };
-    let mut f = std::io::BufWriter::new(file);
-    let result: Result<_, String> = (|| {
-        let size = build_sidecar(&spool, &starts, st.keys, fp_bits, 0, None, &mut f)?;
-        f.flush().map_err(|e| e.to_string())?;
-        fs::rename(&tmp, output).map_err(|e| e.to_string())?;
-        Ok(size)
-    })();
-    if result.is_err() { let _ = fs::remove_file(tmp); }
-    let size = result?;
-    Ok(BuildReport { rows: *starts.last().unwrap_or(&0), blocks: starts.len()-1, terms: st.keys,
-        pairs: st.pairs, spool_bytes: st.spool_bytes, max_shard: st.max_shard, size,
-        tokenize_seconds: t1, sort_seconds: t2-t1, build_seconds: t0.elapsed().as_secs_f64()-t2,
-        cpu_seconds: cpu_seconds()-c0, tokenize_rss: rss1, peak_rss: peak_rss_bytes() })
 }
 
 // ---- Tests --------------------------------------------------------------------------------

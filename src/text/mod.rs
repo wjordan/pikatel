@@ -1,8 +1,6 @@
 //! Engine adapters for log objects, compaction and compressed queries.
 #![deny(private_interfaces)]
 pub use log_object::*;
-mod catalog;
-mod cli;
 pub mod compaction;
 pub mod ingest_raw;
 pub mod object_write;
@@ -10,9 +8,7 @@ pub mod profile_store;
 mod vector_namespace;
 pub mod rows;
 mod search_ext;
-mod search_index;
 pub mod term_index;
-pub use cli::*;
 pub use vector_namespace::*;
 pub use rows::{
     CompactOpts, CompactReport, IngestOpts, RawWriter, Row, Target, TimeUnit, compact, ingest_rows,
@@ -20,6 +16,3 @@ pub use rows::{
 };
 pub use search_ext::*;
 
-pub use catalog::ObjMeta as QueryObject;
-
-mod sidecars;

@@ -3,7 +3,7 @@ use super::platform::MmapBytes;
 use super::text_search::{contains_subslice, contains_word_bytes, xxh64};
 use super::wire::{read_bytes, read_string, read_uvarint};
 use super::json::{JsonVal, parse_json_val};
-use super::search_ext::{HeapCandidate, VEC_DIM, embed_text_128d, project_hash_into_128f, score_text_bm25_terms, stem_ascii_word, tokenize_query_terms};
+use super::search_ext::{HeapCandidate, VEC_DIM, embed_text_128d, score_text_bm25_terms, stem_ascii_word, tokenize_query_terms};
 use super::ingest_raw;
 use std::collections::{BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
@@ -308,97 +308,6 @@ impl Model2VecWeights {
         }
         out
     }
-}
-
-pub fn init_model2vec_bundle(out_dir: &Path) -> Result<(PathBuf, PathBuf, usize, usize), String> {
-    fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
-    let st_path = out_dir.join("model.safetensors");
-    let tok_path = out_dir.join("tokenizer.json");
-
-    // Build a deterministic 4096-token x 128D F32 Model2Vec vocabulary bundle covering:
-    // - domain concepts (database, crash, security, UI, performance, network, git, build)
-    // - common software/GitHub words
-    // - subword trigrams `##abc`
-    let dim = VEC_DIM;
-    let mut tokens: Vec<String> = Vec::with_capacity(4096);
-    let seed_words = [
-        "[PAD]", "[UNK]", "clickhouse", "database", "sql", "olap", "postgres", "mysql", "sqlite",
-        "duckdb", "query", "table", "column", "index", "storage", "parquet", "flutter", "crash",
-        "android", "ios", "dart", "exception", "panic", "segfault", "bug", "error", "fix", "null",
-        "pointer", "abort", "dependency", "dependencies", "dependacies", "security", "vulnerability",
-        "cve", "exploit", "xss", "auth", "token", "secret", "advisory", "patch", "memory", "leak",
-        "oom", "alloc", "heap", "garbage", "buffer", "overflow", "performance", "latency", "slow",
-        "throughput", "benchmark", "simd", "cache", "http", "grpc", "socket", "timeout", "tls",
-        "dns", "proxy", "request", "response", "server", "client", "docker", "kubernetes", "ci",
-        "build", "compile", "test", "release", "deploy", "workflow", "action", "commit", "merge",
-        "branch", "pull", "issue", "review", "react", "vue", "css", "html", "widget", "render",
-    ];
-    for w in seed_words {
-        tokens.push(w.to_string());
-    }
-    let alphabet = b"abcdefghijklmnopqrstuvwxyz0123456789";
-    'outer: for &a in alphabet {
-        for &b in alphabet {
-            for &c in alphabet {
-                if tokens.len() >= 4096 {
-                    break 'outer;
-                }
-                let s = format!("##{}{}{}", a as char, b as char, c as char);
-                tokens.push(s);
-            }
-        }
-    }
-    let vocab_size = tokens.len();
-
-    // Generate float32 weights [vocab_size, 128] using our concept/subword basis
-    let mut weights_bytes = Vec::with_capacity(vocab_size * dim * 4);
-    for tok in &tokens {
-        let clean = tok.strip_prefix("##").unwrap_or(tok.as_str());
-        let qv = embed_text_128d(clean.as_bytes());
-        let mut row = [0.0f32; VEC_DIM];
-        let mut any = false;
-        for d in 0..VEC_DIM {
-            if qv[d] != 0 {
-                any = true;
-            }
-            row[d] = (qv[d] as f32) / 127.0;
-        }
-        if !any {
-            project_hash_into_128f(&mut row, xxh64(tok.as_bytes()), 0.25);
-        }
-        for d in 0..VEC_DIM {
-            weights_bytes.extend_from_slice(&row[d].to_le_bytes());
-        }
-    }
-
-    let data_len = weights_bytes.len();
-    let header_str = format!(
-        "{{\"__metadata__\":{{\"format\":\"pt\",\"model_type\":\"model2vec\"}},\"embeddings\":{{\"dtype\":\"F32\",\"shape\":[{},{}],\"data_offsets\":[0,{}]}}}}",
-        vocab_size, dim, data_len
-    );
-    let mut header_bytes = header_str.into_bytes();
-    while header_bytes.len() % 8 != 0 {
-        header_bytes.push(b' ');
-    }
-
-    let mut st_file = Vec::with_capacity(8 + header_bytes.len() + data_len);
-    st_file.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
-    st_file.extend_from_slice(&header_bytes);
-    st_file.extend_from_slice(&weights_bytes);
-    fs::write(&st_path, &st_file).map_err(|e| e.to_string())?;
-
-    // Write HuggingFace `tokenizer.json`
-    let mut vocab_entries = Vec::with_capacity(vocab_size);
-    for (idx, tok) in tokens.iter().enumerate() {
-        vocab_entries.push(format!("    {:?}: {}", tok, idx));
-    }
-    let tok_json = format!(
-        "{{\n  \"version\": \"1.0\",\n  \"model\": {{\n    \"type\": \"Unigram\",\n    \"vocab\": {{\n{}\n    }}\n  }}\n}}\n",
-        vocab_entries.join(",\n")
-    );
-    fs::write(&tok_path, tok_json).map_err(|e| e.to_string())?;
-
-    Ok((st_path, tok_path, vocab_size, dim))
 }
 
 // ============================================================================
@@ -1681,28 +1590,4 @@ pub fn eval_pred_on_byov_row(
         VectorFilter::Word(w) => contains_word_bytes(text.as_bytes(), w.as_bytes()),
         VectorFilter::Contains(s) => contains_subslice(text.as_bytes(), s.as_bytes()),
     }
-}
-
-pub fn try_run_vector_cli(args: &[String]) -> Option<Result<(), String>> {
-    if args.get(1).map(String::as_str) != Some("init-model2vec") {
-        return None;
-    }
-    let out_dir = args
-        .get(2)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/rust-native-exp4/model2vec_bundle"));
-    Some(init_model2vec_bundle(&out_dir).and_then(|(st, tok, vs, dim)| {
-        let w = Model2VecWeights::load_dir(&out_dir)?;
-        let v = w.embed_i8_128(b"clickhouse database query engine");
-        println!(
-            "Initialized Model2Vec bundle at {}: safetensors={} tokenizer={} vocab={} dim={} sample_v0={}",
-            out_dir.display(),
-            st.display(),
-            tok.display(),
-            vs,
-            dim,
-            v[0]
-        );
-        Ok(())
-    }))
 }

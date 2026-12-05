@@ -1,8 +1,8 @@
 //! Engine publication and ingestion adapters for raw text objects.
 pub use log_object::ingest_raw::*;
-use super::rows::{IngestOpts, RawWriter, Target, TimeUnit};
+use super::rows::{Target, TimeUnit};
 use log_object::json::day_of_ms;
-use std::{collections::HashMap, fs, path::Path, time::Instant};
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct WrittenObjMeta {
@@ -241,92 +241,5 @@ pub(crate) fn install_object(
         summary_bloom,
         routing_summary,
         profile_hash: profile_hash.to_string(),
-    })
-}
-
-// ---- GH Archive adapter -----------------------------------------------------
-
-#[derive(Clone, Debug)]
-pub struct IngestReport {
-    pub files: usize,
-    pub events: u64,
-    pub raw_bytes: u64,
-    pub gz_bytes: u64,
-    pub objects: usize,
-    pub store_bytes: u64,
-    pub wall_s: f64,
-    pub cpu_s: f64,
-    pub peak_rss_bytes: u64,
-}
-
-/// A GH Archive event as a row: the raw line is the message, `type` the one label, and
-/// `actor`/`repo` (always) and `org` (when set) the fields.
-pub fn push_gh_event(w: &mut RawWriter, line: &[u8]) -> Result<(), String> {
-    let ev = extract_gh_event(line).ok_or("failed to parse GH event")?;
-    let type_str = std::str::from_utf8(ev.event_type).map_err(|e| e.to_string())?;
-    let fields: [(&str, &[u8]); 3] = [("actor", ev.actor), ("repo", ev.repo), ("org", ev.org)];
-    let n = if ev.org.is_empty() { 2 } else { 3 };
-    w.push(ev.ts_ms * 1_000_000, &[("type", type_str)], line, &fields[..n])
-}
-
-/// GH Archive `*.json.gz` files to raw objects for an explicit tenant, millisecond timestamps, owner `w0`.
-pub fn run_stage1_ingest(
-    data_dir: &Path,
-    tenant: &str,
-    store_dir: &Path,
-    flush_bytes_limit: usize,
-    zstd_level: i32,
-    no_text_blooms: bool,
-    word_bloom: bool,
-) -> Result<IngestReport, String> {
-    let files = collect_gz_files(data_dir)?;
-    let mut gz_bytes = 0u64;
-    for f in &files {
-        gz_bytes += fs::metadata(f).map_err(|e| e.to_string())?.len();
-    }
-    if store_dir.exists() {
-        fs::remove_dir_all(store_dir).map_err(|e| e.to_string())?;
-    }
-    fs::create_dir_all(store_dir).map_err(|e| e.to_string())?;
-
-    let w0 = Instant::now();
-    let c0 = super::cpu_time_sec();
-    let opts = IngestOpts {
-        unit: TimeUnit::Millis,
-        flush_bytes: flush_bytes_limit,
-        zstd_level,
-        no_text_blooms,
-        word_bloom,
-        ..IngestOpts::default()
-    };
-    let target = Target::Dir(store_dir);
-    let mut w = RawWriter::new(&target, tenant, opts)?;
-    let mut events = 0u64;
-    let mut raw_bytes = 0u64;
-    for f in &files {
-        stream_gzip_lines(f, |line| {
-            push_gh_event(&mut w, line).map_err(|e| format!("{e} in {}", f.display()))?;
-            events += 1;
-            raw_bytes += line.len() as u64;
-            Ok(())
-        })?;
-        w.commit()?;
-    }
-    let written_objs = w.finish()?;
-    write_manifest_v3(&target, &format!("logs/{tenant}"), "w0", &written_objs, TimeUnit::Millis)?;
-
-    let wall_s = w0.elapsed().as_secs_f64();
-    let cpu_s = super::cpu_time_sec() - c0;
-    let store_bytes: u64 = written_objs.iter().map(|o| o.size).sum();
-    Ok(IngestReport {
-        files: files.len(),
-        events,
-        raw_bytes,
-        gz_bytes,
-        objects: written_objs.len(),
-        store_bytes,
-        wall_s,
-        cpu_s,
-        peak_rss_bytes: super::peak_rss_bytes(),
     })
 }

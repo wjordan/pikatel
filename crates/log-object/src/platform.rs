@@ -3,34 +3,6 @@ use std::fs;
 
 // ---- FFI: libc ----------------------------------------------------
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-pub(super) struct Timeval {
-    pub(super) tv_sec: i64,
-    pub(super) tv_usec: i64,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-pub(super) struct Rusage {
-    pub(super) ru_utime: Timeval,
-    pub(super) ru_stime: Timeval,
-    pub(super) ru_maxrss: i64,
-    pub(super) ru_ixrss: i64,
-    pub(super) ru_idrss: i64,
-    pub(super) ru_isrss: i64,
-    pub(super) ru_minflt: i64,
-    pub(super) ru_majflt: i64,
-    pub(super) ru_nswap: i64,
-    pub(super) ru_inblock: i64,
-    pub(super) ru_oublock: i64,
-    pub(super) ru_msgsnd: i64,
-    pub(super) ru_msgrcv: i64,
-    pub(super) ru_nsignals: i64,
-    pub(super) ru_nvcsw: i64,
-    pub(super) ru_nivcsw: i64,
-}
-
 unsafe extern "C" {
     pub(super) fn memmem(
         haystack: *const u8,
@@ -38,7 +10,6 @@ unsafe extern "C" {
         needle: *const u8,
         needlelen: usize,
     ) -> *const u8;
-    pub(super) fn getrusage(who: i32, usage: *mut Rusage) -> i32;
     pub fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
     pub fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
     pub fn munmap(addr: *mut u8, len: usize) -> i32;
@@ -107,32 +78,4 @@ impl BlockDecoder {
     pub(super) fn decompress_frame(&mut self, src: &[u8], limit: usize) -> Result<Vec<u8>, String> {
         zform::bytes::decode(src, limit).map_err(|e| e.to_string())
     }
-}
-
-pub(super) fn get_rusage() -> (f64, f64, f64) {
-    let mut ru = Rusage::default();
-    unsafe {
-        getrusage(0, &mut ru);
-    }
-    let user_s = (ru.ru_utime.tv_sec as f64) + (ru.ru_utime.tv_usec as f64) * 1e-6;
-    let sys_s = (ru.ru_stime.tv_sec as f64) + (ru.ru_stime.tv_usec as f64) * 1e-6;
-    let max_rss_mib = (ru.ru_maxrss as f64) / 1024.0;
-    (user_s, sys_s, max_rss_mib)
-}
-
-pub fn cpu_seconds() -> f64 {
-    let (u, s, _) = get_rusage();
-    u + s
-}
-
-pub fn cpu_time_sec() -> f64 {
-    cpu_seconds()
-}
-
-pub fn peak_rss_bytes() -> u64 {
-    let mut ru = Rusage::default();
-    unsafe {
-        getrusage(0, &mut ru);
-    }
-    (ru.ru_maxrss as u64) * 1024
 }

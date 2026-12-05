@@ -173,10 +173,6 @@ pub fn predicate_mask(raw: &[u8], count: usize, test: impl FnMut(&[u8]) -> bool)
     zform::column::matching(&open_column(raw, count)?, test).map_err(|e| e.to_string())
 }
 
-pub fn match_column_term(raw: &[u8], count: usize, target: &[u8], _zdec: &mut BlockDecoder) -> Result<Vec<usize>, String> {
-    Ok(predicate_mask(raw, count, |v| v == target)?.into_iter().enumerate().filter_map(|(r,m)| m.then_some(r)).collect())
-}
-
 pub(super) fn column_rows_where(raw: &[u8], count: usize, test: &dyn Fn(&[u8]) -> bool, _zdec: &mut BlockDecoder, keep: &mut [bool], deferred: &mut bool) -> Result<(), String> {
     col_rows_where(&open_column(raw, count)?, test, keep, deferred)
 }
