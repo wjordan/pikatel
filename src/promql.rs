@@ -1426,9 +1426,8 @@ fn put_u64(buf: &mut [u8], at: usize, mut n: u64, min_digits: usize) -> usize {
 }
 
 /// Writes Rust's shortest `{}` of `v` at `buf[at..]` (24 bytes suffice), or None to defer to the
-/// float formatter. For the fewest places d, the integer n nearest v*10^d that alone among its
-/// neighbours divides back to v (exactly: n and 10^d are exact, the quotient correctly rounded)
-/// is that representation.
+/// float formatter. serde_json picks the same shortest round-trip digits, except that it breaks
+/// ties to even as Go does; its exponent forms differ from `{}`, which never uses one.
 fn put_val(buf: &mut [u8], mut at: usize, v: f64) -> Option<usize> {
     if v.is_nan() || v.is_infinite() {
         let text: &[u8] = if v.is_nan() { b"NaN" } else if v > 0.0 { b"+Inf" } else { b"-Inf" };
@@ -1443,34 +1442,17 @@ fn put_val(buf: &mut [u8], mut at: usize, v: f64) -> Option<usize> {
     if a < (1u64 << 50) as f64 && (a as u64) as f64 == a {
         return Some(put_u64(buf, at, a as u64, 1));
     }
-    let (mut p, mut pow) = (1.0f64, 1u64);
-    for d in 0..=15 {
-        let x = a * p;
-        // Below 2^50 the rounded x is within one of the exact product, so the true nearest is a candidate.
-        if x >= (1u64 << 50) as f64 {
-            return None;
-        }
-        let n = (x + 0.5) as u64;
-        let (mut hits, mut m) = (0, 0);
-        for c in [n.wrapping_sub(1), n, n + 1] {
-            if c <= n + 1 && c as f64 / p == a {
-                (hits, m) = (hits + 1, c);
-            }
-        }
-        if hits > 1 {
-            return None;
-        }
-        if hits == 1 {
-            at = put_u64(buf, at, m / pow, 1);
-            if d > 0 {
-                buf[at] = b'.';
-                at = put_u64(buf, at + 1, m % pow, d);
-            }
-            return Some(at);
-        }
-        (p, pow) = (p * 10.0, pow * 10);
+    let mut digits = [0u8; 32];
+    let mut w = &mut digits[..];
+    serde_json::to_writer(&mut w, &a).ok()?;
+    let len = 32 - w.len();
+    let text = &digits[..len];
+    if text.contains(&b'e') {
+        return None;
     }
-    None
+    let text = text.strip_suffix(b".0").unwrap_or(text);
+    buf[at..at + text.len()].copy_from_slice(text);
+    Some(at + text.len())
 }
 
 fn push_val(out: &mut String, v: f64) {
@@ -2217,6 +2199,25 @@ mod tests {
             let mut got = String::new();
             push_val(&mut got, v);
             assert_eq!(got, format!("{v}"));
+        }
+        // Random mantissas at every exponent where the digits are positional, and ratios.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || { state ^= state << 13; state ^= state >> 7; state ^= state << 17; state };
+        for i in 0..200_000u64 {
+            let bits = next();
+            let exponent = 1023 - 30 + (i % 90);
+            let v = match i % 3 {
+                0 => f64::from_bits((bits & ((1 << 52) - 1)) | (exponent << 52) | (bits & (1 << 63))),
+                1 => (bits % 100_000) as f64 / ((bits >> 32) % 1_000_000 + 1) as f64,
+                _ => f64::from_bits(bits),
+            };
+            if !v.is_finite() { continue; }
+            let (mut got, display) = (String::new(), format!("{v}"));
+            push_val(&mut got, v);
+            // Where two shortest digit strings are equally near, serde_json rounds half to even as Go
+            // does and Display does not; both read back as `v`.
+            assert_eq!(got.len(), display.len(), "{bits:#x}");
+            assert_eq!(got.parse::<f64>().map(f64::to_bits), Ok(v.to_bits()), "{bits:#x}");
         }
         for (ms, expected) in [(0, "0"), (-1, "-0.001"), (999, "0.999"), (-1000, "-1"),
             (1010, "1.01"), (1100, "1.1"), (i64::MIN, "-9223372036854775.808"),
