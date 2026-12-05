@@ -79,12 +79,9 @@ pub(super) fn plan_groups(series: &[SeriesRef<'_>]) -> Vec<Vec<usize>> {
     groups
 }
 
-fn exact_count(v: f64) -> Option<u64> {
-    if !v.is_finite() || v.is_sign_negative() || v > MAX_EXACT_COUNT as f64 {
-        return None;
-    }
-    let n = v as u64;
-    ((n as f64).to_bits() == v.to_bits()).then_some(n)
+/// A nonnegative integer within 2^53, where the signed conversion is exact.
+fn exact_count(v: f64) -> bool {
+    (0.0..=MAX_EXACT_COUNT as f64).contains(&v) && !v.is_sign_negative() && v as i64 as f64 == v
 }
 
 /// A group must save total bytes and bound the bytes fetched for even its smallest
@@ -118,12 +115,10 @@ pub(super) fn encode_group(
         if samples.len() != n || members[..member].iter().any(|&(other, _)| other == ordinal) {
             return Ok(None);
         }
-        for (row, sample) in samples.iter().enumerate() {
-            if sample.t != members[0].1[row].t {
-                return Ok(None);
-            }
-            let Some(count) = exact_count(sample.v) else { return Ok(None) };
-            if member > 0 && count < exact_count(members[member - 1].1[row].v).unwrap() {
+        // The previous member's values passed `exact_count`, so comparing as floats is exact.
+        let below = members[member.saturating_sub(1)].1;
+        for ((sample, first), prev) in samples.iter().zip(members[0].1).zip(below) {
+            if sample.t != first.t || !exact_count(sample.v) || sample.v < prev.v {
                 return Ok(None);
             }
         }
@@ -221,7 +216,7 @@ pub(super) fn decode_group_many(
         return Err("histogram timestamp count mismatch".into());
     }
     let mut values = decode_values(streams[0].1, n, None)?;
-    if values.len() != n || values.iter().any(|&v| exact_count(v).is_none()) {
+    if values.len() != n || values.iter().any(|&v| !exact_count(v)) {
         return Err("invalid histogram absolute counts".into());
     }
     let mut out = Vec::with_capacity(ordinals.len());
@@ -230,7 +225,7 @@ pub(super) fn decode_group_many(
     }
     for &(id, bytes) in &streams[1..=selected] {
         let next = decode_values(bytes, n, Some(&values))?;
-        if next.len() != n || next.iter().zip(&values).any(|(&v, &previous)| exact_count(v).is_none() || v < previous) {
+        if next.len() != n || next.iter().zip(&values).any(|(&v, &previous)| !exact_count(v) || v < previous) {
             return Err("invalid cumulative histogram counts".into());
         }
         values = next;
@@ -334,6 +329,8 @@ mod tests {
             vec![Sample { t: 0, v: 1.0 }, Sample { t: 2, v: 3.0 }],
             vec![Sample { t: 0, v: 1.0 }],
             vec![Sample { t: 0, v: 1.0 }, Sample { t: 1, v: f64::INFINITY }],
+            vec![Sample { t: 0, v: 1.0 }, Sample { t: 1, v: f64::NAN }],
+            vec![Sample { t: 0, v: 1.0 }, Sample { t: 1, v: (MAX_EXACT_COUNT + 2) as f64 }],
         ] {
             let members = [(0, first.as_slice()), (1, second.as_slice())];
             assert!(encode_group(&members, |_| panic!("invalid time"), |_, _| panic!("invalid values")).unwrap().is_none());
