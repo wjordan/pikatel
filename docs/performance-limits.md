@@ -40,9 +40,9 @@ engine limit.
 **A warm log query that asks for new labels or terms is two dependent rounds**: a block
 page and a codec filter page, then the lines they point to (1 GB term, any-of and newest:
 4 to 8 rounds over three draws, none of it re-fetched bytes). Reading ahead of the index
-costs fetched bytes. A cold line read is the object tail, then blocks and lines together:
-the tail carries the codec's directory pages (0.1 to 1.3 KB per codec block), and count
-queries read a shorter tail without them. A time window asks for its lines before it has
+costs fetched bytes. A cold line read is the object tail (with the disk cache, the whole
+object up to two of its 1 MiB blocks), then blocks and lines; the tail carries the codec's
+directory pages (0.1 to 1.3 KB per codec block), count queries a shorter one. A time window asks for its lines before it has
 block times, so a block the window cuts is fetched whole (gharchive 20k `time_window`
 cold 1.10 to 1.69 MB, for one round fewer).
 

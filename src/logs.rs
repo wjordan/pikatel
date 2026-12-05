@@ -2047,6 +2047,22 @@ impl LogsStore {
         Ok(self.fetch_bounded(om, &[(off, len)], None, &[], grow)?.pop().expect("one range read"))
     }
 
+    /// `range_in` for an object's tail. When the disk cache would read the object in two of its
+    /// blocks or fewer, a tail not in memory first brings the whole object to disk in the round
+    /// it costs anyway, so its later reads cost none. Only the tail enters memory: a view
+    /// holding more makes the codec expand pages the query never reads.
+    fn tail_in(&self, om: &ObjMeta, off: u64, len: u64, grow: (u64, u64)) -> Result<Piece, String> {
+        let bucket = self.engine.bucket();
+        let unit = bucket.range_read_unit(&om.key, om.size);
+        if unit > 1 && om.size <= 2 * unit && off >= unit.min(om.size) {
+            let held = merged(self.cache.pieces(&om.key, off, len).into_iter().map(|(o, b)| (o, o + b.len() as u64)));
+            if !uncovered(&held, off, off + len).is_empty() {
+                bucket.get_range(&om.key, 0, om.size).map_err(|e| e.to_string())?;
+            }
+        }
+        self.range_in(om, off, len, grow)
+    }
+
     fn fetch_ranges(&self, om: &ObjMeta, ranges: &[(u64, u64)]) -> Result<Vec<Piece>, String> {
         self.fetch_bounded(om, ranges, None, &[], ANYWHERE)
     }
@@ -2243,7 +2259,7 @@ impl LogsStore {
         }
         let want = (om.idx_len + TSLOG_FOOTER_LEN as u64).max(4096).min(size);
         let tail_off = size - want;
-        let tail = self.range(om, tail_off, want)?;
+        let tail = self.tail_in(om, tail_off, want, ANYWHERE)?;
         let planned = !self.whole_open.load(std::sync::atomic::Ordering::Relaxed);
         let view = match planned.then(|| self.open_planned(om, &tail)).transpose()?.flatten() {
             Some(v) => v,
