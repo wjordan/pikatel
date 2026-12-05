@@ -152,10 +152,9 @@ pub(super) fn parse_json_depth(b: &[u8], pos: &mut usize, depth: usize) -> Resul
     parse_value::<64>(b, pos, depth)
 }
 
-/// Parses the scalar fields of a log object and its immediate child objects. Deeper values and
-/// arrays follow the same syntax and depth checks without materializing their contents.
-pub fn parse_log_fields(b: &[u8], pos: &mut usize) -> Result<JsonVal, String> {
-    parse_value::<2>(b, pos, 0)
+/// Checks and passes over a value at `depth` as `parse_json_val` would, keeping nothing.
+pub fn skip_json_value(b: &[u8], pos: &mut usize, depth: usize) -> Result<(), String> {
+    parse_value::<0>(b, pos, depth).map(drop)
 }
 
 fn parse_value<const KEEP_DEPTH: usize>(b: &[u8], pos: &mut usize, depth: usize) -> Result<JsonVal, String> {

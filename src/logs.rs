@@ -14,6 +14,7 @@ use crate::text::{term_index, CompactOpts, ProjText, Target, TimeUnit};
 use crate::storage::{
     Engine, EngineConfig, FetchPolicy, LEVEL_DRAFT, LEVEL_RAW, MergeJob, ObjMeta, ObjectStore, SignalCodec, StoreError,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 pub use crate::log_fields::{Fields, FieldsBuilder};
@@ -347,30 +348,209 @@ pub fn extract_json_into(line: &str, fields: &mut Fields) {
 }
 
 fn derive_fields(line: &str, fields: &mut Fields) -> bool {
-    let mut derived = BTreeMap::new();
-    let reproducible = extract_json_beside(line, fields, &mut derived);
-    if !derived.is_empty() {
-        fields.extend(derived);
+    let Some(members) = json_members(line) else { return true };
+    let dotted = members.iter().any(|m| m.key.contains('.'));
+    if !dotted && fields.is_empty() {
+        let mut b = crate::log_fields::FieldsBuilder::with_capacity(line.len(), members.len());
+        emit_members(&members, &Fields::default(), &mut b, false);
+        *fields = b.finish().0;
+    } else {
+        let mut derived = BTreeMap::new();
+        emit_members(&members, fields, &mut derived, dotted);
+        if !derived.is_empty() {
+            fields.extend(derived);
+        }
     }
-    reproducible
+    !dotted
 }
 
 /// `auto_extract_json_fields` as if `fields` also held `existing`.
 fn extract_json_beside(line: &str, existing: &Fields, fields: &mut BTreeMap<String, String>) -> bool {
-    let trimmed = line.trim();
-    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
-        return true;
+    let Some(members) = json_members(line) else { return true };
+    let dotted = members.iter().any(|m| m.key.contains('.'));
+    emit_members(&members, existing, fields, dotted);
+    !dotted
+}
+
+/// A root member of a JSON log line, reduced to what fields are derived from.
+struct Member<'a> {
+    key: Cow<'a, str>,
+    val: MemberVal<'a>,
+}
+
+enum MemberVal<'a> {
+    Text(Cow<'a, str>),
+    /// An object's members, each with its text if it is a scalar.
+    Obj(Vec<(Cow<'a, str>, Option<Cow<'a, str>>)>),
+    Other,
+}
+
+/// The root members of a line that is a JSON object, each repeated key keeping its last
+/// value. Builds no tree: values below the second level are checked and passed over.
+fn json_members(line: &str) -> Option<Vec<Member<'_>>> {
+    let s = line.trim();
+    if !s.starts_with('{') || !s.ends_with('}') {
+        return None;
     }
-    let mut pos = 0usize;
-    let Ok(val) = crate::text::parse_log_fields(trimmed.as_bytes(), &mut pos) else {
-        return true;
+    let mut pos = 1;
+    let mut members = Vec::new();
+    json_object(s, &mut pos, 0, |s, pos, key| {
+        let val = match s.as_bytes().get(*pos) {
+            Some(b'{') => {
+                *pos += 1;
+                let mut subs = Vec::new();
+                json_object(s, pos, 1, |s, pos, key| Ok(subs.push((key, json_value_text(s, pos, 2)?))))?;
+                keep_last(&mut subs, |(k, _)| k);
+                MemberVal::Obj(subs)
+            }
+            _ => json_value_text(s, pos, 1)?.map_or(MemberVal::Other, MemberVal::Text),
+        };
+        members.push(Member { key, val });
+        Ok(())
+    }).ok()?;
+    keep_last(&mut members, |m| &m.key);
+    Some(members)
+}
+
+/// Calls `member` with each key of the object at `depth` whose `{` precedes `pos`, positioned
+/// at the key's value after whitespace; it must consume the value.
+fn json_object<'a>(s: &'a str, pos: &mut usize, depth: usize,
+    mut member: impl FnMut(&'a str, &mut usize, Cow<'a, str>) -> Result<(), String>) -> Result<(), String> {
+    use crate::text::skip_ws;
+    let b = s.as_bytes();
+    skip_ws(b, pos);
+    if b.get(*pos) == Some(&b'}') {
+        *pos += 1;
+        return Ok(());
+    }
+    loop {
+        let key = json_str(s, pos)?;
+        skip_ws(b, pos);
+        if b.get(*pos) != Some(&b':') {
+            return Err("expected ':'".into());
+        }
+        *pos += 1;
+        if depth + 1 >= 64 { return Err("JSON nesting exceeds 64 levels".into()); }
+        skip_ws(b, pos);
+        if *pos >= b.len() { return Err("EOF in JSON".into()); }
+        member(s, pos, key)?;
+        skip_ws(b, pos);
+        match b.get(*pos) {
+            Some(b',') => *pos += 1,
+            Some(b'}') => { *pos += 1; return Ok(()); }
+            _ => return Err("expected ',' or '}'".into()),
+        }
+    }
+}
+
+/// A JSON string, borrowed from `s` when it has no escapes.
+fn json_str<'a>(s: &'a str, pos: &mut usize) -> Result<Cow<'a, str>, String> {
+    let b = s.as_bytes();
+    crate::text::skip_ws(b, pos);
+    if b.get(*pos) == Some(&b'"') {
+        let start = *pos + 1;
+        if let Some(n) = b[start..].iter().position(|&c| c == b'"' || c == b'\\') && b[start + n] == b'"' {
+            *pos = start + n + 1;
+            return Ok(Cow::Borrowed(&s[start..start + n]));
+        }
+    }
+    crate::text::parse_json_str(b, pos).map(Cow::Owned)
+}
+
+/// The derived text of the value at `pos`, which is at `depth` and not an object at depth 1:
+/// strings of at most 256 bytes, numbers and booleans.
+fn json_value_text<'a>(s: &'a str, pos: &mut usize, depth: usize) -> Result<Option<Cow<'a, str>>, String> {
+    let b = s.as_bytes();
+    Ok(match b[*pos] {
+        b'"' => Some(json_str(s, pos)?).filter(|t| t.len() <= 256),
+        b'{' | b'[' => {
+            crate::text::skip_json_value(b, pos, depth)?;
+            None
+        }
+        b't' => { *pos += 4; Some(Cow::Borrowed("true")) }
+        b'f' => { *pos += 5; Some(Cow::Borrowed("false")) }
+        b'n' => { *pos += 4; None }
+        _ => {
+            let start = *pos;
+            while *pos < b.len() && matches!(b[*pos], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
+                *pos += 1;
+            }
+            let n = &s[start..*pos];
+            // A plain decimal that `json_scalar_text` would print back unchanged.
+            if !n.is_empty() && n.len() <= 19 && n.bytes().all(|c| c.is_ascii_digit()) && (n.len() == 1 || !n.starts_with('0')) {
+                Some(Cow::Borrowed(n))
+            } else {
+                let f = n.parse::<f64>().unwrap_or(0.0);
+                let num = crate::text::JsonVal::Num(n.parse().unwrap_or(f as i64), n.parse().unwrap_or(f as u64), f);
+                json_scalar_text(&num).map(Cow::Owned)
+            }
+        }
+    })
+}
+
+/// Drops all but the last of each run of items with equal keys, as a map insert would.
+fn keep_last<T>(items: &mut Vec<T>, key: impl Fn(&T) -> &str) {
+    let n = items.len();
+    let unique = if n <= 16 {
+        (0..n).all(|i| items[i + 1..].iter().all(|later| key(later) != key(&items[i])))
+    } else {
+        let mut seen = HashSet::with_capacity(n);
+        items.iter().all(|t| seen.insert(key(t)))
     };
-    if let Some(obj) = val.as_obj() {
-        let dotted = obj.keys().any(|key| key.contains('.'));
-        extract_json_obj_fields(obj, existing, fields, dotted);
-        return !dotted;
+    if unique { return; }
+    let mut seen = HashSet::new();
+    let mut keep: Vec<bool> = items.iter().rev().map(|t| seen.insert(key(t))).collect();
+    drop(seen);
+    keep.reverse();
+    let mut keep = keep.into_iter();
+    items.retain(|_| keep.next().unwrap_or(true));
+}
+
+/// Where derived fields go; `has` is only asked when a key may already be there.
+trait FieldSink {
+    fn is_empty(&self) -> bool;
+    fn has(&self, key: &str) -> bool;
+    fn put(&mut self, key: &str, value: &str);
+}
+
+impl FieldSink for BTreeMap<String, String> {
+    fn is_empty(&self) -> bool { BTreeMap::is_empty(self) }
+    fn has(&self, key: &str) -> bool { self.contains_key(key) }
+    fn put(&mut self, key: &str, value: &str) { self.insert(key.to_owned(), value.to_owned()); }
+}
+
+impl FieldSink for crate::log_fields::FieldsBuilder {
+    fn is_empty(&self) -> bool { crate::log_fields::FieldsBuilder::is_empty(self) }
+    fn has(&self, key: &str) -> bool { self.contains_key(key) }
+    fn put(&mut self, key: &str, value: &str) { self.push(key, value); }
+}
+
+/// Root scalars as their key, an object's scalars as `key.member`, leaving keys `fields` or
+/// `existing` hold.
+fn emit_members(members: &[Member], existing: &Fields, fields: &mut impl FieldSink, dotted: bool) {
+    let can_collide = dotted || !fields.is_empty() || !existing.is_empty();
+    let has = |fields: &dyn FieldSink, k: &str| can_collide && (fields.has(k) || existing.contains_key(k));
+    let fields = fields as &mut dyn FieldSink;
+    let mut order: Vec<&Member> = members.iter().collect();
+    // A longer literal prefix is more specific when several paths flatten to the same key.
+    if dotted { order.sort_by_key(|m| std::cmp::Reverse(m.key.len())); }
+    let mut path = String::new();
+    for m in order {
+        if m.key.is_empty() || has(&*fields, &m.key) {
+            continue;
+        }
+        match &m.val {
+            MemberVal::Obj(subs) => for (sk, sv) in subs {
+                path.clear();
+                path.extend([&m.key[..], ".", sk]);
+                if let Some(t) = sv && !has(&*fields, &path) {
+                    fields.put(&path, t);
+                }
+            },
+            MemberVal::Text(t) => fields.put(&m.key, t),
+            MemberVal::Other => {}
+        }
     }
-    true
 }
 
 /// A longer literal prefix is more specific when several paths flatten to the same key.
@@ -389,25 +569,15 @@ fn extract_json_obj_fields(
     fields: &mut BTreeMap<String, String>,
     dotted: bool,
 ) {
-    let can_collide = dotted || !fields.is_empty() || !existing.is_empty();
-    let has = |fields: &BTreeMap<String, String>, k: &str| can_collide && (fields.contains_key(k) || existing.contains_key(k));
-    for (k, v) in log_members(obj.iter(), dotted) {
-        if k.is_empty() || has(fields, k) {
-            continue;
-        }
-        if let crate::text::JsonVal::Obj(sub) = v {
-            for (sk, sv) in sub {
-                let dotted = format!("{}.{}", k, sk);
-                if !has(fields, &dotted) {
-                    if let Some(t) = json_field_text(sv) {
-                        fields.insert(dotted, t);
-                    }
-                }
-            }
-        } else if let Some(t) = json_field_text(v) {
-            fields.insert(k.clone(), t);
-        }
-    }
+    let text = |v| json_field_text(v).map(Cow::Owned);
+    let members: Vec<Member> = obj.iter().map(|(k, v)| Member {
+        key: Cow::Borrowed(k),
+        val: match v {
+            crate::text::JsonVal::Obj(sub) => MemberVal::Obj(sub.iter().map(|(sk, sv)| (Cow::Borrowed(&sk[..]), text(sv))).collect()),
+            v => text(v).map_or(MemberVal::Other, MemberVal::Text),
+        },
+    }).collect();
+    emit_members(&members, existing, fields, dotted);
 }
 
 pub(crate) fn parse_derived_json_lexeme(raw: &[u8]) -> Option<String> {
@@ -3954,6 +4124,61 @@ mod tests {
         let bm25 = store.bm25_search("t", "replica timeout", 0, 2, &[], 1).unwrap();
         let hybrid = store.hybrid_search("t", "replica timeout", 0, 2, &[], 1).unwrap();
         assert_eq!((bm25[0].entry.t, hybrid[0].entry.t), (1, 1));
+    }
+
+    #[test]
+    fn streamed_json_fields_match_the_parsed_tree() {
+        use crate::text::JsonVal;
+        // Derivation from a whole parsed tree, as a map keeps repeated keys.
+        fn reference(line: &str, existing: &BTreeMap<String, String>) -> (BTreeMap<String, String>, bool) {
+            let mut out = BTreeMap::new();
+            let t = line.trim();
+            if !t.starts_with('{') || !t.ends_with('}') { return (out, true); }
+            let Ok(JsonVal::Obj(obj)) = crate::text::parse_json_val(t.as_bytes(), &mut 0) else { return (out, true) };
+            let dotted = obj.keys().any(|k| k.contains('.'));
+            let mut keys: Vec<&String> = obj.keys().collect();
+            keys.sort_by_key(|k| std::cmp::Reverse(k.len()));
+            let has = |out: &BTreeMap<String, String>, k: &str| out.contains_key(k) || existing.contains_key(k);
+            for k in keys {
+                if k.is_empty() || has(&out, k) { continue; }
+                match &obj[k] {
+                    JsonVal::Obj(sub) => for (sk, sv) in sub {
+                        let path = format!("{k}.{sk}");
+                        if let (false, Some(t)) = (has(&out, &path), json_field_text(sv)) { out.insert(path, t); }
+                    },
+                    v => if let Some(t) = json_field_text(v) { out.insert(k.clone(), t); },
+                }
+            }
+            (out, !dotted)
+        }
+        let long = "x".repeat(257);
+        let lines = [
+            r#"{"a":"x","b":1,"c":{"d":2,"e":"y","f":[1,{"g":3}],"h":{"i":4},"j":null,"k":true},"l":false,"m":null,"n":[{"o":1}]}"#.to_string(),
+            r#" {"a":1,"a":{"b":2},"c":{"d":1,"d":"two"},"e":{"f":1},"e":"flat"} "#.into(),
+            r#"{"n":[-0, 1e3, 007, 1.5, -12, 12345678901234567890, 1234567890123456789, 0, 2.50, -1e400, 1e400]}"#.into(),
+            r#"{"a":-0,"b":1e3,"c":007,"d":1.5,"e":-12,"f":12345678901234567890,"g":1234567890123456789,"h":0,"i":2.50,"j":-1e400,"k":"","l":}"#.into(),
+            r#"{"esc\"k":"vé\n","u":"😀","raw":"é","s":"a\/b"}"#.into(),
+            format!(r#"{{"long":"{long}","ok":"{}","sub":{{"long":"{long}"}}}}"#, &long[..256]),
+            r#"{"a.b":1,"a":{"b":2,"c":3},"x":{"y.z":4},"x.y":{"z":5}}"#.into(),
+            r#"{"":1,"e":{"":2}}"#.into(),
+            r#"{"a":1} {"b":2}"#.into(), r#"{"a":1,}"#.into(), r#"{"a" 1}"#.into(), r#"{"a":tru,"b":1}"#.into(),
+            r#"{"a":{"b":{"c":"\uZZZZ"}}}"#.into(), r#"{"a":"\u12"}"#.into(), r#"{}"#.into(), r#"{"a":{}}"#.into(),
+            format!(r#"{{"deep":{}1{}}}"#, "[".repeat(70), "]".repeat(70)), "not json".into(), r#"{"a":"x"#.into(),
+            format!("{{{}}}", (0..40).map(|i| format!(r#""k{}":{i}"#, i % 23)).collect::<Vec<_>>().join(",")),
+        ];
+        for line in &lines {
+            for existing in [BTreeMap::new(), BTreeMap::from([("a".to_string(), "e".to_string()), ("c.d".into(), "e".into())])] {
+                let (want, repro) = reference(line, &existing);
+                let mut got = BTreeMap::new();
+                let got_repro = extract_json_beside(line, &existing.clone().into(), &mut got);
+                assert_eq!((&got, got_repro), (&want, repro), "{line}");
+                let mut fields: Fields = existing.clone().into();
+                assert_eq!(derive_fields(line, &mut fields), repro, "{line}");
+                let mut all = existing.clone();
+                all.extend(want.clone());
+                assert!(fields.iter().eq(all.iter().map(|(k, v)| (k.as_str(), v.as_str()))), "{line}");
+            }
+        }
     }
 
     #[test]
