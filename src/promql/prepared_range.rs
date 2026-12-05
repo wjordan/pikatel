@@ -138,11 +138,11 @@ fn aggregate(
         streamed_memory.charge(256usize.saturating_add(crate::metrics::labels_memory(&series.labels).saturating_mul(2))
             .saturating_add(steps_bytes)).map_err(StoreError::ResourceExhausted)?;
         let labels = series.labels.iter().filter(|(name, _)| grouped(name)).cloned().collect();
-        // A counter that never falls has no reset in any window, so none is scanned for one:
-        // overlapping windows would each walk the same samples again.
-        let steady = matches!(function, Func::Rate | Func::Increase) && !samples.windows(2).any(|p| p[1].v < p[0].v);
+        // Counter resets are found once, not by every overlapping window walking its samples.
+        let counter = matches!(function, Func::Rate | Func::Increase);
+        let resets: Vec<usize> = if counter { (1..samples.len()).filter(|&i| samples[i].v < samples[i - 1].v).collect() } else { Vec::new() };
         let mut values = Vec::with_capacity(steps);
-        let (mut left, mut right) = (0, 0);
+        let (mut left, mut right, mut first_reset, mut end_reset) = (0, 0, 0, 0);
         let mut t = start;
         for index in 0..steps {
             let hi = t - selector.offset;
@@ -151,8 +151,14 @@ fn aggregate(
             right = right.max(left);
             while right < samples.len() && samples[right].t <= hi { right += 1; }
             let window = &samples[left..right];
-            values.push(if steady { extrapolated_over(window, lo, hi, true, *function == Func::Rate, false) }
-                        else { range_fn(*function, window, lo, hi) });
+            values.push(if counter {
+                // A reset at i lies inside the window when left < i < right.
+                while first_reset < resets.len() && resets[first_reset] <= left { first_reset += 1; }
+                end_reset = end_reset.max(first_reset);
+                while end_reset < resets.len() && resets[end_reset] < right { end_reset += 1; }
+                let inside = resets[first_reset..end_reset].iter().map(|&i| samples[i - 1].v);
+                extrapolated_over(window, lo, hi, true, *function == Func::Rate, inside)
+            } else { range_fn(*function, window, lo, hi) });
             if index + 1 != steps { t += step; }
         }
         Ok(Some(Contribution { labels, values }))
@@ -263,6 +269,17 @@ mod tests {
             assert!(result[0].1.iter().any(|(_, v)| v.is_infinite()));
             assert!(result[0].1.iter().any(|(_, v)| v.is_nan()));
             check(&store, "sum(rate(failed[20s] offset 10s)) / sum(rate(total[35s]))", 90_000, 10_000);
+        }
+    }
+
+    #[test]
+    fn prepared_rates_match_generic_with_several_resets_per_window() {
+        let store = MetricsStore::new(MemBucket::new(), EngineConfig::default(), 1 << 20);
+        let samples = (0..40).map(|i| Sample { t: i * 1000, v: (i % 7 * 3 + i % 3) as f64 + 0.1 }).collect();
+        store.append("t", &[SeriesData { labels: vec![("__name__".into(), "c".into())], samples }]);
+        store.flush("t").unwrap();
+        for source in ["sum(rate(c[9s]))", "sum(increase(c[20s]))", "sum(rate(c[3s] offset 2s))"] {
+            check(&store, source, 45_000, 1000);
         }
     }
 

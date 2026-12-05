@@ -766,24 +766,19 @@ fn go_min(a: f64, b: f64) -> f64 {
 /// Prometheus `extrapolatedRate`: counter-reset correction, then extrapolation of the sampled
 /// interval to the window edges (capped at half a sample interval, and at the counter's zero point).
 fn extrapolated(w: &[Sample], lo: i64, hi: i64, counter: bool, per_sec: bool) -> Option<f64> {
-    extrapolated_over(w, lo, hi, counter, per_sec, counter)
+    let resets = w.windows(2).filter(|p| counter && p[1].v < p[0].v).map(|p| p[0].v);
+    extrapolated_over(w, lo, hi, counter, per_sec, resets)
 }
 
-/// `extrapolated`, looking for counter resets only where `resets` says `w` may hold one.
-fn extrapolated_over(w: &[Sample], lo: i64, hi: i64, counter: bool, per_sec: bool, resets: bool) -> Option<f64> {
+/// `extrapolated`, given the value before each counter reset in `w`, in order.
+fn extrapolated_over(w: &[Sample], lo: i64, hi: i64, counter: bool, per_sec: bool, resets: impl Iterator<Item = f64>) -> Option<f64> {
     if w.len() < 2 {
         return None;
     }
     let (first, last) = (w[0], w[w.len() - 1]);
     let mut result = last.v - first.v;
-    if resets {
-        let mut prev = first.v;
-        for s in &w[1..] {
-            if s.v < prev {
-                result += prev;
-            }
-            prev = s.v;
-        }
+    for prev in resets {
+        result += prev;
     }
     let sampled = (last.t - first.t) as f64 / 1000.0;
     let avg = sampled / (w.len() - 1) as f64;
