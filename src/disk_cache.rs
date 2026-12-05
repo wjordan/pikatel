@@ -9,7 +9,7 @@ use crate::storage::{ObjectInfo, ObjectStore, StoreError, StoreStats};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -458,6 +458,20 @@ impl DiskCache {
         Ok(())
     }
 
+    fn admit(&self, hash: [u8; 16], data: &[u8]) {
+        let chunks = data.chunks(self.block_size as usize);
+        let total = chunks.len();
+        for (idx, chunk) in chunks.enumerate() {
+            let _ = self.store_block(BlockId { hash, idx: idx as u64 }, chunk, idx + 1 == total);
+        }
+    }
+
+    /// A flushed object is read back by compaction and by queries of recent data, so a write
+    /// admits it; compaction's own outputs run without fill and are left to queries.
+    fn admits_write(&self, key: &str, len: u64) -> bool {
+        len > 0 && len <= self.max && fill_allowed() && immutable_object_key(key)
+    }
+
     fn write_temp(&self, payload: &[u8]) -> io::Result<PathBuf> {
         let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
         let path = self.dir.join("tmp").join(format!("blk-{}-{seq}", std::process::id()));
@@ -672,13 +686,8 @@ impl ObjectStore for DiskCache {
             self.bypassed.fetch_add(1, Ordering::Relaxed);
             return Ok(data);
         }
-        let bs = self.block_size as usize;
-        let chunks = data.chunks(bs);
-        let total = chunks.len();
-        for (idx, chunk) in chunks.enumerate() {
-            let _ = self.store_block(BlockId { hash, idx: idx as u64 }, chunk, idx + 1 == total);
-            self.misses.fetch_add(1, Ordering::Relaxed);
-        }
+        self.admit(hash, &data);
+        self.misses.fetch_add(data.len().div_ceil(self.block_size as usize) as u64, Ordering::Relaxed);
         Ok(data)
     }
 
@@ -797,7 +806,11 @@ impl ObjectStore for DiskCache {
     }
 
     fn put(&self, key: &str, data: &[u8]) -> Result<(), StoreError> {
-        self.inner.put(key, data)
+        self.inner.put(key, data)?;
+        if self.admits_write(key, data.len() as u64) {
+            self.admit(key_hash(key), data);
+        }
+        Ok(())
     }
 
     fn get_tagged(&self, key: &str) -> Result<(Vec<u8>, String), StoreError> {
@@ -809,7 +822,23 @@ impl ObjectStore for DiskCache {
     }
 
     fn put_file(&self, key: &str, path: &Path, memory: &Arc<crate::resources::Budget>) -> Result<(), StoreError> {
-        self.inner.put_file(key, path, memory)
+        self.inner.put_file(key, path, memory)?;
+        let Ok(len) = fs::metadata(path).map(|m| m.len()) else { return Ok(()) };
+        if !self.admits_write(key, len) {
+            return Ok(());
+        }
+        let bs = self.block_size;
+        let (Ok(_charge), Ok(mut file)) = (memory.reserve(bs), File::open(path)) else { return Ok(()) };
+        let hash = key_hash(key);
+        let mut buf = vec![0; bs as usize];
+        let total = len.div_ceil(bs);
+        for idx in 0..total {
+            let n = (len - idx * bs).min(bs) as usize;
+            if file.read_exact(&mut buf[..n]).is_err() || self.store_block(BlockId { hash, idx }, &buf[..n], idx + 1 == total).is_err() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>, StoreError> {
@@ -1152,6 +1181,32 @@ mod tests {
         let b2 = without_fill(|| cache.get_range(&k2, 500, 500).unwrap());
         assert_eq!(b2, &[2u8; 500]);
         assert_eq!(metered.stats().range_get, reqs);
+
+        drop(cache);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn written_objects_are_admitted_unless_written_without_fill() {
+        let dir = temp_dir("write");
+        let metered = MeteredStore::new(MemBucket::new());
+        let cache = DiskCache::open_with_block_size(metered.clone(), dir.clone(), 64 * 1024, 4096).unwrap();
+        let data: Vec<u8> = (0..10_000).map(|i| (i * 7) as u8).collect();
+        cache.put(&obj_key(1), &data).unwrap();
+        let spool = dir.join("spool");
+        fs::write(&spool, &data).unwrap();
+        cache.put_file(&obj_key(2), &spool, &crate::resources::Budget::new(1 << 20)).unwrap();
+        without_fill(|| cache.put(&obj_key(3), &data)).unwrap();
+        assert_eq!(cache.disk_stats().blocks, 6);
+
+        // Compaction reads written objects from disk, ranged or whole.
+        for k in [obj_key(1), obj_key(2)] {
+            assert_eq!(without_fill(|| cache.get_range(&k, 0, data.len() as u64)).unwrap(), data);
+            assert_eq!(cache.get(&k).unwrap(), data);
+        }
+        assert_eq!((metered.stats().get, metered.stats().range_get), (0, 0));
+        assert_eq!(without_fill(|| cache.get_range(&obj_key(3), 0, 10)).unwrap(), &data[..10]);
+        assert_eq!(metered.stats().range_get, 1);
 
         drop(cache);
         let _ = fs::remove_dir_all(&dir);
