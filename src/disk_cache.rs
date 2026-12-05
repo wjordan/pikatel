@@ -475,23 +475,16 @@ impl DiskCache {
     fn write_temp(&self, payload: &[u8]) -> io::Result<PathBuf> {
         let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
         let path = self.dir.join("tmp").join(format!("blk-{}-{seq}", std::process::id()));
-        let mut buf = Vec::with_capacity(DISK_HEADER_LEN + payload.len());
-        buf.extend_from_slice(DISK_MAGIC);
-        buf.extend_from_slice(&(self.block_size as u32).to_le_bytes());
-        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        let mut header = [0u8; DISK_HEADER_LEN];
+        header[..4].copy_from_slice(DISK_MAGIC);
+        header[4..8].copy_from_slice(&(self.block_size as u32).to_le_bytes());
+        header[8..12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
         let page = (self.block_size as usize) / DISK_PAGES;
-        for p in 0..DISK_PAGES {
-            let start = p * page;
-            let crc = if start < payload.len() {
-                let end = (start + page).min(payload.len());
-                crc32c(&payload[start..end])
-            } else {
-                0
-            };
-            buf.extend_from_slice(&crc.to_le_bytes());
+        for (crc, page) in header[12..].chunks_exact_mut(4).zip(payload.chunks(page)) {
+            crc.copy_from_slice(&crc32c(page).to_le_bytes());
         }
-        buf.extend_from_slice(payload);
-        let write_res = File::create(&path).and_then(|mut f| f.write_all(&buf));
+        // Two writes rather than copying the block behind its header.
+        let write_res = File::create(&path).and_then(|mut f| f.write_all(&header).and_then(|()| f.write_all(payload)));
         if let Err(e) = write_res {
             let _ = fs::remove_file(&path);
             return Err(e);
