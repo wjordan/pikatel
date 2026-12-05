@@ -850,8 +850,9 @@ fn search(db: &UnifiedDb, tenant: &str, query: &str) -> Result<Resp, String> {
     let (min_t, max_t) = time_range(&p)?;
 
     // Phase one ranks traces by their latest matching span. With every predicate pushed down
-    // the ids stream off the stored column and the matched spans are counted in phase two;
-    // otherwise the spans are read as entries and counted here.
+    // the ids stream off the stored column and the matched spans are counted in phase two,
+    // or here when the limit leaves phase two no trace ids to narrow by; otherwise the spans
+    // are read as entries and counted here.
     let (q, name_eq, exact) = log_query(&preds, min_t, max_t, 0);
     // Per trace: latest matching span, and on the entries path the distinct matched spans.
     let mut by_tid: HashMap<Vec<u8>, (i64, Option<(MatchedSpans, BTreeSet<String>)>)> = HashMap::new();
@@ -871,12 +872,13 @@ fn search(db: &UnifiedDb, tenant: &str, query: &str) -> Result<Resp, String> {
             }
         }
     };
-    if exact {
+    let one_pass = exact && limit >= crate::traces::NARROW_IDS;
+    if exact && !one_pass {
         db.traces.logs_store().scan_fields_line_eq(tenant, &q, name_eq.as_deref(), &[F_TRACE_ID], None, &mut |_, t, v| {
             note(v[0], t, None);
             true
         })?;
-    } else {
+    } else if !exact {
         let fields = [F_TRACE_ID, crate::traces::F_SPAN_ID, F_DURATION];
         for sd in matching_spans(db, tenant, &preds, min_t, max_t, 0, Some(&fields))? {
             for e in &sd.entries {
@@ -892,8 +894,11 @@ fn search(db: &UnifiedDb, tenant: &str, query: &str) -> Result<Resp, String> {
             }
         }
     }
-    let mut cands: Vec<(String, i64, Option<MatchedSpans>)> =
-        by_tid.into_iter().map(|(tid, (t, m))| (String::from_utf8_lossy(&tid).into_owned(), t, m.map(|(m, _)| m))).collect();
+    let lossy = |tid: &[u8]| String::from_utf8_lossy(tid).into_owned();
+    let mut cands: Vec<(String, i64, Option<MatchedSpans>)> = match one_pass {
+        true => db.traces.matched_traces(tenant, &q, name_eq.as_deref(), spss)?.into_iter().map(|(tid, t, m)| (lossy(&tid), t, Some(m))).collect(),
+        false => by_tid.into_iter().map(|(tid, (t, m))| (lossy(&tid), t, m.map(|(m, _)| m))).collect(),
+    };
     cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     // Phase two summarises the top traces the limit still needs, and on the pushed-down path
@@ -906,7 +911,7 @@ fn search(db: &UnifiedDb, tenant: &str, query: &str) -> Result<Resp, String> {
         next += round.len();
         let ids: Vec<&str> = round.iter().map(|(tid, _, _)| tid.as_str()).collect();
         let found = db.traces.summarize_many(tenant, &ids)?;
-        let counted = match exact {
+        let counted = match exact && !one_pass {
             true => db.traces.matched_spans(tenant, &q, name_eq.as_deref(), &ids, ids.len() < cands.len(), spss)?,
             false => Vec::new(),
         };
@@ -1296,6 +1301,9 @@ mod tests {
             ("{ span.http.method = \"POST\" }", vec![]),
         ] {
             assert_eq!(search_ids(&db, &q(traceql)), want, "{traceql}");
+            // A limit of `NARROW_IDS` or more counts the matched spans in phase one.
+            let body = |limit: usize| dispatch(&db, "GET", "/api/search", &format!("{}&limit={limit}", q(traceql)), "default", "", b"").body;
+            assert_eq!(body(20), body(crate::traces::NARROW_IDS), "{traceql}");
         }
         assert_eq!(search_ids(&db, &format!("{}&limit=1", q("{}"))).len(), 1);
         let (s, e) = (T0 / 1_000_000_000, T0 / 1_000_000_000 + 1);

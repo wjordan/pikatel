@@ -194,6 +194,43 @@ pub(crate) fn list_span(spans: &mut Vec<MatchedSpan>, keep: usize, span: impl Fn
     spans.truncate(keep);
 }
 
+/// Up to this many trace ids, a matched-spans scan narrows its blocks by the ids' filters.
+pub(crate) const NARROW_IDS: usize = 64;
+
+const TALLY_FIELDS: [&str; 4] = [F_TRACE_ID, F_SPAN_ID, F_DURATION, "_msg"];
+
+/// Distinct matched spans per trace slot, from rows of `TALLY_FIELDS`.
+#[derive(Default)]
+struct SpanTally {
+    keep: usize,
+    matched: Vec<MatchedSpans>,
+    /// Per slot, span ids written as 16 hex digits by value; any other form in `seen` by its bytes.
+    seen_hex: Vec<crate::text::ingest_raw::HashSet64>,
+    seen: std::collections::HashSet<(usize, SpanIdKey)>,
+}
+
+impl SpanTally {
+    fn add(&mut self, i: usize, labels: &Labels, start_ns: i64, v: &[&[u8]]) {
+        let new = match hex16(v[1]) {
+            Some(id) if v[1].len() == 16 => self.seen_hex[i].insert(id),
+            _ => self.seen.insert((i, SpanIdKey::from_bytes(v[1]))),
+        };
+        if !new {
+            return;
+        }
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        let m = &mut self.matched[i];
+        m.count += 1;
+        list_span(&mut m.spans, self.keep, || MatchedSpan {
+            span_id: text(v[1]),
+            name: text(v[3]),
+            start_ns,
+            duration_ns: std::str::from_utf8(v[2]).ok().and_then(|s| s.parse().ok()).unwrap_or(0),
+            service: labels.iter().find(|(k, _)| k == "service.name").map_or(String::new(), |(_, v)| v.clone()),
+        }, start_ns, v[1]);
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SearchRequest {
     pub service: String,
@@ -826,33 +863,43 @@ impl TracesStore {
     /// `others` says the selection reaches traces beyond these. The scan is then narrowed to
     /// these, as it is for a few: a large set that is the whole selection would prune nothing.
     pub(crate) fn matched_spans(&self, tenant: &str, q: &LogQuery, name_eq: Option<&str>, trace_ids: &[&str], others: bool, keep: usize) -> Result<Vec<MatchedSpans>, StoreError> {
-        let narrow = (others || trace_ids.len() < 64).then_some((F_TRACE_ID, trace_ids));
+        let narrow = (others || trace_ids.len() < NARROW_IDS).then_some((F_TRACE_ID, trace_ids));
         let slot: ByteMap<&[u8], usize> = trace_ids.iter().enumerate().map(|(i, t)| (t.as_bytes(), i)).collect();
-        let mut matched = vec![MatchedSpans::default(); trace_ids.len()];
-        // Per trace, span ids written as 16 hex digits by value; any other form by its bytes.
-        let mut seen_hex = vec![crate::text::ingest_raw::HashSet64::default(); trace_ids.len()];
-        let mut seen = std::collections::HashSet::new();
-        let fields = [F_TRACE_ID, F_SPAN_ID, F_DURATION, "_msg"];
-        self.inner.scan_fields_line_eq(tenant, q, name_eq, &fields, narrow, &mut |labels, start_ns, v| {
-            let Some(&i) = slot.get(v[0]) else { return true };
-            let new = match hex16(v[1]) {
-                Some(id) if v[1].len() == 16 => seen_hex[i].insert(id),
-                _ => seen.insert((i, SpanIdKey::from_bytes(v[1]))),
-            };
-            if new {
-                let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
-                matched[i].count += 1;
-                list_span(&mut matched[i].spans, keep, || MatchedSpan {
-                    span_id: text(v[1]),
-                    name: text(v[3]),
-                    start_ns,
-                    duration_ns: std::str::from_utf8(v[2]).ok().and_then(|s| s.parse().ok()).unwrap_or(0),
-                    service: labels.iter().find(|(k, _)| k == "service.name").map_or(String::new(), |(_, v)| v.clone()),
-                }, start_ns, v[1]);
+        let mut tally = SpanTally { keep, matched: vec![MatchedSpans::default(); trace_ids.len()], ..Default::default() };
+        tally.seen_hex.resize_with(trace_ids.len(), Default::default);
+        self.inner.scan_fields_line_eq(tenant, q, name_eq, &TALLY_FIELDS, narrow, &mut |labels, start_ns, v| {
+            if let Some(&i) = slot.get(v[0]) {
+                tally.add(i, labels, start_ns, v);
             }
             true
         })?;
-        Ok(matched)
+        Ok(tally.matched)
+    }
+
+    /// As `matched_spans` for every trace the selection reaches, each with its latest matched
+    /// span start, in one scan.
+    pub(crate) fn matched_traces(&self, tenant: &str, q: &LogQuery, name_eq: Option<&str>, keep: usize) -> Result<Vec<(Vec<u8>, i64, MatchedSpans)>, StoreError> {
+        let (mut slot, mut latest): (ByteMap<Vec<u8>, usize>, Vec<i64>) = Default::default();
+        let mut tally = SpanTally { keep, ..Default::default() };
+        self.inner.scan_fields_line_eq(tenant, q, name_eq, &TALLY_FIELDS, None, &mut |labels, start_ns, v| {
+            if v[0].is_empty() {
+                return true;
+            }
+            let i = match slot.get(v[0]) {
+                Some(&i) => i,
+                None => {
+                    slot.insert(v[0].to_vec(), latest.len());
+                    latest.push(i64::MIN);
+                    tally.matched.push(MatchedSpans::default());
+                    tally.seen_hex.push(Default::default());
+                    latest.len() - 1
+                }
+            };
+            latest[i] = latest[i].max(start_ns);
+            tally.add(i, labels, start_ns, v);
+            true
+        })?;
+        Ok(slot.into_iter().map(|(id, i)| (id, latest[i], std::mem::take(&mut tally.matched[i]))).collect())
     }
 
     /// Two-phase Tempo-style trace search:
