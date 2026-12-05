@@ -320,15 +320,12 @@ mod tests {
     use super::*;
     use crate::server::dispatch;
     use crate::storage::MemBucket;
+    use crate::varint::append_uvarint as varint;
 
     const TA: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
     const TB: &str = "0000000000000000a1b2c3d4e5f60718";
     const T0: i64 = 1_700_000_000_000_000_000;
 
-    fn varint(out: &mut Vec<u8>, mut v: u64) {
-        while v >= 0x80 { out.push(v as u8 | 0x80); v >>= 7; }
-        out.push(v as u8);
-    }
     fn bytes(out: &mut Vec<u8>, num: u64, b: &[u8]) { varint(out, num << 3 | 2); varint(out, b.len() as u64); out.extend_from_slice(b); }
     fn uint(out: &mut Vec<u8>, num: u64, v: u64) { varint(out, num << 3); varint(out, v); }
     fn fixed(out: &mut Vec<u8>, num: u64, v: u64) { varint(out, num << 3 | 1); out.extend_from_slice(&v.to_le_bytes()); }

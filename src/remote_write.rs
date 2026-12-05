@@ -540,10 +540,7 @@ pub fn decode_v2(buf: &[u8]) -> Result<Batch, String> {
 /// Encodes series as an uncompressed 1.0 `WriteRequest`: the WAL and head representation
 /// for samples that did not arrive as remote-write (text exposition, tests).
 pub fn encode_v1(series: &[SeriesData]) -> Vec<u8> {
-    fn varint(out: &mut Vec<u8>, mut v: u64) {
-        while v >= 0x80 { out.push(v as u8 | 0x80); v >>= 7; }
-        out.push(v as u8);
-    }
+    use crate::varint::append_uvarint as varint;
     fn bytes_field(out: &mut Vec<u8>, num: u8, b: &[u8]) {
         out.push(num << 3 | 2);
         varint(out, b.len() as u64);
@@ -747,15 +744,9 @@ mod tests {
     use super::*;
     use crate::storage::MemBucket;
     use std::io::Read;
+    use crate::varint::append_uvarint as varint;
     use std::sync::Arc;
 
-    fn varint(out: &mut Vec<u8>, mut v: u64) {
-        while v >= 0x80 {
-            out.push(v as u8 | 0x80);
-            v >>= 7;
-        }
-        out.push(v as u8);
-    }
     fn bytes_field(out: &mut Vec<u8>, num: u64, b: &[u8]) {
         varint(out, num << 3 | 2);
         varint(out, b.len() as u64);
