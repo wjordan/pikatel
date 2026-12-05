@@ -218,10 +218,11 @@ pub fn decode_block_rows(
     cols: Option<&[&str]>,
     zdec: &mut BlockDecoder,
 ) -> Result<(Vec<i64>, Vec<Vec<u8>>, Vec<(String, Vec<Vec<u8>>)>), String> {
-    decode_block_rows_read(obj, b, sel, cols, zdec, None)
+    decode_block_rows_read(obj, b, sel, cols, zdec, None, &[])
 }
 
-/// `decode_block_rows`, given the lines of the selected rows when they were read already.
+/// `decode_block_rows`, given the lines of the selected rows when they were read already
+/// and the columns whose selected rows all hold one known value.
 pub fn decode_block_rows_read(
     obj: &mut TslogObject<'_>,
     b: usize,
@@ -229,6 +230,7 @@ pub fn decode_block_rows_read(
     cols: Option<&[&str]>,
     zdec: &mut BlockDecoder,
     mut read: Option<Vec<Vec<u8>>>,
+    known: &[(&str, &[u8])],
 ) -> Result<(Vec<i64>, Vec<Vec<u8>>, Vec<(String, Vec<Vec<u8>>)>), String> {
     let mut scratch = Vec::new();
     let e = &obj.entries[b];
@@ -254,6 +256,10 @@ pub fn decode_block_rows_read(
         }
         if name == "_msg" && let Some(lines) = &obj.lines {
             msgs = lines.records(&lines.rows(b, sel))?;
+            continue;
+        }
+        if name != "_msg" && let Some(&(_, v)) = known.iter().find(|k| k.0 == name) {
+            cols.push((name, vec![v.to_vec(); n]));
             continue;
         }
         let raw = obj.column_bytes(b, cr, &mut scratch, zdec)?;

@@ -432,3 +432,33 @@ fn rows_outside_the_span_are_left_out_before_their_lines_are_read() {
     .unwrap();
     assert_eq!(got, (20..=60).filter(|i| i % 7 == 3).collect::<Vec<i64>>());
 }
+
+#[test]
+fn field_equality_reads_back_the_stored_value_of_each_kept_row() {
+    let mut rows = RowSpool::new(Spool::memory());
+    for i in 0..40 {
+        let actor = if i % 5 == 0 { String::new() } else { format!("user{}", i % 3) };
+        let id = format!("{:016x}", i / 4);
+        rows.push(&[("service", "api")], i, b"line", &[("actor", actor.as_bytes()), ("trace", id.as_bytes())]).unwrap();
+    }
+    let view = NativeView::whole(encode(rows)).unwrap();
+    let blocks: Vec<_> = (0..view.blocks.len()).collect();
+    let read = |eqs: &[(&str, &[u8])]| {
+        let mut out = Vec::new();
+        view.decode_where(&blocks, eqs, &[], &[], (i64::MIN, i64::MAX), None, None, |_, (ts, _, cols), _| {
+            for (r, t) in ts.iter().enumerate() {
+                out.push((*t, cols.iter().map(|(n, v)| (n.clone(), v[r].clone())).collect::<Vec<_>>()));
+            }
+            true
+        }).unwrap();
+        out
+    };
+    let all = read(&[]);
+    for eqs in [&[("actor", b"user1".as_slice())][..], &[("trace", b"0000000000000003")], &[("actor", b"user2"), ("trace", b"0000000000000005")]] {
+        let expected: Vec<_> = all.iter().filter(|(_, cols)| eqs.iter().all(|(k, v)| {
+            cols.iter().any(|(n, x)| n == k && (x == v || x.is_empty()))
+        })).cloned().collect();
+        assert!(!expected.is_empty());
+        assert_eq!(read(eqs), expected);
+    }
+}

@@ -672,14 +672,15 @@ impl NativeView {
         #[cfg(any(test, feature = "test-support"))]
         let lines = if LEAF_SCAN.with(|c| c.get()) { lines } else { &[] };
         let wants_msg = |b: usize| cols.is_none_or(|c| c.contains(&"_msg")) && obj.entries[b].col_ranges.contains_key("_msg");
-        // By block, the rows it keeps (all when None).
-        let mut sels: Vec<Result<(Option<Vec<usize>>, Option<Left>), String>> = Vec::with_capacity(blocks.len());
+        // By block, the rows it keeps (all when None) and the equality columns those rows all match.
+        let mut sels: Vec<Result<(Option<Vec<usize>>, Option<Left>, Vec<(&str, &[u8])>), String>> = Vec::with_capacity(blocks.len());
         // The lines of every block's rows when they were read already.
         let mut read: Vec<Option<Vec<Vec<u8>>>> = vec![None; blocks.len()];
         for (i, &b) in blocks.iter().enumerate() {
             let read = &mut read[i];
             sels.push((|| {
                 let rows = obj.entries[b].count;
+                let mut known = Vec::new();
                 let mut keep: Option<Vec<bool>> = self.narrowed.get(&b).map(|sel| {
                     let mut k = vec![false; rows];
                     sel.iter().for_each(|&r| k[r] = true);
@@ -689,7 +690,9 @@ impl NativeView {
                     let Some(cr) = obj.entries[b].col_ranges.get(*col).copied() else { continue };
                     let raw = obj.column_bytes(b, cr, &mut scratch, &mut zdec)?;
                     let k = keep.get_or_insert_with(|| vec![true; rows]);
-                    column_rows_eq(&raw, rows, v, &mut zdec, k, &mut false)?;
+                    let mut deferred = false;
+                    column_rows_eq(&raw, rows, v, &mut zdec, k, &mut deferred)?;
+                    if !deferred { known.push((*col, *v)); }
                 }
                 let info = &self.blocks[b];
                 let outside = info.min_t < span.0 || info.max_t > span.1;
@@ -750,7 +753,7 @@ impl NativeView {
                         None => (0..rows).map(line).collect::<Result<_, _>>()?,
                     });
                 }
-                Ok((sel, left))
+                Ok((sel, left, known))
             })());
         }
         // The lines of every block's rows in one read, so a zform block that several of the
@@ -758,7 +761,7 @@ impl NativeView {
         if let Some(lines) = &obj.lines {
             let (mut ranges, mut parts) = (Vec::new(), Vec::new());
             for (i, (&b, sel)) in blocks.iter().zip(&sels).enumerate() {
-                if let (Ok((sel, _)), true) = (sel, wants_msg(b)) {
+                if let (Ok((sel, _, _)), true) = (sel, wants_msg(b)) {
                     ranges.extend_from_slice(lines.rows(b, sel.as_deref()).ranges());
                     parts.push((lines.starts[b], i));
                 }
@@ -784,8 +787,8 @@ impl NativeView {
             }
         }
         for ((&b, sel), read) in blocks.iter().zip(sels).zip(read) {
-            let decoded = sel.and_then(|(sel, left)| {
-                decode_block_rows_read(&mut obj, b, sel.as_deref(), cols, &mut zdec, read).map(|rows| (rows, left))
+            let decoded = sel.and_then(|(sel, left, known)| {
+                decode_block_rows_read(&mut obj, b, sel.as_deref(), cols, &mut zdec, read, &known).map(|rows| (rows, left))
             });
             let (rows, left) = match decoded {
                 Ok(rows) => rows,
