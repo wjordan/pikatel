@@ -5,7 +5,7 @@ use crate::metrics::{MetricsStore, SeriesData, decode_metrics_budgeted};
 use crate::storage::{EngineConfig, ObjMeta, ObjectStore, SegmentedWal, StoreError};
 use crate::traces::{Span, TracesStore, entry_to_span};
 use crate::vectors::VectorStore;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Instant;
@@ -469,27 +469,9 @@ impl UnifiedDb {
         if spans.is_empty() {
             return Ok(());
         }
-        let bytes = spans.iter().map(|sp| {
-            let entry = crate::traces::span_to_entry(sp);
-            crate::ingestion::log_bytes(&[StreamData { labels: sp.resource.clone(), entries: vec![entry] }])
-        }).sum();
-        let mut charge = self.admission.reserve(tenant, bytes)?;
+        let streams = crate::traces::span_streams(spans);
+        let mut charge = self.admission.reserve(tenant, crate::ingestion::log_bytes(&streams))?;
         let wal_bytes = if self.wal.is_some() {
-            let mut by_res: BTreeMap<String, StreamData> = BTreeMap::new();
-            for sp in spans {
-                let mut res = sp.resource.clone();
-                crate::metrics::canonical_labels(&mut res);
-                let rkey = crate::metrics::labels_key(&res);
-                by_res
-                    .entry(rkey)
-                    .or_insert_with(|| StreamData {
-                        labels: res,
-                        entries: Vec::new(),
-                    })
-                    .entries
-                    .push(crate::traces::span_to_entry(sp));
-            }
-            let streams: Vec<StreamData> = by_res.into_values().collect();
             Some(crate::log_wal::encode(&streams, &self.memory_budget())?)
         } else {
             None
@@ -500,7 +482,7 @@ impl UnifiedDb {
                 wal.append(WAL_TAG_TRACES, tenant, bytes)
                     .map_err(|e| e.to_string())?;
             }
-            let (full, heap) = self.traces.publish_spans(tenant, spans);
+            let (full, heap) = self.traces.publish_streams(tenant, streams);
             charge.shrink_to(crate::ingestion::retained(heap).min(charge.bytes()));
             self.admission.retain(tenant, WAL_TAG_TRACES, charge);
             full

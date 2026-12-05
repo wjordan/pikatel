@@ -209,7 +209,8 @@ pub struct SearchRequest {
 
 /// Converts a `Span` into a wide-event `.tslog` `LogEntry`.
 pub fn span_to_entry(s: &Span) -> LogEntry {
-    let mut fields = crate::logs::FieldsBuilder::default();
+    let attrs: usize = s.attributes.iter().map(|(k, v)| ATTR_PREFIX.len() + k.len() + v.len()).sum();
+    let mut fields = crate::logs::FieldsBuilder::with_capacity(attrs + 128, s.attributes.len() + 8);
     fields.push(F_TRACE_ID, &s.trace_id);
     fields.push(F_SPAN_ID, &s.span_id);
     if !s.parent_span_id.is_empty() {
@@ -230,14 +231,31 @@ pub fn span_to_entry(s: &Span) -> LogEntry {
     if !s.links.is_empty() {
         fields.push(F_LINKS, &crate::otlp::links_json(&s.links));
     }
+    let mut key = String::new();
     for (k, v) in &s.attributes {
-        fields.push(&format!("{ATTR_PREFIX}{k}"), v);
+        key.clear();
+        key.push_str(ATTR_PREFIX);
+        key.push_str(k);
+        fields.push(&key, v);
     }
     LogEntry {
         t: s.start_ns,
         line: s.name.clone(),
         fields: fields.finish().0,
     }
+}
+
+/// Spans as entries, one stream per canonical resource in key order. A request's spans
+/// arrive grouped by resource, so each run of equal resources is keyed once.
+pub fn span_streams(spans: &[Span]) -> Vec<StreamData> {
+    let mut by_resource: BTreeMap<String, StreamData> = BTreeMap::new();
+    for run in spans.chunk_by(|a, b| a.resource == b.resource) {
+        let mut res = run[0].resource.clone();
+        canonical_labels(&mut res);
+        let sd = by_resource.entry(labels_key(&res)).or_insert_with(|| StreamData { labels: res, entries: Vec::new() });
+        sd.entries.extend(run.iter().map(span_to_entry));
+    }
+    by_resource.into_values().collect()
 }
 
 /// Reconstructs a `Span` from its stream resource `Labels` and `LogEntry`, in one pass over the
@@ -404,18 +422,12 @@ impl TracesStore {
 
     /// `LogsStore::publish` for spans.
     pub(crate) fn publish_spans(&self, tenant: &str, spans: &[Span]) -> (bool, u64) {
-        let mut by_resource: BTreeMap<String, StreamData> = BTreeMap::new();
-        for sp in spans {
-            let mut res = sp.resource.clone();
-            canonical_labels(&mut res);
-            let rkey = labels_key(&res);
-            let sd = by_resource.entry(rkey).or_insert_with(|| StreamData {
-                labels: res,
-                entries: Vec::new(),
-            });
-            sd.entries.push(span_to_entry(sp));
-        }
-        self.inner.publish(tenant, by_resource.into_values().collect())
+        self.inner.publish(tenant, span_streams(spans))
+    }
+
+    /// `LogsStore::publish` for `span_streams`.
+    pub(crate) fn publish_streams(&self, tenant: &str, streams: Vec<StreamData>) -> (bool, u64) {
+        self.inner.publish(tenant, streams)
     }
 
     pub fn flush(&self, tenant: &str) -> Result<Option<ObjMeta>, StoreError> {
