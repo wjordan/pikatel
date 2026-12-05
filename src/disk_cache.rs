@@ -1009,7 +1009,30 @@ fn crc32c_tables() -> &'static [[u32; 256]; 8] {
     })
 }
 
-fn crc32c(mut data: &[u8]) -> u32 {
+/// Every cached byte is checksummed on admission and on each read; the SSE4.2 instruction
+/// takes about a tenth of the table version's instructions.
+fn crc32c(data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("sse4.2") {
+        // SAFETY: the CPU supports SSE4.2.
+        return unsafe { crc32c_sse42(data) };
+    }
+    crc32c_tabled(data)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+fn crc32c_sse42(data: &[u8]) -> u32 {
+    use std::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
+    let mut words = data.chunks_exact(8);
+    let mut crc = (&mut words).fold(u64::from(!0u32), |crc, w| _mm_crc32_u64(crc, u64::from_le_bytes(w.try_into().unwrap()))) as u32;
+    for &b in words.remainder() {
+        crc = _mm_crc32_u8(crc, b);
+    }
+    !crc
+}
+
+fn crc32c_tabled(mut data: &[u8]) -> u32 {
     let t = crc32c_tables();
     let mut crc = !0u32;
     while data.len() >= 8 {
@@ -1059,6 +1082,7 @@ mod tests {
             expected = (expected >> 8) ^ t[((expected ^ b as u32) & 0xff) as usize];
         }
         assert_eq!(crc32c(&payload), !expected);
+        assert_eq!(crc32c_tabled(&payload), !expected);
     }
 
     #[test]
