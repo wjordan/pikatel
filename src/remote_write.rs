@@ -580,7 +580,7 @@ impl Drop for DecodePermit {
 fn decode_permit() -> DecodePermit {
     static GATE: std::sync::OnceLock<DecodeGate> = std::sync::OnceLock::new();
     let gate = GATE.get_or_init(|| DecodeGate {
-        free: std::sync::Mutex::new(std::thread::available_parallelism().map_or(1, |n| n.get())),
+        free: std::sync::Mutex::new(crate::query_parallel::processors()),
         released: std::sync::Condvar::new(),
     });
     let mut free = gate.free.lock().unwrap();

@@ -8,6 +8,13 @@ thread_local! { static ACTIVE: Cell<bool> = const { Cell::new(false) }; }
 
 pub(crate) fn is_active() -> bool { ACTIVE.with(Cell::get) }
 
+/// `available_parallelism` reads the cgroup hierarchy on every call (about 30 syscalls);
+/// queries ask for it, so it is read once.
+pub(crate) fn processors() -> usize {
+    static PROCESSORS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PROCESSORS.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from))
+}
+
 struct Active(bool);
 impl Active {
     fn enter() -> Self { Self(ACTIVE.with(|active| active.replace(true))) }
@@ -20,8 +27,7 @@ impl Drop for Active {
 /// Nested calls and queries without enough stack allowance stay on the calling thread.
 pub(crate) fn map_chunks<T: Sync, R: Send>(items: &[T], min_chunk: usize, memory: &QueryMemory,
     f: impl Fn(&[T]) -> Result<R, String> + Sync) -> Result<Vec<R>, String> {
-    let workers = std::thread::available_parallelism().map_or(1, usize::from)
-        .min(MAX_WORKERS).min(items.len() / min_chunk.max(1)).max(1);
+    let workers = processors().min(MAX_WORKERS).min(items.len() / min_chunk.max(1)).max(1);
     if workers == 1 || is_active() {
         let _active = Active::enter();
         return f(items).map(|result| vec![result]);

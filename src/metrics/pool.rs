@@ -18,7 +18,7 @@ pub(super) struct EncoderPool {
 
 impl EncoderPool {
     pub(super) fn new() -> Self {
-        Self::with_limit(std::thread::available_parallelism().map_or(1, usize::from).min(4))
+        Self::with_limit(crate::query_parallel::processors().min(4))
     }
 
     fn with_limit(limit: usize) -> Self {
