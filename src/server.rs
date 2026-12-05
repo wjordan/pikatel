@@ -748,7 +748,7 @@ fn write_forward_response(stream: &mut TcpStream, response: &crate::storage::Htt
         }
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(&response.body)).and_then(|_| stream.flush()).map_err(|e| e.to_string())
+    write_parts(stream, &mut [std::io::IoSlice::new(head.as_bytes()), std::io::IoSlice::new(&response.body)]).map_err(|e| e.to_string())
 }
 
 fn write_response(
@@ -767,11 +767,21 @@ fn write_response(
         retry_after(status),
         connection_header(keep)
     );
-    stream
-        .write_all(head.as_bytes())
-        .and_then(|_| stream.write_all(body))
-        .map_err(|e| e.to_string())?;
-    stream.flush().map_err(|e| e.to_string())
+    write_parts(stream, &mut [std::io::IoSlice::new(head.as_bytes()), std::io::IoSlice::new(body)]).map_err(|e| e.to_string())
+}
+
+/// One `writev` for a head and body, so a small response leaves in one segment.
+fn write_parts(stream: &mut impl Write, mut parts: &mut [std::io::IoSlice<'_>]) -> std::io::Result<()> {
+    std::io::IoSlice::advance_slices(&mut parts, 0);
+    while !parts.is_empty() {
+        match stream.write_vectored(parts) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => std::io::IoSlice::advance_slices(&mut parts, n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn reason(status: u16) -> &'static str {
