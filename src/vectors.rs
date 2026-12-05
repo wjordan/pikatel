@@ -658,8 +658,8 @@ mod tests {
         use crate::storage::MemBucket;
 
         let bucket = MemBucket::new();
-        let dir1 = PathBuf::from(format!("/tmp/pikatel_vec_obj1_{}", std::process::id()));
-        let dir2 = PathBuf::from(format!("/tmp/pikatel_vec_obj2_{}", std::process::id()));
+        let dir1 = std::env::temp_dir().join(format!("pikatel_vec_obj1_{}", std::process::id()));
+        let dir2 = std::env::temp_dir().join(format!("pikatel_vec_obj2_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir1);
         let _ = fs::remove_dir_all(&dir2);
 

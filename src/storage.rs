@@ -3855,7 +3855,7 @@ mod tests {
 
     #[test]
     fn test_fs_bucket_atomic_put_range_list_delete() {
-        let dir = PathBuf::from(format!("/tmp/pikatel_fs_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pikatel_fs_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let bucket = FsBucket::open(&dir).unwrap();
 
