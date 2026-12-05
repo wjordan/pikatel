@@ -8,7 +8,7 @@ use crate::bloom::{append_uvarint, append_varint};
 use crate::cache::{CacheRef, ObjectCache};
 use crate::storage::{FetchPolicy, ObjectStore};
 use std::any::Any;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 mod flights;
@@ -1379,8 +1379,9 @@ impl<'a> IndexReader<'a> {
         // fall in: when those are few, they travel in the same round instead of a dependent one.
         let mut want = vec![false; self.idx.symbols.len()];
         let mut records = vec![false; self.idx.records.len()];
-        for s in multi.iter().flat_map(|(name, values)| std::iter::once(name).chain(values.iter())) {
-            let b = self.idx.symbol_heads.partition_point(|head| head.as_str() <= *s);
+        let verified = matchers.iter().zip(&literals).filter(|(_, l)| l.is_none()).map(|(m, _)| &m.name);
+        for s in multi.iter().flat_map(|(name, values)| std::iter::once(*name).chain(values.iter().copied())).chain(verified.map(String::as_str)) {
+            let b = self.idx.symbol_heads.partition_point(|head| head.as_str() <= s);
             if b > 0 { want[b - 1] = true; }
         }
         for &(name, value) in &singles {
@@ -1479,7 +1480,13 @@ impl<'a> IndexReader<'a> {
                 if union.as_ref().is_none_or(|best| ords.len() < best.len()) { union = Some(ords); }
             }
         }
-        let verify: Vec<&LabelMatcher> = matchers.iter().zip(&literals).filter(|(_, l)| l.is_none()).map(|(m, _)| m).collect();
+        // The remaining matchers are tested once per distinct value ordinal; a label the object
+        // lacks reads as the empty value.
+        let mut verify = Vec::new();
+        for (m, _) in matchers.iter().zip(&literals).filter(|(_, l)| l.is_none()) {
+            let compiled = super::CompiledMatcher::new(m);
+            verify.push((self.symbol_ord(&m.name)?, compiled.matches(""), compiled, HashMap::<u32, bool>::new()));
+        }
         let mut out = Vec::new();
         let mut consider = |rd: &mut Self, ord: usize| -> Result<(), String> {
             let (block, i) = rd.record_at(ord)?;
@@ -1487,10 +1494,21 @@ impl<'a> IndexReader<'a> {
             if hi < min_t || lo > max_t { return Ok(()); }
             if !pairs.iter().all(|&(name, value)| block.value_of(i, name) == Some(value)) { return Ok(()); }
             if !sets.iter().all(|(name, values)| block.value_of(i, *name).is_some_and(|v| values.binary_search(&v).is_ok())) { return Ok(()); }
-            if !verify.is_empty() {
-                let _labels = memory.map(|memory| rd.label_memory(ord).and_then(|bytes| memory.reserve(bytes.saturating_mul(2)))).transpose()?;
-                let labels = rd.labels(ord)?;
-                if !verify.iter().all(|m| m.matches_labels(&labels)) { return Ok(()); }
+            for (name, empty, matcher, seen) in &mut verify {
+                let value = match *name { Some(name) => { let (block, i) = rd.record_at(ord)?; block.value_of(i, name) } None => None };
+                let admitted = match value {
+                    None => *empty,
+                    Some(value) => match seen.get(&value) {
+                        Some(&admitted) => admitted,
+                        None => {
+                            if let Some(memory) = memory { memory.charge(32)?; }
+                            let admitted = matcher.matches(rd.symbol_at(value)?);
+                            seen.insert(value, admitted);
+                            admitted
+                        }
+                    },
+                };
+                if !admitted { return Ok(()); }
             }
             out.push(ord);
             Ok(())

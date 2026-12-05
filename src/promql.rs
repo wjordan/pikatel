@@ -333,7 +333,6 @@ impl Expr {
 #[derive(Clone, Debug)]
 struct SelSpec {
     matchers: Vec<LabelMatcher>,
-    regexes: Vec<(String, Regex, bool)>,
     range: Option<i64>,
     offset: i64,
 }
@@ -620,7 +619,7 @@ impl Parser {
         if matchers.iter().all(empty_ok) {
             return Err("vector selector must contain at least one non-empty matcher".into());
         }
-        self.sels.push(SelSpec { matchers, regexes, range: None, offset: 0 });
+        self.sels.push(SelSpec { matchers, range: None, offset: 0 });
         Ok(Expr::Sel(self.sels.len() - 1))
     }
 
@@ -966,38 +965,27 @@ impl Eval<'_> {
             let back = s.range.unwrap_or(LOOKBACK_MS);
             let lo = start.saturating_sub(s.offset).saturating_sub(back).saturating_add(1);
             let hi = end.saturating_sub(s.offset);
-            let pre: Vec<LabelMatcher> = s
-                .matchers
-                .iter()
-                .filter(|m| matches!(m.op, MatchOp::Eq | MatchOp::NotEq) || store_regex_exact(&m.value))
-                .cloned()
-                .collect();
+            let pre = &s.matchers;
             let projection = match &q.expr {
                 Expr::Agg { op: AggOp::Sum | AggOp::Avg | AggOp::Min | AggOp::Max | AggOp::Count,
-                    param: None, without, labels, expr } if s.range.is_none() && s.regexes.is_empty()
+                    param: None, without, labels, expr } if s.range.is_none()
                         && matches!(expr.as_ref(), Expr::Sel(selected) if *selected == id) => Some((*without, labels)),
                 _ => None,
             };
             let mut v = if start == end && s.range.is_none() {
                 if let Some((without, by)) = projection {
-                    store.select_latest_projected_accounted(tenant, lo, hi, &pre, &|name| {
+                    store.select_latest_projected_accounted(tenant, lo, hi, pre, &|name| {
                         if without { name != "__name__" && !by.iter().any(|n| n == name) } else { by.iter().any(|n| n == name) }
                     }, memory)?
-                } else { store.select_latest_accounted(tenant, lo, hi, &pre, memory)? }
+                } else { store.select_latest_accounted(tenant, lo, hi, pre, memory)? }
             } else if let Some((without, by)) = projection {
-                match store.try_select_projected_accounted(tenant, lo, hi, &pre, &|name| {
+                match store.try_select_projected_accounted(tenant, lo, hi, pre, &|name| {
                     if without { name != "__name__" && !by.iter().any(|n| n == name) } else { by.iter().any(|n| n == name) }
                 }, memory)? {
                     Some(rows) => rows,
-                    None => store.select_accounted(tenant, lo, hi, &pre, memory)?,
+                    None => store.select_accounted(tenant, lo, hi, pre, memory)?,
                 }
-            } else { store.select_accounted(tenant, lo, hi, &pre, memory)? };
-            // The store has already applied the regexes it evaluates exactly.
-            let rest: Vec<_> = s.matchers.iter().filter(|m| matches!(m.op, MatchOp::Regex | MatchOp::NotRegex))
-                .zip(&s.regexes).filter(|(m, _)| !store_regex_exact(&m.value)).map(|(_, regex)| regex).collect();
-            if !rest.is_empty() {
-                v.retain(|sd| rest.iter().all(|(n, re, neg)| re.is_match(label(&sd.labels, n)) != *neg));
-            }
+            } else { store.select_accounted(tenant, lo, hi, pre, memory)? };
             if s.range.is_some() {
                 for sd in &mut v {
                     sd.samples.retain(|x| x.v.to_bits() != STALE_NAN_BITS);
@@ -1597,7 +1585,6 @@ fn streaming_count(store: &MetricsStore, tenant: &str, q: &Query, t: i64, memory
     let Expr::Call(Func::CountOT, args) = expr.as_ref() else { return Ok(None) };
     let [Expr::Sel(id)] = args.as_slice() else { return Ok(None) };
     let selector = &q.sels[*id];
-    if !selector.regexes.is_empty() { return Ok(None); }
     let Some(range) = selector.range else { return Ok(None) };
     let end = t.saturating_sub(selector.offset);
     let start = end.saturating_sub(range).saturating_add(1);

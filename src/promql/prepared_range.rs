@@ -123,11 +123,7 @@ fn aggregate(
             && if *without { name != "__name__" && !by.iter().any(|n| n == name) }
                else { by.iter().any(|n| n == name) }
     };
-    let keep = |name: &str| grouped(name) || selector.regexes.iter().any(|(n, _, _)| n == name);
     let reduce = |series: SeriesData| -> Result<Option<Contribution>, StoreError> {
-        if !selector.regexes.iter().all(|(name, regex, neg)| regex.is_match(label(&series.labels, name)) != *neg) {
-            return Ok(None);
-        }
         let has_stale = series.samples.iter().any(|sample| sample.v.to_bits() == STALE_NAN_BITS);
         let _filtered = if has_stale { Some(streamed_memory.reserve(series.samples.len().saturating_mul(std::mem::size_of::<Sample>()))
             .map_err(StoreError::ResourceExhausted)?) } else { None };
@@ -137,7 +133,7 @@ fn aggregate(
         if samples.is_empty() { return Ok(None); }
         streamed_memory.charge(256usize.saturating_add(crate::metrics::labels_memory(&series.labels).saturating_mul(2))
             .saturating_add(steps_bytes)).map_err(StoreError::ResourceExhausted)?;
-        let labels = series.labels.iter().filter(|(name, _)| grouped(name)).cloned().collect();
+        let labels = series.labels; // already projected to the grouping labels
         // Counter resets are found once, not by every overlapping window walking its samples.
         let counter = matches!(function, Func::Rate | Func::Increase);
         let resets: Vec<usize> = if counter { (1..samples.len()).filter(|&i| samples[i].v < samples[i - 1].v).collect() } else { Vec::new() };
@@ -163,12 +159,9 @@ fn aggregate(
         }
         Ok(Some(Contribution { labels, values }))
     };
-    let matchers: Vec<_> = selector.matchers.iter()
-        .filter(|m| matches!(m.op, MatchOp::Eq | MatchOp::NotEq) || store_regex_exact(&m.value))
-        .cloned().collect();
     let temporary = memory.scoped();
     let contributions = store.map_projected_accounted(
-        tenant, first_start.saturating_add(1), last_end, &matchers, &keep, &streamed_memory, reduce,
+        tenant, first_start.saturating_add(1), last_end, &selector.matchers, &grouped, &streamed_memory, reduce,
     ).map_err(|e| e.to_string())?;
     let mut groups: HashMap<Labels, Vec<Accumulator>> = HashMap::new();
     for contribution in contributions.into_iter().flatten() {

@@ -320,6 +320,32 @@ impl LabelMatcher {
     }
 }
 
+/// A matcher with PromQL's fully anchored regex semantics, compiled once for many series.
+/// Patterns `LabelMatcher::matches` already evaluates exactly keep that cheaper path.
+pub(crate) struct CompiledMatcher<'a> {
+    matcher: &'a LabelMatcher,
+    regex: Option<crate::promql::Regex>,
+}
+
+impl<'a> CompiledMatcher<'a> {
+    pub(crate) fn new(matcher: &'a LabelMatcher) -> Self {
+        let regex = (matches!(matcher.op, MatchOp::Regex | MatchOp::NotRegex) && !crate::promql::store_regex_exact(&matcher.value))
+            .then(|| crate::promql::Regex::new(&matcher.value).ok()).flatten();
+        Self { matcher, regex }
+    }
+
+    pub(crate) fn matches(&self, val: &str) -> bool {
+        match &self.regex {
+            Some(regex) => regex.is_match(val) != (self.matcher.op == MatchOp::NotRegex),
+            None => self.matcher.matches(val),
+        }
+    }
+
+    pub(crate) fn matches_labels(&self, labels: &[(String, String)]) -> bool {
+        self.matches(labels.iter().find(|(k, _)| *k == self.matcher.name).map_or("", |(_, v)| v.as_str()))
+    }
+}
+
 fn simple_regex_match(pat: &str, text: &str) -> bool {
     let pat = pat.trim_start_matches('^').trim_end_matches('$');
     if pat == ".*" || pat.is_empty() {
@@ -1114,6 +1140,7 @@ impl MetricsStore {
     }
 
     fn snapshot_head_packed(&self, tenant: &str, min_t: i64, max_t: i64, matchers: &[LabelMatcher], latest: bool, memory: &QueryMemory) -> Result<Vec<(Arc<[u8]>, HeadSamples)>, StoreError> {
+        let compiled: Vec<_> = matchers.iter().map(CompiledMatcher::new).collect();
         let head = self.head.lock().unwrap();
         let pending = self.pending.lock().unwrap();
         let mut out = Vec::new();
@@ -1131,7 +1158,7 @@ impl MetricsStore {
         if let Some(heads) = pending.get(tenant) {
             for h in heads {
                 for sd in h.iter() {
-                    if matchers.iter().all(|m| m.matches_labels(&sd.labels)) {
+                    if compiled.iter().all(|m| m.matches_labels(&sd.labels)) {
                         take(&mut || packed_labels(&sd.labels).into(), labels_memory(&sd.labels), &sd.samples)?;
                     }
                 }
@@ -1139,7 +1166,7 @@ impl MetricsStore {
         }
         if let Some(h) = head.get(tenant) {
             for s in &h.series {
-                if !matchers.iter().all(|m| m.matches(packed_label_value(&s.key, &m.name))) { continue; }
+                if !compiled.iter().all(|m| m.matches(packed_label_value(&s.key, &m.matcher.name))) { continue; }
                 take(&mut || s.key.clone(), s.key.len(),
                     head_window(&s.samples, s.ordered, min_t, max_t, latest))?;
             }

@@ -73,10 +73,16 @@ fn batched_index_matchers_match_row_labels_across_record_boundaries() {
         vec![regex("__name__", "metric_2|metric_1"), regex("instance", "node-00.*")],
         vec![regex("zone", "selected|other"), regex("__name__", "metric_1")],
         vec![regex("instance", "absent|missing")], vec![regex("absent", "a|b")],
+        // Full regexes: classes, counts, an empty match, and a negation.
+        vec![regex("instance", "node-00[0-3][17]"), regex("__name__", "metric_[02]")],
+        vec![regex("absent", "x?"), regex("instance", "node-41.{2}")],
+        vec![LabelMatcher { name: "instance".into(), op: MatchOp::NotRegex, value: "node-[0-3].*".into() }],
     ] {
         let mut rd = idx.reader();
+        let compiled: Vec<_> = matchers.iter().map(super::CompiledMatcher::new).collect();
         let expected: Vec<_> = (0..idx.series_len())
-            .filter(|&ord| { let labels = rd.labels(ord).unwrap(); matchers.iter().all(|m| m.matches_labels(&labels)) }).collect();
+            .filter(|&ord| { let labels = rd.labels(ord).unwrap(); compiled.iter().all(|m| m.matches_labels(&labels)) }).collect();
+        assert!(!expected.is_empty() || compiled.iter().all(|m| m.regex.is_none()));
         assert_eq!(idx.reader().matching_series(0, 15, &matchers).unwrap(), expected, "{matchers:?}");
         let memory = store.query_memory();
         let batched: Vec<_> = (0..idx.series_len()).step_by(251).flat_map(|start| {
