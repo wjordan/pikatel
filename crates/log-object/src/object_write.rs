@@ -161,7 +161,6 @@ fn encode_line_block(
         min_t: *rows.ts.iter().min().unwrap(),
         max_t: *rows.ts.iter().max().unwrap(),
         count: rows.len(),
-        unique: !rows.has_duplicates(),
         plain_field_paths,
         fields_stored,
         ts,

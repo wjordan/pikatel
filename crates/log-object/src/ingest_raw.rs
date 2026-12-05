@@ -576,7 +576,8 @@ pub fn append_bloom_section(
 
     for (i, row) in at.iter().enumerate() {
         let e = &entries[i];
-        let flags = u64::from(e.unique) | (u64::from(e.plain_field_paths) << 1);
+        // Bit 0 once claimed the block held no repeated rows; nothing read it.
+        let flags = u64::from(e.plain_field_paths) << 1;
         append_uvarint(&mut dir, flags);
         for bb in row {
             if let Some(bb) = bb {
@@ -712,7 +713,6 @@ pub struct EncodedBlock {
     pub min_t: i64,
     pub max_t: i64,
     pub count: usize,
-    pub unique: bool,
     pub plain_field_paths: bool,
     pub fields_stored: bool,
     pub ts: Vec<u8>,
@@ -728,7 +728,6 @@ pub struct BuiltStreamEntry {
     pub min_t: i64,
     pub max_t: i64,
     pub count: usize,
-    pub unique: bool,
     pub plain_field_paths: bool,
     pub ts_off: usize,
     pub ts_len: usize,
@@ -963,7 +962,6 @@ impl<W: Write> ObjectAssembler<W> {
             min_t: blk.min_t,
             max_t: blk.max_t,
             count: blk.count,
-            unique: blk.unique,
             plain_field_paths: blk.plain_field_paths,
             ts_off,
             ts_len,
@@ -1190,26 +1188,7 @@ pub fn encode_raw_block_slices<S: std::hash::BuildHasher>(
     field_slices: &[Vec<&[u8]>], zenc: &mut BlockEncoder, no_text_blooms: bool,
     word_bloom: bool, routing_hashes: &mut HashSet<u64, S>,
 ) -> EncodedBlock {
-    use std::hash::{DefaultHasher, Hash, Hasher};
     let n = ts.len();
-    let mut seen = HashSet::new();
-    let mut unique = true;
-    let mut first = 0;
-    while first < n {
-        let mut end = first + 1;
-        while end < n && ts[end] == ts[first] { end += 1; }
-        seen.clear();
-        for i in first..end {
-            if end - first < 2 { continue; }
-            let mut h = DefaultHasher::new();
-            msg_slices[i].hash(&mut h);
-            for col in field_slices { col[i].hash(&mut h); }
-            if !seen.insert(h.finish()) && (first..i).any(|j| msg_slices[i] == msg_slices[j]
-                && field_slices.iter().all(|col| col[i] == col[j])) { unique = false; break; }
-        }
-        if !unique { break; }
-        first = end;
-    }
     for (name, vals) in names.iter().zip(field_slices) {
         let mut previous = None;
         for v in vals.iter().filter(|v| !v.is_empty()) {
@@ -1268,7 +1247,6 @@ pub fn encode_raw_block_slices<S: std::hash::BuildHasher>(
         min_t: ts[0],
         max_t: ts[n - 1],
         count: n,
-        unique,
         plain_field_paths: false,
         fields_stored: stored_only(msg_slices),
         ts: ts_bytes,

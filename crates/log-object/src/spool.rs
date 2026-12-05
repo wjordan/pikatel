@@ -475,40 +475,6 @@ impl BlockRows {
     pub fn col_index(&self, name: &str) -> Option<usize> {
         self.names.iter().position(|n| n == name)
     }
-
-    /// Whether two rows share a timestamp, message and every field value.
-    pub fn has_duplicates(&self) -> bool {
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        let same = |a: usize, b: usize| {
-            self.msg(a) == self.msg(b) && (0..self.cols.len()).all(|c| self.val(c, a) == self.val(c, b))
-        };
-        let mut seen = std::collections::HashSet::new();
-        let mut i = 0usize;
-        while i < self.len() {
-            let mut j = i + 1;
-            while j < self.len() && self.ts[j] == self.ts[i] {
-                j += 1;
-            }
-            // Rows sharing a timestamp: pairwise for a few, hashed for a burst.
-            if j - i <= 32 {
-                if (i..j).any(|a| (a + 1..j).any(|b| same(a, b))) {
-                    return true;
-                }
-            } else {
-                seen.clear();
-                for a in i..j {
-                    let mut h = DefaultHasher::new();
-                    self.msg(a).hash(&mut h);
-                    (0..self.cols.len()).for_each(|c| self.val(c, a).hash(&mut h));
-                    if !seen.insert(h.finish()) && (i..a).any(|b| same(a, b)) {
-                        return true;
-                    }
-                }
-            }
-            i = j;
-        }
-        false
-    }
 }
 
 #[cfg(test)]
@@ -568,31 +534,5 @@ mod tests {
         assert_eq!(drop_repeats(s, &mut spool).unwrap(), 101);
         assert_eq!(s.iter().map(|r| r.ts).collect::<Vec<_>>(), [vec![1, 1, 2], vec![5; 100]].concat());
         assert_eq!(drop_repeats(s, &mut spool).unwrap(), 0);
-    }
-
-    #[test]
-    fn duplicates_need_equal_time_message_and_fields() {
-        let mut rows = RowSpool::new(Spool::memory());
-        let t: [(&str, &str); 0] = [];
-        rows.push(&t, 1, b"m", &[("a", b"x")]).unwrap();
-        rows.push(&t, 1, b"m", &[("a", b"y")]).unwrap();
-        rows.push(&t, 2, b"m", &[("a", b"y")]).unwrap();
-        let load = |rows: &mut RowSpool| {
-            let cols = rows.columns(&rows.streams[""]);
-            let s = rows.streams.get("").unwrap().rows.clone();
-            BlockRows::load(&s, &cols, &mut rows.spool).unwrap()
-        };
-        assert!(!load(&mut rows).has_duplicates());
-        rows.push(&t, 2, b"m", &[("a", b"y")]).unwrap();
-        assert!(load(&mut rows).has_duplicates());
-
-        // A burst at one timestamp takes the hashed path.
-        let mut rows = RowSpool::new(Spool::memory());
-        for i in 0..100u32 {
-            rows.push(&t, 5, b"m", &[("a", i.to_string().as_bytes())]).unwrap();
-        }
-        assert!(!load(&mut rows).has_duplicates());
-        rows.push(&t, 5, b"m", &[("a", b"42")]).unwrap();
-        assert!(load(&mut rows).has_duplicates());
     }
 }
