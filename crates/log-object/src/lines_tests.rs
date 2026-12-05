@@ -474,3 +474,25 @@ fn a_field_bloom_larger_than_its_column_is_left_out() {
     assert!(view.column_may_hold("n", b"1").unwrap().iter().all(|&m| m));
     assert!(view.column_may_hold("k", b"zzz").unwrap().iter().all(|&m| !m));
 }
+
+#[test]
+fn stored_fields_filter_empty_values_without_falling_back_to_rows() {
+    let mut rows = RowSpool::new(Spool::memory());
+    for i in 0..40 {
+        let actor = if i % 5 == 0 { String::new() } else { format!("user{}", i % 3) };
+        rows.push(&[("service", "api")], i, b"line", &[("actor", actor.as_bytes())]).unwrap();
+    }
+    let mut view = NativeView::whole(encode(rows)).unwrap();
+    view.fields_stored = true;
+    let blocks: Vec<_> = (0..view.blocks.len()).collect();
+    for (target, want) in [(b"user1".as_slice(), (0..40).filter(|i| i % 5 != 0 && i % 3 == 1).collect::<Vec<i64>>()), (b"", (0..40).step_by(5).collect())] {
+        let mut got = Vec::new();
+        let (fallback, _, _) = view.visit_fields_with_line_eq(&blocks, &["actor"], None, &[("actor", target)], &[], &[], (i64::MIN, i64::MAX), |_, t, v| {
+            assert_eq!(v[0], target);
+            got.push(t);
+            true
+        }).unwrap();
+        assert!(fallback.is_empty());
+        assert_eq!(got, want);
+    }
+}

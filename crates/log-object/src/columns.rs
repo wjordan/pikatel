@@ -174,13 +174,19 @@ pub fn predicate_mask(raw: &[u8], count: usize, test: impl FnMut(&[u8]) -> bool)
     zform::column::matching(&open_column(raw, count)?, test).map_err(|e| e.to_string())
 }
 
-pub(super) fn column_rows_where(raw: &[u8], count: usize, test: &dyn Fn(&[u8]) -> bool, _zdec: &mut BlockDecoder, keep: &mut [bool], deferred: &mut bool) -> Result<(), String> {
+pub(super) fn column_rows_where(raw: &[u8], count: usize, test: &dyn Fn(&[u8]) -> bool, _zdec: &mut BlockDecoder, keep: &mut [bool], deferred: Option<&mut bool>) -> Result<(), String> {
     col_rows_where(&open_column(raw, count)?, test, keep, deferred)
 }
 
 /// Narrows `keep` to the rows of `column` that are empty or pass `test`; `deferred` is set
-/// when a kept row is empty, as its value may come from the line.
-pub(super) fn col_rows_where(column: &Col, test: &dyn Fn(&[u8]) -> bool, keep: &mut [bool], deferred: &mut bool) -> Result<(), String> {
+/// when a kept row is empty, as its value may come from the line. Without `deferred` (an
+/// object whose fields are all stored), an empty value is the value and must pass `test`.
+pub(super) fn col_rows_where(column: &Col, test: &dyn Fn(&[u8]) -> bool, keep: &mut [bool], deferred: Option<&mut bool>) -> Result<(), String> {
+    let Some(deferred) = deferred else {
+        let matches = zform::column::matching(column, test).map_err(|e| e.to_string())?;
+        keep.iter_mut().zip(matches).for_each(|(k, m)| *k &= m);
+        return Ok(());
+    };
     let matches = zform::column::matching(column, |v| v.is_empty() || test(v)).map_err(|e| e.to_string())?;
     let mut buf = Vec::new();
     for (r, (k, m)) in keep.iter_mut().zip(matches).enumerate() {
@@ -192,7 +198,7 @@ pub(super) fn col_rows_where(column: &Col, test: &dyn Fn(&[u8]) -> bool, keep: &
     Ok(())
 }
 
-pub(super) fn column_rows_num(raw: &[u8], count: usize, test: &dyn Fn(f64)->bool, zdec: &mut BlockDecoder, keep: &mut [bool], deferred: &mut bool) -> Result<(), String> {
+pub(super) fn column_rows_num(raw: &[u8], count: usize, test: &dyn Fn(f64)->bool, zdec: &mut BlockDecoder, keep: &mut [bool], deferred: Option<&mut bool>) -> Result<(), String> {
     if let Some((&COL_INTEGER, payload)) = raw.split_first() {
         let nums = decode_integers(payload, count)?;
         for (k, x) in keep.iter_mut().zip(nums) { *k &= test(x as f64); }
@@ -201,7 +207,7 @@ pub(super) fn column_rows_num(raw: &[u8], count: usize, test: &dyn Fn(f64)->bool
     column_rows_where(raw, count, &|v| std::str::from_utf8(v).ok().and_then(|s| s.parse::<f64>().ok()).is_some_and(test), zdec, keep, deferred)
 }
 
-pub(super) fn column_rows_eq(raw: &[u8], count: usize, target: &[u8], zdec: &mut BlockDecoder, keep: &mut [bool], deferred: &mut bool) -> Result<(), String> {
+pub(super) fn column_rows_eq(raw: &[u8], count: usize, target: &[u8], zdec: &mut BlockDecoder, keep: &mut [bool], deferred: Option<&mut bool>) -> Result<(), String> {
     if let Some((&COL_HEX, payload)) = raw.split_first() {
         // Compared packed: no value is empty, and a target that is not lowercase hex of the
         // column's width matches nothing.
@@ -329,7 +335,7 @@ mod tests {
             let upper = values[1].to_ascii_uppercase();
             for (target, want) in [(values[0], [true, false, true]), (&upper, [false; 3]), (&values[1][1..], [false; 3])] {
                 let (mut keep, mut deferred) = (vec![true; 3], false);
-                column_rows_eq(&raw, 3, target, &mut dec, &mut keep, &mut deferred).unwrap();
+                column_rows_eq(&raw, 3, target, &mut dec, &mut keep, Some(&mut deferred)).unwrap();
                 assert_eq!((keep.as_slice(), deferred), (want.as_slice(), false));
             }
             assert!(decode_column_rows(&raw, 3, &[3], &mut dec).is_err());
@@ -360,7 +366,7 @@ mod tests {
         assert_eq!(decode_any_column(&raw, values.len(), &mut dec).unwrap(), values);
         assert_eq!(decode_column_rows(&raw, values.len(), &[1, 3], &mut dec).unwrap(), [values[1], values[3]]);
         let mut keep = vec![true; values.len()];
-        column_rows_num(&raw, values.len(), &|x| x > 0.0, &mut dec, &mut keep, &mut false).unwrap();
+        column_rows_num(&raw, values.len(), &|x| x > 0.0, &mut dec, &mut keep, None).unwrap();
         assert_eq!(keep, [false, false, true, true]);
         for text in [b"01".as_slice(), b"-0", b"+1", b"1e3", b"", b"9223372036854775808"] {
             assert!(integer_column(&[text]).is_none());

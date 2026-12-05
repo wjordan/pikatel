@@ -691,7 +691,7 @@ impl NativeView {
                     let raw = obj.column_bytes(b, cr, &mut scratch, &mut zdec)?;
                     let k = keep.get_or_insert_with(|| vec![true; rows]);
                     let mut deferred = false;
-                    column_rows_eq(&raw, rows, v, &mut zdec, k, &mut deferred)?;
+                    column_rows_eq(&raw, rows, v, &mut zdec, k, (!self.fields_stored).then_some(&mut deferred))?;
                     if !deferred { known.push((*col, *v)); }
                 }
                 let info = &self.blocks[b];
@@ -711,7 +711,7 @@ impl NativeView {
                     let Some(cr) = obj.entries[b].col_ranges.get(*col).copied() else { continue };
                     let raw = obj.column_bytes(b, cr, &mut scratch, &mut zdec)?;
                     let k = keep.get_or_insert_with(|| vec![true; rows]);
-                    column_rows_num(&raw, rows, *test, &mut zdec, k, &mut false)?;
+                    column_rows_num(&raw, rows, *test, &mut zdec, k, (!self.fields_stored).then_some(&mut false))?;
                 }
                 // Filter compressed columns before reconstructing the selected messages.
                 if !lines.is_empty() && keep.as_ref().is_none_or(|k| k.contains(&true)) && obj.lines.is_some() {
@@ -900,7 +900,7 @@ impl NativeView {
                         break;
                     }
                     let i = opened_col(&obj, b, c, &mut opened, &mut scratch)?;
-                    col_rows_where(&opened[i].1, &|x| x == *v, &mut keep, &mut deferred)?;
+                    col_rows_where(&opened[i].1, &|x| x == *v, &mut keep, (!self.fields_stored).then_some(&mut deferred))?;
                 }
                 for (c, vs) in ins {
                     if deferred {
@@ -908,7 +908,7 @@ impl NativeView {
                     }
                     let set: super::ByteSet<&[u8]> = vs.iter().copied().collect();
                     let i = opened_col(&obj, b, c, &mut opened, &mut scratch)?;
-                    col_rows_where(&opened[i].1, &|x| set.contains(x), &mut keep, &mut deferred)?;
+                    col_rows_where(&opened[i].1, &|x| set.contains(x), &mut keep, (!self.fields_stored).then_some(&mut deferred))?;
                 }
                 for (c, test) in nums {
                     if deferred {
@@ -916,7 +916,7 @@ impl NativeView {
                     }
                     let cr = range(c).unwrap();
                     let raw = obj.column_bytes(b, cr, &mut scratch, &mut zdec)?;
-                    column_rows_num(&raw, rows, *test, &mut zdec, &mut keep, &mut deferred)?;
+                    column_rows_num(&raw, rows, *test, &mut zdec, &mut keep, (!self.fields_stored).then_some(&mut deferred))?;
                 }
                 if deferred {
                     skip(&mut rows_path);
@@ -1075,13 +1075,13 @@ impl NativeView {
                 for (c, v) in eqs {
                     if deferred { break; }
                     let idx = opened_col(&obj, b, c, &mut opened, &mut scratch)?;
-                    col_rows_where(&opened[idx].1, &|x| x == *v, &mut keep, &mut deferred)?;
+                    col_rows_where(&opened[idx].1, &|x| x == *v, &mut keep, (!self.fields_stored).then_some(&mut deferred))?;
                 }
                 for (c, vs) in ins {
                     if deferred { break; }
                     let set: super::ByteSet<&[u8]> = vs.iter().copied().collect();
                     let idx = opened_col(&obj, b, c, &mut opened, &mut scratch)?;
-                    col_rows_where(&opened[idx].1, &|x| set.contains(x), &mut keep, &mut deferred)?;
+                    col_rows_where(&opened[idx].1, &|x| set.contains(x), &mut keep, (!self.fields_stored).then_some(&mut deferred))?;
                 }
                 let mut opened_ints: Vec<(String, Vec<i64>)> = Vec::new();
                 for (c, test) in nums {
@@ -1093,7 +1093,7 @@ impl NativeView {
                         for (k, &x) in keep.iter_mut().zip(&ints) { *k &= test(x as f64); }
                         opened_ints.push(((*c).to_string(), ints));
                     } else {
-                        column_rows_num(&raw, rows, *test, &mut zdec, &mut keep, &mut deferred)?;
+                        column_rows_num(&raw, rows, *test, &mut zdec, &mut keep, (!self.fields_stored).then_some(&mut deferred))?;
                     }
                 }
                 if deferred {
