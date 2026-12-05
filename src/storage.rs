@@ -1618,13 +1618,6 @@ pub fn apply_precedence(objs: &[ObjMeta]) -> Vec<ObjMeta> {
     out
 }
 
-pub fn overlapping(objs: &[ObjMeta], min_t: i64, max_t: i64) -> Vec<ObjMeta> {
-    objs.iter()
-        .filter(|o| o.max_t >= min_t && o.min_t <= max_t)
-        .cloned()
-        .collect()
-}
-
 // ============================================================================
 // SignalCodec & Compaction Policies (FixedWindow & Adaptive)
 // ============================================================================

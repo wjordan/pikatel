@@ -143,10 +143,6 @@ impl SpillBuffer {
     pub fn new(pool: ScratchPool, memory_limit: u64) -> Self {
         Self { pool, chunks: LinkedList::new(), disk: None, len: 0, memory_limit, failed: false }
     }
-    /// Stream serialization into the existing memory/disk tier without a whole-record buffer.
-    pub fn writer<'a>(&'a mut self, dir: &'a Path) -> SpillWriter<'a> {
-        SpillWriter { buffer: self, dir }
-    }
     pub fn len(&self) -> u64 { self.len }
     pub fn is_empty(&self) -> bool { self.len == 0 }
     pub fn is_spilled(&self) -> bool { self.disk.is_some() }
@@ -192,17 +188,6 @@ impl SpillBuffer {
             return Err(error);
         }
         self.len = next;
-        Ok(())
-    }
-    /// Surface buffered disk errors before a caller commits response headers.
-    pub fn finish(&mut self) -> io::Result<()> {
-        self.check()?;
-        if let Some(disk) = &mut self.disk {
-            if let Err(error) = disk.file.flush() {
-                self.failed = true;
-                return Err(error);
-            }
-        }
         Ok(())
     }
 
@@ -253,15 +238,6 @@ impl SpillBuffer {
     fn check(&self) -> io::Result<()> {
         if self.failed { Err(io::Error::other("scratch buffer has a failed write")) } else { Ok(()) }
     }
-}
-
-pub struct SpillWriter<'a> { buffer: &'a mut SpillBuffer, dir: &'a Path }
-impl Write for SpillWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.buffer.append(self.dir, bytes)?;
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> { self.buffer.finish() }
 }
 
 pub fn scratch_file(dir: &Path) -> io::Result<File> {

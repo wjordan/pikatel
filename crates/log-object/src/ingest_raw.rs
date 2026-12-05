@@ -53,7 +53,6 @@ pub struct BlockEncoder { pub level: i32 }
 impl BlockEncoder {
     pub fn new(level: i32) -> Self { Self { level } }
     pub fn compress(&mut self, src: &[u8]) -> Vec<u8> { zform::bytes::encode(src, self.level) }
-    pub fn compress_into(&mut self, src: &[u8], dst: &mut Vec<u8>) { zform::bytes::encode_into(src, self.level, dst); }
 }
 
 // ---- Primitive Encoding Helpers ---------------------------------------------
@@ -86,16 +85,6 @@ pub fn append_bytes(buf: &mut Vec<u8>, b: &[u8]) {
 #[inline(always)]
 pub fn append_str(buf: &mut Vec<u8>, s: &str) {
     append_bytes(buf, s.as_bytes());
-}
-
-#[inline(always)]
-pub fn uvarint_len(mut x: u64) -> usize {
-    let mut n = 1usize;
-    while x >= 0x80 {
-        x >>= 7;
-        n += 1;
-    }
-    n
 }
 
 pub fn base64_encode(data: &[u8]) -> String {
@@ -875,23 +864,6 @@ pub fn append_section_directory_and_footer(
     dst.extend_from_slice(&(index_len as u64).to_le_bytes());
     dst.extend_from_slice(b"TSL3");
     index_len
-}
-
-
-pub fn assemble_tslog_object<S>(
-    encoded_blocks: Vec<EncodedBlock>,
-    routing_hashes: &HashSet<u64, S>,
-    profile_hash: Option<&str>,
-    zenc: &mut BlockEncoder,
-) -> (Vec<u8>, usize, Vec<u8>) {
-    let mut asm = ObjectAssembler::new(Vec::with_capacity(4 << 20));
-    for blk in encoded_blocks {
-        asm.add_block(blk).expect("writing to a Vec cannot fail");
-    }
-    let (out, _, idx_len, routing_summary) = asm
-        .finish(routing_hashes, profile_hash, zenc)
-        .expect("writing to a Vec cannot fail");
-    (out, idx_len, routing_summary)
 }
 
 /// Writes an object as its blocks are encoded, so block bytes never accumulate in memory.

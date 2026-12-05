@@ -63,13 +63,9 @@ impl<'a> TslogObject<'a> {
         for _ord in 0..n_entries {
             let n_pairs = crate::wire::read_count(&idx_raw, &mut pos)?;
             let mut labels = Vec::with_capacity(n_pairs);
-            let mut type_label = String::new();
             for _ in 0..n_pairs {
                 let k = syms.get(read_uvarint(&idx_raw, &mut pos)? as usize).ok_or("symbol out of bounds")?.clone();
                 let v = syms.get(read_uvarint(&idx_raw, &mut pos)? as usize).ok_or("symbol out of bounds")?.clone();
-                if k == "type" {
-                    type_label = v.clone();
-                }
                 labels.push((k, v));
             }
             let block_off = read_uvarint(&idx_raw, &mut pos)? as usize;
@@ -79,7 +75,6 @@ impl<'a> TslogObject<'a> {
             let count = read_uvarint(&idx_raw, &mut pos)? as usize;
             block_off.checked_add(block_len).ok_or("block range overflow")?;
             entries.push(StreamEntry {
-                type_label,
                 labels,
                 block_off,
                 block_len,

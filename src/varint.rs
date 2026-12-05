@@ -36,11 +36,3 @@ pub fn append_varint(dst: &mut Vec<u8>, v: i64) {
     let ux = ((v << 1) ^ (v >> 63)) as u64;
     append_uvarint(dst, ux);
 }
-
-/// Decodes a signed 64-bit ZigZag + LEB128 varint from `buf`.
-#[inline]
-pub fn read_varint(buf: &[u8]) -> Option<(i64, usize)> {
-    let (ux, n) = read_uvarint(buf)?;
-    let v = ((ux >> 1) as i64) ^ -((ux & 1) as i64);
-    Some((v, n))
-}

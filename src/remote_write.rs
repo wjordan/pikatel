@@ -249,7 +249,6 @@ pub struct Batch {
 }
 
 impl Batch {
-    pub fn raw(&self) -> &[u8] { &self.raw }
     pub fn samples(&self) -> usize { self.samples.len() }
     pub(crate) fn series(&self) -> &[SeriesRef] { &self.series }
     pub(crate) fn samples_of(&self, s: &SeriesRef) -> &[Sample] { &self.samples[s.samples.0 as usize..s.samples.1 as usize] }

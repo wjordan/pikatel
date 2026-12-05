@@ -176,10 +176,6 @@ impl FieldsBuilder {
         self.spans.push((a as u32, b as u32, self.buf.len() as u32));
     }
 
-    pub fn contains_key(&self, key: &str) -> bool {
-        self.spans.iter().any(|&(a, b, _)| &self.buf[a as usize..b as usize] == key)
-    }
-
     /// The fields, a repeated key keeping its last value; true when a key repeated.
     pub fn finish(self) -> (Fields, bool) {
         let FieldsBuilder { buf, mut spans } = self;

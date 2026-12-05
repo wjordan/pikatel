@@ -60,22 +60,6 @@ impl BlockCol {
         }
     }
 
-    #[inline]
-    pub fn float(&self, row: usize, scratch: &mut Vec<u8>) -> Option<f64> {
-        match self {
-            BlockCol::Missing => None,
-            BlockCol::Int(v) => v.get(row).map(|&x| x as f64),
-            BlockCol::Col(col) => {
-                let b = match col {
-                    Col::Flat(c) => c.get(row)?,
-                    Col::Const { val, .. } => val.as_slice(),
-                    Col::Dict { dict, ords } => dict.get(*ords.get(row)? as usize)?,
-                    _ => col.get(row, scratch).ok()?,
-                };
-                std::str::from_utf8(b).ok()?.parse().ok()
-            }
-        }
-    }
 }
 
 pub const FOOTER_LEN: usize = 12;
@@ -334,13 +318,6 @@ impl NativeView {
     pub fn whole(data: Vec<u8>) -> Result<Self, String> {
         let (_, meta) = meta_bounds(&data, data.len())?.ok_or("native section directory out of reach")?;
         Self::from_buf(data, meta, true, None)
-    }
-
-    /// How many of the object's last bytes an open reads first: from its `OpenPlan`'s tail, or
-    /// else all its metadata. The view must hold that metadata.
-    pub fn open_len(&self) -> Result<usize, String> {
-        let size = self.buf.len();
-        Ok(size - open_plan(&self.buf[self.meta_off..], size)?.map_or(self.meta_off, |p| p.tail_off))
     }
 
     /// Whether a call since the last `take_missing` lacked bytes the view reads on demand; its

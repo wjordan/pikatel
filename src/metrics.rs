@@ -454,16 +454,6 @@ fn decode_object_chunk_many(data: &[u8], ordinals: &[usize], rd: &mut IndexReade
     Ok(out)
 }
 
-/// Decodes a self-contained range. Indexed-clock chunks need `decode_object_series_chunk`.
-pub fn decode_series_chunk(data: &[u8], series_ordinal: usize) -> Result<Vec<Sample>, String> {
-    encoder::decode_series(data, series_ordinal)
-}
-
-/// Decodes an object chunk using the time bounds already retained in its series index.
-pub fn decode_indexed_series_chunk(data: &[u8], series_ordinal: usize, min_t: i64, max_t: i64) -> Result<Vec<Sample>, String> {
-    encoder::decode_with_clock(data, Some(series_ordinal), Some((min_t, max_t)))
-}
-
 pub fn decode_metrics(data: &[u8]) -> Result<Vec<SeriesData>, String> {
     decode_metrics_budgeted(data, &crate::resources::Budget::new(u64::MAX)).map(|(series, _charge)| series)
 }
@@ -903,13 +893,6 @@ impl MetricsStore {
             .fetch_add(batch_samples, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Parses Prometheus / OpenMetrics text exposition format lines into `(SeriesData, sample_count)`:
-    /// `http_requests_total{method="GET",code="200"} 1027 1395066363000`
-    pub fn parse_prometheus_text(text: &str) -> Result<(Vec<SeriesData>, usize), String> {
-        Self::parse_prometheus_text_budgeted(text, &crate::resources::Budget::new(u64::MAX))
-            .map(|(batch, count, _charge)| (batch, count))
-    }
-
     pub(crate) fn parse_prometheus_text_budgeted(text: &str, memory: &Arc<crate::resources::Budget>)
         -> Result<(Vec<SeriesData>, usize, crate::resources::Reservation), String> {
         let reserve = |bytes| memory.reserve_reclaiming(bytes)
@@ -997,14 +980,6 @@ impl MetricsStore {
 
         let batch: Vec<SeriesData> = by_series.into_values().collect();
         Ok((batch, count, retained))
-    }
-
-    /// Parses and ingests Prometheus / OpenMetrics text exposition format lines:
-    /// `http_requests_total{method="GET",code="200"} 1027 1395066363000`
-    pub fn ingest_prometheus_text(&self, tenant: &str, text: &str) -> Result<usize, String> {
-        let (batch, count, _charge) = Self::parse_prometheus_text_budgeted(text, &self.memory)?;
-        self.append(tenant, &batch);
-        Ok(count)
     }
 
     /// Flushes the tenant's head buffer into an immutable `TSM2` object on object storage.

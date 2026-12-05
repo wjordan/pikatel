@@ -14,7 +14,7 @@ pub const BLOOM_K: u32 = 7;
 pub const DEFAULT_BLOOM_FLOOR_BITS: u32 = 1 << 14; // 16 Kbit = 2 KiB
 pub const MAX_BLOOM_BITS: u32 = 1 << 23; // 8 Mbit = 1 MiB
 
-pub use crate::varint::{append_uvarint, append_varint, read_uvarint, read_varint};
+pub use crate::varint::{append_uvarint, append_varint, read_uvarint};
 
 /// Hashes a `"name\x00value"` pair to 64 bits with a high-avalanche mixer.
 /// The NUL separator ensures injectivity across the pair boundary so `("ab", "c")`
@@ -134,43 +134,6 @@ pub fn bloom_has(blob: &[u8], name: &str, value: &str) -> bool {
     true
 }
 
-/// Folds every filter to the minimum power-of-two size (bounded by `floor_bits`)
-/// and ORs them together into a single superset Bloom filter with zero false negatives.
-pub fn union_blooms(blobs: &[&[u8]], floor_bits: u32) -> Option<Vec<u8>> {
-    if blobs.is_empty() {
-        return None;
-    }
-    let floor = if floor_bits == 0 {
-        DEFAULT_BLOOM_FLOOR_BITS
-    } else {
-        floor_bits
-    };
-    let mut size = floor;
-    for &b in blobs {
-        let (m, k, _) = parse_bloom(b)?;
-        if k != BLOOM_K || m < 64 || !m.is_power_of_two() {
-            return None;
-        }
-        size = size.min(m);
-    }
-    let acc_len = (size / 8) as usize;
-    let mut acc = vec![0u8; acc_len];
-    for &b in blobs {
-        let (_, _, bitset) = parse_bloom(b)?;
-        for chunk in bitset.chunks_exact(acc_len) {
-            for (dst, &src) in acc.iter_mut().zip(chunk.iter()) {
-                *dst |= src;
-            }
-        }
-    }
-    Some(encode_bloom(size, &acc))
-}
-
-/// Folds a single mergeable filter down to `min(m_bits, its_size)`.
-pub fn fold_bloom(blob: &[u8], m_bits: u32) -> Option<Vec<u8>> {
-    union_blooms(&[blob], m_bits)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,26 +173,5 @@ mod tests {
         let empty = build_bloom(&HashSet::new(), 1024);
         assert!(empty.is_empty());
         assert!(bloom_has(&empty, "any", "thing"));
-    }
-
-    #[test]
-    fn test_union_blooms_power_of_two_folding() {
-        let mut t1 = HashSet::new();
-        t1.insert(token_hash("env", "prod"));
-        t1.insert(token_hash("host", "h1"));
-        let b1 = build_bloom(&t1, 1024);
-
-        let mut t2 = HashSet::new();
-        for i in 0..500 {
-            t2.insert(token_hash("metric", &format!("m_{}", i)));
-        }
-        let b2 = build_bloom(&t2, 4096); // larger power-of-two filter
-
-        let merged = union_blooms(&[&b1, &b2], 1024).expect("should merge");
-        assert!(bloom_has(&merged, "env", "prod"));
-        assert!(bloom_has(&merged, "host", "h1"));
-        for i in 0..500 {
-            assert!(bloom_has(&merged, "metric", &format!("m_{}", i)));
-        }
     }
 }

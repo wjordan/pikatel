@@ -95,7 +95,6 @@ pub struct ColRange {
 
 #[derive(Clone, Debug)]
 pub struct StreamEntry {
-    pub type_label: String,
     pub labels: Vec<(String, String)>,
     pub(super) block_off: usize,
     pub(super) block_len: usize,

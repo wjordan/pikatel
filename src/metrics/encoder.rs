@@ -782,10 +782,6 @@ pub(super) fn decode_with_clocks(data: &[u8], ordinal: Option<usize>, clock: Opt
 
 }
 
-pub(super) fn decode_series(data: &[u8], ordinal: usize) -> Result<Vec<Sample>, String> {
-    decode(data, Some(ordinal))
-}
-
 #[cfg(test)]
 pub(super) fn decode_many(data: &[u8], ordinals: &[usize], clock: impl FnMut(usize) -> Option<(i64, i64)>) -> Result<Vec<(usize, Vec<Sample>)>, String> {
     decode_many_with_clocks(data, ordinals, clock, &[], FULL_WINDOW)
