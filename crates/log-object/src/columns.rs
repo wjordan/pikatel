@@ -42,13 +42,14 @@ fn packed_hex(values: &[&[u8]]) -> Option<Vec<u8>> {
 }
 
 /// Unstructured, high-entropy values are already near their fixed-width lower bound.
-/// A formatted graph adds work at both ends for the same literal bytes.
+/// A formatted graph adds work at both ends for the same literal bytes, and decodes one row
+/// only by decoding the whole column, so it must save a sixteenth to be kept.
 pub(super) fn hex_or_graph(values: &[&[u8]], graph: impl FnOnce() -> Vec<u8>) -> Vec<u8> {
     let Some(hex) = packed_hex(values) else { return graph() };
     let binary_len = values.len() * hex[1] as usize;
     if values.len() > 1 && hex.len() >= binary_len - binary_len / 16 { return hex; }
     let graph = graph();
-    if hex.len() < graph.len() { hex } else { graph }
+    if graph.len() + hex.len() / 16 < hex.len() { graph } else { hex }
 }
 
 fn decode_hex(raw: &[u8], count: usize) -> Result<(usize, Vec<u8>), String> {
