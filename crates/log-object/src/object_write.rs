@@ -15,7 +15,6 @@ use super::ingest_raw::{
 use super::lines::{LineOpts, LineSurvey, WrittenLines};
 use super::spool::{columns, BlockRows, Columns, RowSpool, Spool, SpoolRow};
 use super::{
-    field_routing_hash,
     token_hash, COL_LINE_REF, COL_ZLINE,
 };
 
@@ -99,7 +98,6 @@ fn encode_line_block(
     spool: &mut Spool,
     first_row: u64,
     zenc: &mut BlockEncoder,
-    routing_hashes: &mut HashSet<u64>,
     hints: &FieldHints,
     no_text: bool,
 ) -> Result<EncodedBlock, String> {
@@ -132,9 +130,6 @@ fn encode_line_block(
     let mut blooms = vec![BlockBloom { col: "_msg".into(), tok: Vec::new(), tri: Vec::new(), num: None }];
     for (c, name) in rows.names.iter().enumerate() {
         let vals = rows.col(c);
-        for v in vals.iter().filter(|v| !v.is_empty()) {
-            routing_hashes.insert(field_routing_hash(name.as_bytes(), v));
-        }
         let mut graph = || frame_column(super::COL_GRAPH, &zform::column::Encoder::default().encode(&vals), zenc);
         let mut data = if hints.message_column { super::columns::hex_or_graph(&vals, graph) } else { graph() };
         let mut mode = data[0];
@@ -214,8 +209,8 @@ impl RowOrder {
     }
 }
 
-/// Encodes `rows` as one object in memory. Returns the object, index length, time bounds,
-/// summary bloom and routing summary.
+/// Encodes `rows` as one object in memory. Returns the object, index length, time bounds and
+/// summary bloom.
 pub fn encode_object(
     rows: RowSpool,
     lines: &LineOpts,
@@ -223,15 +218,14 @@ pub fn encode_object(
     no_text: bool,
     row_order: RowOrder,
     zstd_level: i32,
-) -> Result<(Vec<u8>, usize, i64, i64, Vec<u8>, Vec<u8>), String> {
-    let (out, _, idx_len, min_t, max_t, summary, routing, _) = encode_spooled_object(
+) -> Result<(Vec<u8>, usize, i64, i64, Vec<u8>), String> {
+    let (out, _, idx_len, min_t, max_t, summary, _) = encode_spooled_object(
         rows, Vec::new(), profile_hash, no_text, None, row_order, &FieldHints::default(), zstd_level, lines,
     )?;
-    Ok((out, idx_len, min_t, max_t, summary, routing))
+    Ok((out, idx_len, min_t, max_t, summary))
 }
 
-/// Returns the sink, object length, index length, time bounds, summary bloom, routing summary and
-/// how well the message model fit the rows.
+/// Returns the sink, object length, index length, time bounds, summary bloom and how well the message model fit the rows.
 /// Where the term index spills, and the disk budget its spill file is charged to.
 // Spill directory, its disk budget, and the row-offset cap K.
 /// Where a term index spills, its disk and memory budgets, and its row-offset limit.
@@ -260,7 +254,7 @@ pub fn encode_spooled_object<W: Write>(
     hints: &FieldHints,
     zstd_level: i32,
     lines: &LineOpts,
-) -> Result<(W, usize, usize, i64, i64, Vec<u8>, Vec<u8>, PlanFit), String> {
+) -> Result<(W, usize, usize, i64, i64, Vec<u8>, PlanFit), String> {
     encode_spooled_object_with_indexes(
         rows, sink, profile_hash, no_text, ObjectIndexes { terms: term_index, ranked: None },
         row_order, hints, zstd_level, lines,
@@ -277,7 +271,7 @@ pub fn encode_spooled_object_with_indexes<W: Write>(
     hints: &FieldHints,
     zstd_level: i32,
     lines: &LineOpts,
-) -> Result<(W, usize, usize, i64, i64, Vec<u8>, Vec<u8>, PlanFit), String> {
+) -> Result<(W, usize, usize, i64, i64, Vec<u8>, PlanFit), String> {
     let RowSpool { mut spool, mut streams, keys, field_names, .. } = rows;
     let field_name = match &row_order {
         RowOrder::Time => None,
@@ -361,7 +355,6 @@ pub fn encode_spooled_object_with_indexes<W: Write>(
         Some(r) => Some((super::ranked_index::FieldBuilders::new(r.budget, r.fields)?, r.tenant, r.add)),
         None => None,
     };
-    let mut routing_hashes = HashSet::with_capacity(65536);
     // Fields can reference the completed message file, so encode messages first.
     let mut written = if hints.message_column && lines.profile.is_none() && terms.is_none() && ranked.is_none() {
         None
@@ -403,7 +396,7 @@ pub fn encode_spooled_object_with_indexes<W: Write>(
             asm.add_identifiers(&msgs);
         }
         let part = BlockPart { labels: spec.labels, rows: &rows };
-        let mut blk = encode_line_block(&part, written.as_mut(), &mut spool, first_row, &mut zenc, &mut routing_hashes, hints, no_text)?;
+        let mut blk = encode_line_block(&part, written.as_mut(), &mut spool, first_row, &mut zenc, hints, no_text)?;
         first_row += rows.len() as u64;
         refer_ids(&mut blk, &rows, hints, &mut zenc);
         asm.add_block(blk)?;
@@ -427,13 +420,9 @@ pub fn encode_spooled_object_with_indexes<W: Write>(
     if let Some((builder, _, _)) = ranked {
         asm.set_ranked_index(builder);
     }
-    let (sink, total, idx_len, routing_summary) = asm.finish(
-        &routing_hashes,
-        prof_opt,
-        &mut zenc,
-    )?;
+    let (sink, total, idx_len) = asm.finish(prof_opt, &mut zenc)?;
     let summary_bloom = build_bloom(&summary_tokens);
-    Ok((sink, total, idx_len, min_t, max_t, summary_bloom, routing_summary, fit))
+    Ok((sink, total, idx_len, min_t, max_t, summary_bloom, fit))
 }
 
 /// Tokenizer threads beside the encoder; tokenizing is cheaper per row than encoding.
@@ -479,7 +468,7 @@ mod tests {
         no_text: bool,
         row_order: RowOrder,
         zstd_level: i32,
-    ) -> Result<(Vec<u8>, usize, i64, i64, Vec<u8>, Vec<u8>), String> {
+    ) -> Result<(Vec<u8>, usize, i64, i64, Vec<u8>), String> {
         let rows = spool_rows(streams);
         encode_object(rows, &LineOpts::default(), profile_hash, no_text, row_order, zstd_level)
     }
@@ -524,7 +513,7 @@ mod tests {
     fn encode_and_read_ts(order: RowOrder) -> Vec<i64> {
         let rows = vec![row(200, "b"), row(300, "a"), row(50, "b"), row(100, "a")];
         let mut streams = BTreeMap::from([("T".to_string(), rows)]);
-        let (obj, _, min_t, max_t, _, _) =
+        let (obj, _, min_t, max_t, _) =
             encode_tslog_object(&mut streams, "", true, order, 1).unwrap();
         assert_eq!((min_t, max_t), (50, 300));
 

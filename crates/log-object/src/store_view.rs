@@ -78,8 +78,8 @@ pub fn has_native_footer(tail: &[u8]) -> bool {
 
 /// Where the blocks end, from the object's last `tail.len()` bytes; None when the tail does not
 /// reach back to the section directory.
-/// Where the blocks end and where the metadata a reader needs begins. The per-file routing
-/// filter serves only whole-directory scans, so a writer laying it first lets readers skip it.
+/// Where the blocks end and where the metadata a reader needs begins. Writers lay the term
+/// index (and older ones a routing filter) first so that readers skip them.
 pub fn meta_bounds(tail: &[u8], size: usize) -> Result<Option<(usize, usize)>, String> {
     if !has_native_footer(tail) {
         return Err("not a native object".into());

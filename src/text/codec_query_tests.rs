@@ -30,7 +30,7 @@ use super::super::*;
         no_text: bool,
         row_order: RowOrder,
         zstd_level: i32,
-    ) -> Result<(Vec<u8>, usize, i64, i64, Vec<u8>, Vec<u8>), String> {
+    ) -> Result<(Vec<u8>, usize, i64, i64, Vec<u8>), String> {
         let rows = spool_rows(streams);
         encode_object(rows, &LineOpts::default(), profile_hash, no_text, row_order, zstd_level)
     }

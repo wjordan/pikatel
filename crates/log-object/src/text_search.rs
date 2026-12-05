@@ -241,7 +241,7 @@ pub fn crc32_ieee_parts(parts: &[&[u8]]) -> u32 {
     crc32_ieee_resume(0, parts)
 }
 
-/// Slicing-by-8 tables: routing pages run to a megabyte per object and every WAL record is summed.
+/// Slicing-by-8 tables: every WAL record is summed.
 pub(super) const T: [[u32; 256]; 8] = {
         let mut t = [[0u32; 256]; 8];
         let mut i = 0;
@@ -433,16 +433,4 @@ pub fn msg_bloom_may_match(tok: &[u8], tri: &[u8], needle: &[u8], word_mode: boo
     } else {
         substr_may_match(tri, needle)
     }
-}
-
-pub(super) fn routing_mix(mut h: u64) -> u64 {
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h ^= h >> 27;
-    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-    h ^ (h >> 31)
-}
-
-pub(super) fn field_routing_hash(name: &[u8], value: &[u8]) -> u64 {
-    routing_mix(token_hash(name, value) ^ 0x6669_656c_6476_3100)
 }

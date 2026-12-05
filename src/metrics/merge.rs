@@ -79,7 +79,6 @@ pub(super) fn merge(codec: &MetricsCodec, bucket: &Arc<dyn ObjectStore>, job: &M
         size: chunk_len + index_len as u64 + super::METRICS_FOOTER_LEN as u64,
         idx_len: index_len as u64,
         bloom: build_bloom(&tokens, job.bloom_floor_bits),
-        routing: Vec::new(),
         raw_size: present.iter().map(|o| o.raw_size).sum(),
     };
     Ok(Some((meta, present.into_iter().map(|o| o.key).collect())))

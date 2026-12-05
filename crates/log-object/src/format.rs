@@ -13,6 +13,7 @@ pub struct Section {
 
 pub(super) const SEC_BLOCKS: u16 = 1;
 pub(super) const SEC_BLOOMS: u16 = 2;
+/// A field routing filter, no longer written; readers skip it in older objects.
 pub(super) const SEC_ROUTING: u16 = 3;
 pub(super) const SEC_INDEX: u16 = 6;
 pub(super) const SEC_PROFILE: u16 = 7;

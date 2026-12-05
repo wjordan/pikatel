@@ -5,9 +5,8 @@ use std::ffi::c_void;
 use std::io::Write;
 
 use super::{
-    SEC_BLOCKS, SEC_BLOOMS, SEC_INDEX, SEC_NUMRANGE, SEC_PROFILE, SEC_ROUTING,
-    Section, crc32_ieee, field_routing_hash, hash_token, hash_trigram,
-    routing_mix, token_hash, word_register_mask, xxh64,
+    SEC_BLOCKS, SEC_BLOOMS, SEC_INDEX, SEC_NUMRANGE, SEC_PROFILE,
+    Section, hash_token, hash_trigram, token_hash, word_register_mask, xxh64,
 };
 use super::spool::{columns, BlockRows, RowSpool};
 
@@ -338,7 +337,7 @@ fn encode_numeric_prefix(messages: &[&[u8]]) -> Option<(u8, Vec<u8>)> {
     Some((super::COL_GRAPH, out))
 }
 
-// ---- Bloom Filters, Field Routing, Index, ColumnDir, SectionDir -------------
+// ---- Bloom Filters, Index, ColumnDir, SectionDir -------------
 
 /// Routing and token hashes are already uniform, so their sets mix them with one multiply
 /// instead of rehashing. The per-process key stops crafted values from colliding on purpose;
@@ -601,101 +600,6 @@ pub fn append_bloom_section(
         None
     };
     (sec, dir, cols)
-}
-
-pub fn encode_field_routing_summary(
-    section_off: u64,
-    pages: u32,
-    page_bytes: u32,
-    total_len: u64,
-) -> [u8; 40] {
-    let mut b = [0u8; 40];
-    b[0..8].copy_from_slice(b"TSLFR001");
-    b[8..16].copy_from_slice(&section_off.to_le_bytes());
-    b[16..20].copy_from_slice(&pages.to_le_bytes());
-    b[20..24].copy_from_slice(&page_bytes.to_le_bytes());
-    b[24..32].copy_from_slice(&total_len.to_le_bytes());
-    b[32..36].copy_from_slice(&7u32.to_le_bytes());
-    let crc = crc32_ieee(&b[0..36]);
-    b[36..40].copy_from_slice(&crc.to_le_bytes());
-    b
-}
-
-pub fn append_field_routing_section<S>(
-    dst: &mut Vec<u8>,
-    base: usize,
-    object_bytes: usize,
-    routing_hashes: &HashSet<u64, S>,
-) -> (Option<Section>, Vec<u8>) {
-    if routing_hashes.is_empty() {
-        return (None, Vec::new());
-    }
-    let estimate = routing_hashes.len() as f64;
-    let desired = estimate * 1.1 * 10.0 / 8.0;
-    let mut payload = 64u32;
-    while (payload as f64) < desired && payload < (1 << 20) {
-        payload *= 2;
-    }
-    // Only whole-directory scans probe this filter; on a small object its fixed cost dwarfs
-    // what it saves, so objects under 16x the filter go without.
-    if payload as usize > object_bytes / 16 {
-        return (None, Vec::new());
-    }
-    if (1.0 - (-7.0 * estimate / ((payload * 8) as f64)).exp()).powi(7) > 0.05 {
-        return (None, Vec::new());
-    }
-    let mut pages = 1u32;
-    while pages < 256 && payload / pages > 1024 {
-        pages *= 2;
-    }
-    let page_bytes = (payload / pages) as usize;
-    let pages_usize = pages as usize;
-
-    let mut page_bufs = vec![vec![0u8; page_bytes]; pages_usize];
-    let mask = (page_bytes * 8 - 1) as u64;
-    for &h in routing_hashes {
-        let p_idx = (h as usize) & (pages_usize - 1);
-        let page = &mut page_bufs[p_idx];
-        let mut pos = routing_mix(h ^ 0x7061_6765_6269_7473);
-        let step = routing_mix(h ^ 0x626c_6f6f_6d73_7465) | 1;
-        for _ in 0..7 {
-            let bit = (pos & mask) as usize;
-            page[bit >> 3] |= 1 << (bit & 7);
-            pos = pos.wrapping_add(step);
-        }
-    }
-    for page in &page_bufs {
-        let occupied: u32 = page.iter().map(|b| b.count_ones()).sum();
-        if ((occupied as f64) / ((page_bytes * 8) as f64)).powi(7) > 0.05 {
-            return (None, Vec::new());
-        }
-    }
-
-    let sec_off = base + dst.len();
-    let total_len = pages_usize * (page_bytes + 4) + 40;
-    dst.reserve(total_len);
-    for page in &page_bufs {
-        dst.extend_from_slice(page);
-        let crc = crc32_ieee(page);
-        dst.extend_from_slice(&crc.to_le_bytes());
-    }
-    let summary = encode_field_routing_summary(
-        sec_off as u64,
-        pages,
-        page_bytes as u32,
-        total_len as u64,
-    );
-    dst.extend_from_slice(&summary);
-    (
-        Some(Section {
-            kind: SEC_ROUTING,
-            version: 1,
-            required: false,
-            off: sec_off,
-            len: total_len,
-        }),
-        summary.to_vec(),
-    )
 }
 
 // ---- Index, ColumnDir, SectionDir & TSL3 Footer -----------------------------
@@ -971,13 +875,12 @@ impl<W: Write> ObjectAssembler<W> {
         self.flush_buf()
     }
 
-    /// Returns the sink, the object's length, the index length and the routing summary.
-    pub fn finish<S>(
+    /// Returns the sink, the object's length and the index length.
+    pub fn finish(
         mut self,
-        routing_hashes: &HashSet<u64, S>,
         profile_hash: Option<&str>,
         zenc: &mut BlockEncoder,
-    ) -> Result<(W, usize, usize, Vec<u8>), String> {
+    ) -> Result<(W, usize, usize), String> {
         let base = self.written;
         let mut sections = vec![Section {
             kind: SEC_BLOCKS,
@@ -989,14 +892,8 @@ impl<W: Write> ObjectAssembler<W> {
         let built_entries = std::mem::take(&mut self.built_entries);
         let block_blooms = std::mem::take(&mut self.block_blooms);
 
-        // Routing and then the term index go first so readers that never probe them
-        // (`store_view::meta_bounds`) skip them.
-        // An object's lines count toward its size wherever they are kept.
-        let sized = base + self.lines.as_ref().map_or(0, |l| l.2 as usize);
-        let (rsec, routing_summary) = append_field_routing_section(&mut self.buf, base, sized, routing_hashes);
-        if let Some(rsec) = rsec {
-            sections.push(rsec);
-        }
+        // The term index goes first so readers that never probe it (`store_view::meta_bounds`)
+        // skip it.
         if let Some(terms) = self.terms.take() {
             self.flush_buf()?;
             let len = terms.write(&mut self.sink)?;
@@ -1101,7 +998,7 @@ impl<W: Write> ObjectAssembler<W> {
         let idx_len = append_section_directory_and_footer(out, &sections, index_region_off);
         self.flush_buf()?;
         let total = self.written;
-        Ok((self.sink, total, idx_len, routing_summary))
+        Ok((self.sink, total, idx_len))
     }
 }
 
@@ -1155,20 +1052,18 @@ pub fn split_block_ranges(
     blocks
 }
 
-/// `_msg` first, then one column per field name in byte order, each with its bloom; non-empty field
-/// values go into `routing_hashes`.
-pub fn encode_raw_block<S: std::hash::BuildHasher>(
+/// `_msg` first, then one column per field name in byte order, each with its bloom.
+pub fn encode_raw_block(
     labels: &[(String, String)],
     block: &BlockRows,
     zenc: &mut BlockEncoder,
     no_text_blooms: bool,
     word_bloom: bool,
-    routing_hashes: &mut HashSet<u64, S>,
 ) -> EncodedBlock {
     let msg_slices = block.msgs();
     let field_slices: Vec<Vec<&[u8]>> = (0..block.names.len()).map(|c| block.col(c)).collect();
     encode_raw_block_slices(labels, &block.ts, &block.names, &msg_slices, &field_slices,
-        zenc, no_text_blooms, word_bloom, routing_hashes)
+        zenc, no_text_blooms, word_bloom)
 }
 
 /// Only root JSON objects can contribute derived fields. Most lines can decide this by
@@ -1183,23 +1078,11 @@ pub(super) fn stored_only(messages: &[&[u8]]) -> bool {
 }
 
 /// Borrows resident rows directly, avoiding a serialize-to-spool and reload pass.
-pub fn encode_raw_block_slices<S: std::hash::BuildHasher>(
+pub fn encode_raw_block_slices(
     labels: &[(String, String)], ts: &[i64], names: &[String], msg_slices: &[&[u8]],
-    field_slices: &[Vec<&[u8]>], zenc: &mut BlockEncoder, no_text_blooms: bool,
-    word_bloom: bool, routing_hashes: &mut HashSet<u64, S>,
+    field_slices: &[Vec<&[u8]>], zenc: &mut BlockEncoder, no_text_blooms: bool, word_bloom: bool,
 ) -> EncodedBlock {
     let n = ts.len();
-    for (name, vals) in names.iter().zip(field_slices) {
-        let mut previous = None;
-        for v in vals.iter().filter(|v| !v.is_empty()) {
-            if previous == Some(v) {
-                continue;
-            }
-            previous = Some(v);
-            routing_hashes.insert(field_routing_hash(name.as_bytes(), v));
-        }
-    }
-
     let ts_bytes = compress_timestamps(ts, zenc);
     let mut cols = Vec::with_capacity(1 + field_slices.len());
     let mut blooms = Vec::with_capacity(1 + field_slices.len());
@@ -1270,7 +1153,6 @@ pub fn encode_raw_object(
     let mut max_t = i64::MIN;
     let mut encoded_blocks = Vec::new();
     let mut identifiers = Vec::new();
-    let mut routing_hashes = HashSet64::with_capacity_and_hasher(4096, Default::default());
     let mut summary_tokens = HashSet::with_capacity(32);
 
     for (_, mut stream) in streams {
@@ -1294,7 +1176,6 @@ pub fn encode_raw_object(
                 zenc,
                 no_text_blooms,
                 word_bloom,
-                &mut routing_hashes,
             ));
         }
     }
@@ -1311,9 +1192,8 @@ pub fn encode_raw_object(
         asm.add_block(blk)?;
     }
     let summary_bloom = build_bloom(&summary_tokens);
-    let (data, _, idx_len, routing_summary) =
-        asm.finish(&routing_hashes, None, zenc)?;
-    Ok(Some(RawEncodedObject { data, idx_len, min_t, max_t, summary_bloom, routing_summary }))
+    let (data, _, idx_len) = asm.finish(None, zenc)?;
+    Ok(Some(RawEncodedObject { data, idx_len, min_t, max_t, summary_bloom }))
 }
 
 pub struct RawEncodedObject {
@@ -1322,7 +1202,6 @@ pub struct RawEncodedObject {
     pub min_t: i64,
     pub max_t: i64,
     pub summary_bloom: Vec<u8>,
-    pub routing_summary: Vec<u8>,
 }
 
 #[cfg(test)]

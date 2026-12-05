@@ -875,7 +875,6 @@ fn encode_raw(streams: Vec<StreamData>, summary_fields: &[String]) -> Result<Opt
     }
     let mut asm = ObjectAssembler::new(Vec::with_capacity(4 << 20));
     let mut zenc = BlockEncoder::new(RAW_COMPRESSION_LEVEL);
-    let mut routing = crate::text::ingest_raw::HashSet64::default();
     let (mut min_t, mut max_t) = (i64::MAX, i64::MIN);
     let mut derived = BTreeMap::new();
     let (mut blocks, mut tokens) = (0, HashSet::new());
@@ -926,13 +925,13 @@ fn encode_raw(streams: Vec<StreamData>, summary_fields: &[String]) -> Result<Opt
             let values: Vec<_> = columns.into_iter().map(|(_, v)| v).collect();
             asm.add_identifiers(&messages);
             asm.add_block(encode_raw_block_slices(&labels, &ts, &names, &messages, &values,
-                &mut zenc, true, false, &mut routing))?;
+                &mut zenc, true, false))?;
             blocks += 1;
         }
     }
     if blocks == 0 { return Ok(None); }
     asm.set_field_names(field_names.into_iter().collect());
-    let (data, _, _, _) = asm.finish(&routing, None, &mut zenc)?;
+    let (data, _, _) = asm.finish(None, &mut zenc)?;
     Ok(Some((RawObject { data, min_t, max_t }, tokens)))
 }
 
@@ -947,7 +946,6 @@ fn encode_raw_borrowed<'a>(streams: impl Iterator<Item = &'a StreamData>, summar
     }
     let mut asm = ObjectAssembler::new(Vec::with_capacity(4 << 20));
     let mut zenc = BlockEncoder::new(RAW_COMPRESSION_LEVEL);
-    let mut routing = crate::text::ingest_raw::HashSet64::default();
     let (mut min_t, mut max_t) = (i64::MAX, i64::MIN);
     let mut derived = BTreeMap::new();
     let (mut blocks, mut tokens) = (0, HashSet::new());
@@ -998,13 +996,13 @@ fn encode_raw_borrowed<'a>(streams: impl Iterator<Item = &'a StreamData>, summar
             let values: Vec<_> = columns.into_iter().map(|(_, v)| v).collect();
             asm.add_identifiers(&messages);
             asm.add_block(encode_raw_block_slices(&labels, &ts, &names, &messages, &values,
-                &mut zenc, true, false, &mut routing))?;
+                &mut zenc, true, false))?;
             blocks += 1;
         }
     }
     if blocks == 0 { return Ok(None); }
     asm.set_field_names(field_names.into_iter().collect());
-    let (data, _, _, _) = asm.finish(&routing, None, &mut zenc)?;
+    let (data, _, _) = asm.finish(None, &mut zenc)?;
     Ok(Some((RawObject { data, min_t, max_t }, tokens)))
 }
 
@@ -1221,7 +1219,7 @@ impl LogsCodec {
         let meta = ObjMeta {
             key: output.key, level: output.level, min_t: output.min_t, max_t: output.max_t,
             size: output.size, idx_len: output.idx_len as u64, count_tail: rep.count_tail as u64, bloom: output.summary_bloom,
-            routing: Vec::new(), raw_size,
+            raw_size,
         };
         Ok(Some((meta, rep.read)))
     }
@@ -5030,7 +5028,7 @@ mod tests {
 
     fn object(data: &[u8]) -> ObjMeta {
         ObjMeta { key: "object".into(), level: String::new(), min_t: 0, max_t: 0, size: data.len() as u64, idx_len: 0, count_tail: 0,
-            bloom: Vec::new(), routing: Vec::new(), raw_size: 0 }
+            bloom: Vec::new(), raw_size: 0 }
     }
     fn exact() -> EngineConfig { EngineConfig { fetch_align_bytes: 0, ..Default::default() } }
 
@@ -5488,7 +5486,7 @@ mod tests {
             spool.push(&[("service", "api")], entry.t, entry.line.as_bytes(), &stored).unwrap();
             expected.push(entry);
         }
-        let (bytes, _, _, lo, hi, _, _, _) = encode_spooled_object(spool, Vec::new(), "", true,
+        let (bytes, _, _, lo, hi, _, _) = encode_spooled_object(spool, Vec::new(), "", true,
             None, RowOrder::Time, &FieldHints::default(), 1, &LineOpts::default()).unwrap();
         let open = || {
             let probe = Arc::new(Probe { inner: MemBucket::new(), short_from: u64::MAX.into(), ..Default::default() });
@@ -5565,7 +5563,7 @@ mod tests {
             rows.push(&[("service", "api")], T_NS + i, line.as_bytes(), &[]).unwrap();
             expected.push((T_NS + i, line));
         }
-        let (bytes, _, _, lo, hi, _, _, _) = encode_spooled_object(rows, Vec::new(), "", true,
+        let (bytes, _, _, lo, hi, _, _) = encode_spooled_object(rows, Vec::new(), "", true,
             None, RowOrder::Time, &FieldHints::default(), 1, &LineOpts::default()).unwrap();
         // Separate cold readers see the same rows. Combining the blocks lets the
         // store fetch adjacent field ranges together before publishing any group.

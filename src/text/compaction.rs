@@ -200,7 +200,7 @@ pub(crate) fn compact_inputs(
         if opts.draft { DRAFT_ZSTD_LEVEL } else { opts.zstd_level },
         &lines,
     )
-    .and_then(|(mut sink, _, idx_len, min_t, max_t, summary_bloom, routing_summary, fit)| {
+    .and_then(|(mut sink, _, idx_len, min_t, max_t, summary_bloom, fit)| {
         sink.seal().map_err(|e| super::spool::io_msg("object write", e))?;
         if let Some(p) = profile.filter(|_| manifest.is_none()) {
             write_codec_profile(dst, &prefix, p, &profile_hash)?;
@@ -213,10 +213,10 @@ pub(crate) fn compact_inputs(
             let key = job.keys.object_key(tenant, job.level, job.owner, min_t, max_t, job.id);
             let (open_len, count_tail) = staged_open_lengths(&tmp, idx_len)?;
             super::ingest_raw::install_object(&at, key, min_t, max_t, install, open_len,
-                crate::bloom::build_bloom(&tokens, job.bloom_floor_bits), routing_summary, &profile_hash)
+                crate::bloom::build_bloom(&tokens, job.bloom_floor_bits), &profile_hash)
                 .map(|meta| (meta, fit, count_tail))
         } else {
-            install_tslog_object(&at, min_t, max_t, install, idx_len, summary_bloom, routing_summary, &profile_hash)
+            install_tslog_object(&at, min_t, max_t, install, idx_len, summary_bloom, &profile_hash)
                 .map(|meta| (meta, fit, 0))
         }
     });

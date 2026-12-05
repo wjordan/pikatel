@@ -418,7 +418,6 @@ impl<'a> RawWriter<'a> {
             |key| target.put(key, data).map(|_| data.len() as u64),
             obj.idx_len,
             obj.summary_bloom,
-            obj.routing_summary,
             "",
         )?);
         Ok(())
@@ -527,7 +526,6 @@ pub(crate) fn parse_manifest(data: &[u8]) -> Result<(Vec<WrittenObjMeta>, TimeUn
             size,
             idx_len: idx("x").unwrap_or(0),
             summary_bloom: idx("b").and_then(|i| blooms.get(i)).map(|b| base64_decode(b)).unwrap_or_default(),
-            routing_summary: m.get("r").and_then(|v| v.as_str()).map(base64_decode).unwrap_or_default(),
             profile_hash: idx("c")
                 .filter(|&c| c > 0)
                 .and_then(|c| profs.get(c - 1))

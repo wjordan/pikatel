@@ -1357,7 +1357,6 @@ impl KeyScheme {
                         idx_len: 0,
                         count_tail: 0,
                         bloom: Vec::new(),
-                        routing: Vec::new(),
                         raw_size: 0,
                     });
                 }
@@ -1416,7 +1415,6 @@ pub struct ObjMeta {
     /// Bytes at the end covering the log count index; zero for an unknown or distant index.
     pub count_tail: u64,
     pub bloom: Vec<u8>,
-    pub routing: Vec<u8>,
     /// Uncompressed payload bytes the object holds (logs: `_msg` bytes); 0 when unknown.
     pub raw_size: u64,
 }
@@ -1469,7 +1467,6 @@ pub fn encode_manifest_doc(doc: &ManifestDoc) -> Vec<u8> {
         let comma = if i + 1 < doc.objects.len() { "," } else { "" };
         let mut optional = String::new();
         if o.count_tail != 0 { optional.push_str(&format!(",\"countTail\":{}", o.count_tail)); }
-        if !o.routing.is_empty() { optional.push_str(&format!(",\"routing\":\"{}\"", hex_encode(&o.routing))); }
         s.push_str("    {\"key\":");
         json_str(&mut s, &o.key);
         s.push_str(",\"level\":");
@@ -1520,7 +1517,6 @@ pub fn decode_manifest_doc(data: &[u8]) -> Result<ManifestDoc, StoreError> {
         if min_t > max_t || size < 0 || idx_len < 0 || idx_len > size || count_tail < 0 || count_tail > size { return Err(bad()); }
         objects.push(ObjMeta { key, level, min_t, max_t, size: size as u64, idx_len: idx_len as u64, count_tail: count_tail as u64,
             bloom: r.get("bloom").and_then(JsonVal::as_str).and_then(decode_manifest_bloom).unwrap_or_default(),
-            routing: r.get("routing").and_then(JsonVal::as_str).and_then(hex_decode).unwrap_or_default(),
             raw_size: r.get("rawSize").and_then(JsonVal::as_u64).unwrap_or(0) });
     }
     let mut retired = Vec::new();
@@ -2193,7 +2189,7 @@ impl<C: SignalCodec> Engine<C> {
         let revision = st.tenant_revision(tenant);
         if known == revision { return Ok((revision, None)); }
         if let Some(objects) = st.man.get(tenant) {
-            budget.reserve(objects.iter().map(|o| (std::mem::size_of::<ObjMeta>() + o.key.len() + o.level.len() + o.bloom.len() + o.routing.len()) as u64).sum())?;
+            budget.reserve(objects.iter().map(|o| (std::mem::size_of::<ObjMeta>() + o.key.len() + o.level.len() + o.bloom.len()) as u64).sum())?;
         }
         Ok((revision, Some(st.man.get(tenant).cloned().unwrap_or_default())))
     }
@@ -2266,7 +2262,7 @@ impl<C: SignalCodec> Engine<C> {
         let (idx_len, count_tail) = self.codec.index_read_lengths(data);
         Ok(ObjMeta { key, level: level.to_owned(), min_t, max_t, size: data.len() as u64,
             idx_len, count_tail, bloom: build_bloom(tokens, self.cfg.bloom_floor_bits),
-            routing: Vec::new(), raw_size })
+            raw_size })
     }
 
     /// Commits any deferred manifests across all tenants.
@@ -2308,7 +2304,7 @@ impl<C: SignalCodec> Engine<C> {
                 if o.pruned_by(eq_matchers) { continue; }
                 all.push(if summaries { o.clone() } else { ObjMeta {
                     key: o.key.clone(), level: o.level.clone(), min_t: o.min_t, max_t: o.max_t,
-                    size: o.size, idx_len: o.idx_len, count_tail: o.count_tail, raw_size: o.raw_size, bloom: Vec::new(), routing: Vec::new(),
+                    size: o.size, idx_len: o.idx_len, count_tail: o.count_tail, raw_size: o.raw_size, bloom: Vec::new(),
                 } });
             }
         };
@@ -2700,7 +2696,6 @@ impl<C: SignalCodec> Engine<C> {
             size: merged_bytes.len() as u64,
             idx_len, count_tail,
             bloom: self.summarize(&merged_bytes),
-            routing: Vec::new(),
             raw_size: present.iter().map(|o| o.raw_size).sum(),
         };
         let outputs = [out_meta];
@@ -3694,7 +3689,7 @@ mod tests {
         let bloom = build_bloom(&[token_hash("job", "api")].into_iter().collect(), 1024);
         let doc = ManifestDoc { write: 7, tail: true, objects: vec![ObjMeta {
             key: "metrics/t/raw/owner/1.tsm".into(), level: LEVEL_RAW.into(), min_t: -1, max_t: 2,
-            size: 100, idx_len: 20, count_tail: 0, bloom: bloom.clone(), routing: vec![1, 2], raw_size: 200,
+            size: 100, idx_len: 20, count_tail: 0, bloom: bloom.clone(), raw_size: 200,
         }], retired: vec![RetiredObj { key: "metrics/t/raw/owner/\"0\".tsm".into(), at: -7 }] };
         let encoded = encode_manifest_doc(&doc);
         let decoded = decode_manifest_doc(&encoded).unwrap();
@@ -4555,7 +4550,7 @@ mod tests {
         let read_plan = eng.plan_read_objects("t1", 0, 10_000, &[("host", "h1")]).unwrap();
         assert_eq!(read_plan.len(), 1);
         let mut expected = planned_h1[0].clone();
-        expected.bloom.clear(); expected.routing.clear();
+        expected.bloom.clear();
         assert_eq!(read_plan[0], expected);
         assert!(!eng.list_objects("t1").unwrap()[0].bloom.is_empty());
 

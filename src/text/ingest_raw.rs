@@ -17,7 +17,6 @@ pub struct WrittenObjMeta {
     pub size: u64,
     pub idx_len: usize,
     pub summary_bloom: Vec<u8>,
-    pub routing_summary: Vec<u8>,
     pub profile_hash: String,
 }
 
@@ -50,7 +49,6 @@ pub fn write_manifest_v3(
         s: u64,
         x: usize,
         b: Option<usize>,
-        r: String,
         c: usize,
     }
     let mut recs = Vec::with_capacity(objs.len());
@@ -84,11 +82,6 @@ pub fn write_manifest_v3(
             profs_map.insert(o.profile_hash.clone(), idx);
             idx
         };
-        let r = if o.routing_summary.is_empty() {
-            String::new()
-        } else {
-            base64_encode(&o.routing_summary)
-        };
         recs.push(ObjRec {
             p,
             l: o.level.clone(),
@@ -98,7 +91,6 @@ pub fn write_manifest_v3(
             s: o.size,
             x: o.idx_len,
             b,
-            r,
             c,
         });
     }
@@ -171,10 +163,6 @@ pub fn write_manifest_v3(
             comma(&mut json);
             json.push_str(&format!("\"b\":{}", b_idx));
         }
-        if !r.r.is_empty() {
-            comma(&mut json);
-            json.push_str(&format!("\"r\":\"{}\"", r.r));
-        }
         if r.c != 0 {
             comma(&mut json);
             json.push_str(&format!("\"c\":{}", r.c));
@@ -203,17 +191,16 @@ pub fn install_tslog_object(
     install: impl FnOnce(&str) -> Result<u64, String>,
     idx_len: usize,
     summary_bloom: Vec<u8>,
-    routing_summary: Vec<u8>,
     profile_hash: &str,
 ) -> Result<WrittenObjMeta, String> {
     let key = object_key(at.prefix, at.level, at.owner, min_t, max_t, at.id, at.unit);
-    install_object(at, key, min_t, max_t, install, idx_len, summary_bloom, routing_summary, profile_hash)
+    install_object(at, key, min_t, max_t, install, idx_len, summary_bloom, profile_hash)
 }
 
 pub(crate) fn install_object(
     at: &ObjectPlacement, key: String, min_t: i64, max_t: i64,
     install: impl FnOnce(&str) -> Result<u64, String>,
-    idx_len: usize, summary_bloom: Vec<u8>, routing_summary: Vec<u8>, profile_hash: &str,
+    idx_len: usize, summary_bloom: Vec<u8>, profile_hash: &str,
 ) -> Result<WrittenObjMeta, String> {
     let size = install(&key).map_err(|e| format!("failed to write {key}: {e}"))?;
     Ok(WrittenObjMeta {
@@ -226,7 +213,6 @@ pub(crate) fn install_object(
         size,
         idx_len,
         summary_bloom,
-        routing_summary,
         profile_hash: profile_hash.to_string(),
     })
 }

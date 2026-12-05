@@ -637,7 +637,7 @@ fn training_object(o: &crate::storage::ObjMeta) -> WrittenObjMeta {
     WrittenObjMeta {
         key: o.key.clone(), level: o.level.clone(), owner: String::new(),
         min_t: o.min_t, max_t: o.max_t, id: 0, size: o.size, idx_len: o.idx_len as usize,
-        summary_bloom: Vec::new(), routing_summary: Vec::new(), profile_hash: String::new(),
+        summary_bloom: Vec::new(), profile_hash: String::new(),
     }
 }
 
@@ -757,7 +757,6 @@ mod tests {
                 size: o.size,
                 idx_len: o.idx_len as u64,
                 bloom: Vec::new(),
-                routing: Vec::new(),
                 raw_size: 0,
             })
             .collect()
@@ -927,7 +926,6 @@ mod tests {
                 size: 10,
                 idx_len: 0,
                 summary_bloom: Vec::new(),
-                routing_summary: Vec::new(),
                 profile_hash: String::new(),
             })
             .collect();

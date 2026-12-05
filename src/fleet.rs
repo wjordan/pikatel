@@ -618,8 +618,7 @@ fn metadata_bytes(objects: &[ObjMeta]) -> u64 {
             (std::mem::size_of::<ObjMeta>()
                 + o.key.len()
                 + o.level.len()
-                + o.bloom.len()
-                + o.routing.len()) as u64
+                + o.bloom.len()) as u64
         })
         .sum()
 }
