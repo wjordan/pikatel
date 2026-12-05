@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 use super::platform::MmapBytes;
-use super::text_search::{contains_subslice, contains_word_bytes, xxh64};
+use super::text_search::xxh64;
 use super::wire::{read_bytes, read_string, read_uvarint};
 use super::json::{JsonVal, parse_json_val};
 use super::search_ext::{HeapCandidate, VEC_DIM, embed_text_128d, score_text_bm25_terms, stem_ascii_word, tokenize_query_terms};
@@ -1452,8 +1452,6 @@ pub enum VectorFilter {
     InList { col: String, vals: Vec<String> },
     Like { col: String, pattern: String },
     Regex { col: String, pattern: String },
-    Word(String),
-    Contains(String),
 }
 
 #[inline]
@@ -1587,7 +1585,5 @@ pub fn eval_pred_on_byov_row(
             let v = get_col(col);
             match_lightweight_regex_bytes(v.as_bytes(), pattern)
         }
-        VectorFilter::Word(w) => contains_word_bytes(text.as_bytes(), w.as_bytes()),
-        VectorFilter::Contains(s) => contains_subslice(text.as_bytes(), s.as_bytes()),
     }
 }
