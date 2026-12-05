@@ -1597,7 +1597,7 @@ fn path_key_plain(key: &[u8]) -> bool {
 
 /// Index in `opened` of block `b`'s column `name`, opened there if absent; a peer column's peer
 /// is opened there too.
-fn opened_col(obj: &TslogObject, b: usize, name: &str, opened: &mut Vec<(String, Col)>, scratch: &mut Vec<u8>) -> Result<usize, String> {
+pub(super) fn opened_col(obj: &TslogObject, b: usize, name: &str, opened: &mut Vec<(String, Col)>, scratch: &mut Vec<u8>) -> Result<usize, String> {
     if let Some(i) = opened.iter().position(|(n, _)| n == name) {
         return Ok(i);
     }

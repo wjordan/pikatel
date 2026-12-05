@@ -249,6 +249,7 @@ pub fn decode_block_rows_read(
     names.sort();
     let mut msgs = vec![Vec::new(); n];
     let mut cols = Vec::with_capacity(names.len());
+    let mut opened = Vec::new();
     for name in names {
         let cr = obj.entries[b].col_ranges[&name];
         if name == "_msg" && let Some(read) = read.take() {
@@ -261,6 +262,19 @@ pub fn decode_block_rows_read(
         }
         if name != "_msg" && let Some(&(_, v)) = known.iter().find(|k| k.0 == name) {
             cols.push((name, vec![v.to_vec(); n]));
+            continue;
+        }
+        if cr.mode == COL_PEER {
+            // Decoded against its peer's cells rather than written out as a plain column.
+            let i = super::store_view::opened_col(obj, b, &name, &mut opened, &mut scratch)?;
+            let col = &opened[i].1;
+            let mut buf = Vec::new();
+            let mut get = |r: usize| col.get(r, &mut buf).map(<[u8]>::to_vec).map_err(|e| e.to_string());
+            let vals = match sel {
+                Some(sel) => sel.iter().map(|&r| get(r)).collect::<Result<_, _>>()?,
+                None => (0..rows).map(get).collect::<Result<_, _>>()?,
+            };
+            cols.push((name, vals));
             continue;
         }
         let raw = obj.column_bytes(b, cr, &mut scratch, zdec)?;
