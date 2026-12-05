@@ -311,7 +311,7 @@ impl Parser<'_, '_> {
             std::str::from_utf8(p.name(r)).and(std::str::from_utf8(p.value(r))).map(drop).map_err(|_| "protobuf: label is not UTF-8".to_string())
         });
         match utf8 {
-            Utf8::Span(s, e) if std::str::from_utf8(&self.raw[s..e]).is_ok() => {}
+            Utf8::Span(s, e) if is_utf8(&self.raw[s..e]) => {}
             Utf8::Done => {}
             _ => each(self)?,
         }
@@ -382,6 +382,47 @@ fn parse(raw: Vec<u8>, v2: bool, reserve: &mut dyn FnMut(usize) -> Result<(), St
     Ok(Batch { raw, keys, series, samples, histograms, exemplars })
 }
 
+/// Whether `b` is UTF-8, checking 8 bytes per step for the usual all-ASCII labels.
+#[inline(always)]
+fn is_utf8(b: &[u8]) -> bool {
+    let (words, rest) = b.as_chunks::<8>();
+    let high = words.iter().fold(0, |acc, w| acc | u64::from_ne_bytes(*w)) | rest.iter().fold(0, |acc, &x| acc | u64::from(x));
+    high & 0x8080_8080_8080_8080 == 0 || std::str::from_utf8(b).is_ok()
+}
+
+/// The shape senders write: labels first, each `0a L 0a n name 12 v value` with one-byte
+/// lengths, nonempty and in strict name order, then only samples. Such labels are already
+/// the canonical key, so they need no per-label bookkeeping. Returns the end of the label
+/// span, checked as UTF-8, with the samples appended; None, samples untouched, otherwise.
+#[inline(always)]
+fn canonical_v1(p: &mut Parser, ts: &[u8]) -> Result<Option<usize>, String> {
+    let (s0, mut at) = (p.samples.len(), 0);
+    let mut prev: &[u8] = &[];
+    while let [0x0a, l, ..] = ts[at..] {
+        let lb = match ts.get(at + 2..at + 2 + l as usize) { Some(lb) if l < 0x80 => lb, _ => return Ok(None) };
+        let &[0x0a, n, ref rest @ ..] = lb else { return Ok(None) };
+        let Some((name, [0x12, v, value @ ..])) = rest.split_at_checked(n as usize) else { return Ok(None) };
+        // Names usually differ in their first byte; that settles the order without memcmp.
+        let ordered = match (name.first(), prev.first()) { (Some(a), Some(b)) if a != b => a > b, _ => name > prev };
+        if n >= 0x80 || *v == 0 || value.len() != *v as usize || !ordered || name.is_empty() { return Ok(None); }
+        prev = name;
+        at += 2 + l as usize;
+    }
+    let labels = at;
+    if labels == 0 || !is_utf8(&ts[..labels]) { return Ok(None); }
+    while let [0x12, l, ..] = ts[at..] {
+        let Some(sb) = ts.get(at + 2..at + 2 + l as usize).filter(|_| l < 0x80) else { break };
+        let s = decode_sample(sb)?;
+        p.grow.push(&mut p.samples, s)?;
+        at += 2 + l as usize;
+    }
+    if at != ts.len() {
+        p.samples.truncate(s0);
+        return Ok(None);
+    }
+    Ok(Some(labels))
+}
+
 /// 1.0 `prometheus.WriteRequest`; `metadata` (3) is skipped. Returns (histograms, exemplars).
 fn parse_v1(p: &mut Parser) -> Result<(usize, usize), String> {
     let (mut histograms, mut exemplars) = (0, 0);
@@ -389,6 +430,12 @@ fn parse_v1(p: &mut Parser) -> Result<(usize, usize), String> {
     while let Some((num, f)) = req.next()? {
         let (1, Field::Bytes(ts)) = (num, f) else { continue };
         let s0 = p.samples.len();
+        if let Some(end) = canonical_v1(p, ts)? {
+            if p.samples.len() == s0 { continue; }
+            let start = ts.as_ptr() as usize - p.base;
+            p.finish(true, Some((start, start + end)), Utf8::Done, (s0, p.samples.len()))?;
+            continue;
+        }
         p.labels.clear();
         let (mut span, mut contiguous, mut sorted, mut canonical) = (None, true, true, true);
         let mut pb = Pb::new(ts);
@@ -911,6 +958,53 @@ mod tests {
             ]
         );
         assert!(decode_v1(&[0x0a, 0x05, 0x0a]).is_err(), "truncated");
+    }
+
+    #[test]
+    fn v1_label_shapes_decode_to_canonical_keys() {
+        let long = "x".repeat(200);
+        let one = |labels: &[(&[u8], &[u8])], after: &[u8]| {
+            let mut ts = Vec::new();
+            for (k, v) in labels {
+                let mut l = Vec::new();
+                bytes_field(&mut l, 1, k);
+                bytes_field(&mut l, 2, v);
+                bytes_field(&mut ts, 1, &l);
+            }
+            bytes_field(&mut ts, 2, &sample(1.5, 1_700_000_000_000));
+            ts.extend_from_slice(after);
+            let mut req = Vec::new();
+            bytes_field(&mut req, 1, &ts);
+            decode_v1(&req)
+        };
+        let late_label = { let mut l = Vec::new(); bytes_field(&mut l, 1, b"z"); bytes_field(&mut l, 2, b"1"); let mut f = Vec::new(); bytes_field(&mut f, 1, &l); f };
+        let exemplar = { let mut f = Vec::new(); bytes_field(&mut f, 3, &[]); f };
+        type Case<'a> = (Vec<(&'a [u8], &'a [u8])>, Vec<u8>, Vec<(&'a str, &'a str)>);
+        let cases: Vec<Case> = vec![
+            (vec![(b"__name__", b"m"), (b"job", b"a")], vec![], vec![("__name__", "m"), ("job", "a")]),
+            (vec![(b"job", b"a"), (b"__name__", b"m")], vec![], vec![("__name__", "m"), ("job", "a")]),
+            (vec![(b"__name__", b"m"), (b"empty", b""), (b"job", b"a")], vec![], vec![("__name__", "m"), ("job", "a")]),
+            (vec![(b"__name__", b"m"), (b"job", b"a"), (b"job", b"b")], vec![], vec![("__name__", "m"), ("job", "a")]),
+            (vec![(b"aa", b"1"), (b"ab", b"2"), (b"b", b"3")], vec![], vec![("aa", "1"), ("ab", "2"), ("b", "3")]),
+            (vec![(b"ab", b"1"), (b"a", b"2")], vec![], vec![("a", "2"), ("ab", "1")]),
+            (vec![(b"__name__", b"m"), (b"long", long.as_bytes())], vec![], vec![("__name__", "m"), ("long", &long)]),
+            (vec![(b"__name__", b"m"), (b"city", "Zürich".as_bytes())], vec![], vec![("__name__", "m"), ("city", "Zürich")]),
+            (vec![(b"__name__", b"m")], late_label, vec![("__name__", "m"), ("z", "1")]),
+            (vec![(b"__name__", b"m")], exemplar, vec![("__name__", "m")]),
+        ];
+        for (wire, after, want) in cases {
+            let d = one(&wire, &after).unwrap();
+            let s = d.series()[0];
+            let mut key = Vec::new();
+            crate::metrics::pack_labels(&mut key, want.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())));
+            assert_eq!(d.key_of(&s), &key[..], "{want:?}");
+            assert_eq!(s.hash, crate::metrics::series_hash(&key));
+            assert_eq!(d.samples_of(&s), &[Sample { t: 1_700_000_000_000, v: 1.5 }]);
+        }
+        for bad in [&b"\xff"[..], b"a\xc3"] {
+            let err = one(&[(b"__name__", b"m"), (b"job", bad)], &[]).err();
+            assert_eq!(err.as_deref(), Some("protobuf: label is not UTF-8"));
+        }
     }
 
     #[test]
