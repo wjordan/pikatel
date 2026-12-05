@@ -7,6 +7,7 @@ use super::term_index;
 pub use super::lines::LineFile;
 use super::{
     bloom_may_contain, col_rows_where, column_rows_eq, column_rows_num, COL_PEER, decode_any_column, decode_block_rows_read, decode_timestamps,
+    needle_in, open_column,
     visit_column_rows, Lazy, ProjText,
     block_needle_rows, parse_section_directory, block_may_match, xxh64, TslogObject, BlockDecoder,
     SEC_BLOCKS, SEC_BLOOMS, SEC_INDEX, SEC_NUMRANGE, SEC_PROFILE, SEC_ROUTING,
@@ -670,9 +671,13 @@ impl NativeView {
         let mut scratch = Vec::new();
         #[cfg(any(test, feature = "test-support"))]
         let lines = if LEAF_SCAN.with(|c| c.get()) { lines } else { &[] };
+        let wants_msg = |b: usize| cols.is_none_or(|c| c.contains(&"_msg")) && obj.entries[b].col_ranges.contains_key("_msg");
         // By block, the rows it keeps (all when None).
         let mut sels: Vec<Result<(Option<Vec<usize>>, Option<Left>), String>> = Vec::with_capacity(blocks.len());
-        for &b in blocks {
+        // The lines of every block's rows when they were read already.
+        let mut read: Vec<Option<Vec<Vec<u8>>>> = vec![None; blocks.len()];
+        for (i, &b) in blocks.iter().enumerate() {
+            let read = &mut read[i];
             sels.push((|| {
                 let rows = obj.entries[b].count;
                 let mut keep: Option<Vec<bool>> = self.narrowed.get(&b).map(|sel| {
@@ -719,17 +724,38 @@ impl NativeView {
                         k.iter_mut().zip(hit).for_each(|(k, h)| *k &= h);
                     }
                 }
-                Ok(match edge {
+                // A block without planned lines is tested on its decoded `_msg` column, which
+                // then gives the kept rows their lines: one decode, and no copy of the rest.
+                let mut msg = None;
+                if !lines.is_empty() && obj.lines.is_none() && keep.as_ref().is_none_or(|k| k.contains(&true))
+                    && let Some(&cr) = obj.entries[b].col_ranges.get("_msg") {
+                    let col = open_column(obj.column(b, cr, &mut scratch)?, rows)?;
+                    let k = keep.get_or_insert_with(|| vec![true; rows]);
+                    let mut cell = Vec::new();
+                    for (r, k) in k.iter_mut().enumerate().filter(|(_, k)| **k) {
+                        let line = col.get(r, &mut cell).map_err(|e| e.to_string())?;
+                        *k = lines.iter().all(|&(n, word, fold)| needle_in(line, n, word, fold));
+                    }
+                    msg = Some(col);
+                }
+                let (sel, left) = match edge {
                     Some(edge) => edge.take(&ts, keep.as_deref()),
                     None => (keep.map(|k| (0..rows).filter(|&r| k[r]).collect()), None),
-                })
+                };
+                if let (Some(col), true) = (msg, wants_msg(b)) {
+                    let mut cell = Vec::new();
+                    let mut line = |r: usize| col.get(r, &mut cell).map(<[u8]>::to_vec).map_err(|e| e.to_string());
+                    *read = Some(match &sel {
+                        Some(sel) => sel.iter().map(|&r| line(r)).collect::<Result<_, _>>()?,
+                        None => (0..rows).map(line).collect::<Result<_, _>>()?,
+                    });
+                }
+                Ok((sel, left))
             })());
         }
         // The lines of every block's rows in one read, so a zform block that several of the
         // object's blocks share is decoded once.
-        let mut read: Vec<Option<Vec<Vec<u8>>>> = vec![None; blocks.len()];
         if let Some(lines) = &obj.lines {
-            let wants_msg = |b: usize| cols.is_none_or(|c| c.contains(&"_msg")) && obj.entries[b].col_ranges.contains_key("_msg");
             let (mut ranges, mut parts) = (Vec::new(), Vec::new());
             for (i, (&b, sel)) in blocks.iter().zip(&sels).enumerate() {
                 if let (Ok((sel, _)), true) = (sel, wants_msg(b)) {

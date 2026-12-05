@@ -248,11 +248,12 @@ pub fn decode_block_rows_read(
     let mut cols = Vec::with_capacity(names.len());
     for name in names {
         let cr = obj.entries[b].col_ranges[&name];
+        if name == "_msg" && let Some(read) = read.take() {
+            msgs = read;
+            continue;
+        }
         if name == "_msg" && let Some(lines) = &obj.lines {
-            msgs = match read.take() {
-                Some(read) => read,
-                None => lines.records(&lines.rows(b, sel))?,
-            };
+            msgs = lines.records(&lines.rows(b, sel))?;
             continue;
         }
         let raw = obj.column_bytes(b, cr, &mut scratch, zdec)?;
