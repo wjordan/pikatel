@@ -462,3 +462,15 @@ fn field_equality_reads_back_the_stored_value_of_each_kept_row() {
         assert_eq!(read(eqs), expected);
     }
 }
+
+#[test]
+fn a_field_bloom_larger_than_its_column_is_left_out() {
+    let mut rows = RowSpool::new(Spool::memory());
+    for i in 0..2000i64 {
+        let (n, k) = ((1_600_000_000_000 + i * 37).to_string(), if i % 2 == 0 { "a" } else { "b" });
+        rows.push(&[("service", "api")], i, b"line", &[("n", n.as_bytes()), ("k", k.as_bytes())]).unwrap();
+    }
+    let view = NativeView::whole(encode(rows)).unwrap();
+    assert!(view.column_may_hold("n", b"1").unwrap().iter().all(|&m| m));
+    assert!(view.column_may_hold("k", b"zzz").unwrap().iter().all(|&m| !m));
+}

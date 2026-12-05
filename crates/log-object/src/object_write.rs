@@ -151,7 +151,11 @@ fn encode_line_block(
                 (mode, data) = (COL_LINE_REF, framed);
             }
         }
-        let (tok, tri) = if hints.unbloomed.contains(name) { (Vec::new(), Vec::new()) } else { build_field_bloom(&vals, !no_text) };
+        let (mut tok, mut tri) = if hints.unbloomed.contains(name) { (Vec::new(), Vec::new()) } else { build_field_bloom(&vals, !no_text) };
+        // A filter larger than the values it covers costs more to store and read than the values.
+        if mode != COL_LINE_REF && tok.len() + tri.len() > data.len() {
+            (tok, tri) = (Vec::new(), Vec::new());
+        }
         cols.push(EncodedCol { name: name.clone(), mode, data });
         blooms.push(BlockBloom { num: super::numeric_range(&vals), col: name.clone(), tok, tri });
     }
