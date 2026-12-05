@@ -220,7 +220,12 @@ impl UnifiedDb {
                             }
                         }
                         WAL_TAG_LOGS => {
-                            let (streams, _charge) = crate::log_wal::decode(payload, &db.memory_budget()).map_err(|e|
+                            let decoded = if crate::ingest_pb::is_loki_wal_record(payload) {
+                                crate::ingest_pb::replay_loki(payload, &db.memory_budget())
+                            } else {
+                                crate::log_wal::decode(payload, &db.memory_budget())
+                            };
+                            let (streams, _charge) = decoded.map_err(|e|
                                 if e.starts_with("resource exhausted:") { StoreError::ResourceExhausted(e) } else { StoreError::Corrupt(e) })?;
                             db.append_logs_owned(tenant, streams).map_err(StoreError::Io)?;
                         }
@@ -353,22 +358,34 @@ impl UnifiedDb {
     }
 
     /// `append_logs` without copying the rows.
-    pub fn append_logs_owned(&self, tenant: &str, mut streams: Vec<StreamData>) -> Result<(), String> {
+    pub fn append_logs_owned(&self, tenant: &str, streams: Vec<StreamData>) -> Result<(), String> {
+        self.append_logs_from(tenant, streams, None)
+    }
+
+    /// `append_logs_owned` for rows decoded from a Loki protobuf push `body`, which the WAL
+    /// keeps as it came: it is already compressed, and replay decodes it to the same rows.
+    pub(crate) fn append_loki_push(&self, tenant: &str, streams: Vec<StreamData>, body: &[u8]) -> Result<(), String> {
+        self.append_logs_from(tenant, streams, Some(body))
+    }
+
+    fn append_logs_from(&self, tenant: &str, mut streams: Vec<StreamData>, body: Option<&[u8]>) -> Result<(), String> {
         if streams.is_empty() {
             return Ok(());
         }
         let check_fields = LogsStore::prepare_fields(&mut streams);
         let mut charge = self.admission.reserve(tenant, crate::ingestion::log_bytes(&streams))?;
-        let wal_bytes = if self.wal.is_some() {
-            Some(crate::log_wal::encode_fields(&streams, &self.memory_budget(), check_fields)?)
-        } else {
-            None
+        let wal_bytes = match (&self.wal, body) {
+            (Some(_), None) => Some(crate::log_wal::encode_fields(&streams, &self.memory_budget(), check_fields)?),
+            _ => None,
         };
         let full = {
             let _guard = self.checkpoint_gate.read().unwrap();
-            if let (Some(wal), Some((bytes, _charge))) = (&self.wal, &wal_bytes) {
-                wal.append(WAL_TAG_LOGS, tenant, bytes)
-                    .map_err(|e| e.to_string())?;
+            if let Some(wal) = &self.wal {
+                let parts: &[&[u8]] = match (&wal_bytes, body) {
+                    (Some((bytes, _charge)), _) => &[bytes],
+                    (None, body) => &[crate::ingest_pb::LOKI_WAL_MAGIC, body.unwrap_or_default()],
+                };
+                wal.append_parts(WAL_TAG_LOGS, tenant, parts).map_err(|e| e.to_string())?;
             }
             let (full, heap) = self.logs.publish_prepared(tenant, streams, check_fields);
             charge.shrink_to(crate::ingestion::retained(heap).min(charge.bytes()));

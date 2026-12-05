@@ -1,7 +1,9 @@
 # Log WAL row batches
 
 Log WAL records retain the existing `TWAL` framing, tenant, signal tag 2, and
-IEEE CRC-32. New log payloads contain `TLW1`, a little-endian u32 decoded length,
+IEEE CRC-32. A Loki protobuf push is logged as it arrived: `TLP1`, then the snappy
+body, which replay decodes as the push route does; compressing it again costs more
+than its parse. Other log payloads contain `TLW1`, a little-endian u32 decoded length,
 then a single zstd level-1 frame. The decoded batch is at most 64 MiB.
 
 All lengths and counts are little-endian u32. Strings are a byte length followed
@@ -13,9 +15,8 @@ by UTF-8 bytes. The decoded payload contains:
    count, and field key/value strings.
 
 When every field in a batch can be reproduced from its message, the writer records
-zero fields per entry. Replay extracts them using the same path as ingestion. A batch
-with explicit fields or ambiguous dotted keys stores its field values. The whole batch shares one compressor instead
-of compressing each small stream independently. Flushed object formats are unchanged.
+zero fields per entry; replay extracts them as ingestion does. A batch with explicit
+fields or ambiguous dotted keys stores its field values.
 Encoding and decoding reserve their temporary and retained buffers against the
 runtime memory budget; malformed lengths/counts fail before allocating their output.
 
@@ -61,5 +62,5 @@ in (`_RJEM_MALLOC_CONF` overrides). `--no-default-features` keeps the system all
 library consumers choose their own.
 
 Recovery accepts both legacy searchable-object payloads and new `TLW1` row batches,
-including mixed segments. Old binaries cannot replay `TLW1` payloads: flush and
+including mixed segments. Old binaries cannot replay `TLW1` or `TLP1` payloads: flush and
 checkpoint with the new binary before downgrading. No object-data migration is needed.

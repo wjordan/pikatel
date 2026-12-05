@@ -3305,7 +3305,12 @@ impl SegmentedWal {
 
     /// Appends a framed record and waits for a sync covering it; queued writers can share a sync.
     pub fn append(&self, tag: u8, tenant: &str, payload: &[u8]) -> Result<u64, StoreError> {
-        self.append_with(tag, tenant, &[payload], None)
+        self.append_parts(tag, tenant, &[payload])
+    }
+
+    /// `append` of the concatenated `parts`.
+    pub fn append_parts(&self, tag: u8, tenant: &str, parts: &[&[u8]]) -> Result<u64, StoreError> {
+        self.append_with(tag, tenant, parts, None)
     }
 
     /// `append` of the concatenated `parts`, then `publish` in WAL write order among

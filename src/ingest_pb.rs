@@ -48,11 +48,22 @@ fn bad(e: String) -> Failure { (exhausted_status(&e).unwrap_or(400), e) }
 /// Store failures are retryable, unlike bad input.
 fn failed(e: impl ToString) -> Failure { let e = e.to_string(); (exhausted_status(&e).unwrap_or(500), e) }
 
+/// Starts a log WAL record holding a Loki push body as it arrived.
+pub(crate) const LOKI_WAL_MAGIC: &[u8] = b"TLP1";
+
+pub(crate) fn is_loki_wal_record(payload: &[u8]) -> bool { payload.starts_with(LOKI_WAL_MAGIC) }
+
+/// The rows of a Loki push body's WAL record.
+pub(crate) fn replay_loki(payload: &[u8], memory: &Arc<Budget>) -> Result<(Vec<StreamData>, crate::resources::Reservation), String> {
+    let (raw, charge) = snappy_decode_budgeted(&payload[LOKI_WAL_MAGIC.len()..], MAX_DECODED, memory)?;
+    Ok((loki_streams(&raw)?, charge))
+}
+
 fn push_loki(db: &UnifiedDb, tenant: &str, body: &[u8], budget: &Arc<Budget>, flush: bool) -> Result<(), Failure> {
     let (raw, _charge) = snappy_decode_budgeted(body, MAX_DECODED, budget).map_err(bad)?;
     let streams = loki_streams(&raw).map_err(bad)?;
     drop(raw);
-    db.append_logs_owned(tenant, streams).map_err(failed)?;
+    db.append_loki_push(tenant, streams, body).map_err(failed)?;
     if flush { db.flush_logs(tenant).map_err(failed)?; }
     Ok(())
 }
@@ -390,6 +401,31 @@ mod tests {
         let (a, b) = (query("json"), query("pb"));
         assert!(String::from_utf8_lossy(&a).contains("GET /b timeout"), "{}", String::from_utf8_lossy(&a));
         assert_eq!(String::from_utf8_lossy(&b), String::from_utf8_lossy(&a));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn wal_keeps_loki_push_bodies_and_replays_their_rows() {
+        let dir = std::env::temp_dir().join(format!("pikatel_ingest_pb_wal_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let open = || UnifiedDb::new_with_wal(MemBucket::new(), dir.join("vec"), dir.join("wal"), "w", 1 << 20).unwrap();
+        let body = snappy(&push_request());
+        let heads = |db: &UnifiedDb| db.logs.head_streams("t", &crate::logs::LogQuery::default());
+        let want = {
+            let (db, _) = open();
+            assert_eq!(post(&db, "/loki/api/v1/push", "", "t", "application/x-protobuf", &body).status, 204);
+            let mut records = 0;
+            db.wal().unwrap().replay(|_, _, payload| {
+                assert_eq!(payload, [LOKI_WAL_MAGIC, &body].concat());
+                records += 1;
+                Ok(())
+            }).unwrap();
+            assert_eq!(records, 1);
+            heads(&db)
+        };
+        let (db, replayed) = open();
+        assert_eq!((replayed, heads(&db)), (1, want));
+        drop(db);
         let _ = std::fs::remove_dir_all(dir);
     }
 
