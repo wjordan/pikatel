@@ -1,5 +1,6 @@
 use crate::{
-    api_loki::{json_pairs, json_str},
+    api_loki::json_pairs,
+    text::json_str,
     logs::LogsStore,
 };
 use serde::Deserialize;

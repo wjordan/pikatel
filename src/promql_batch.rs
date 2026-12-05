@@ -128,7 +128,7 @@ impl Batch {
                 let item = promql::parse_accounted(&entry.query, &item_memory)
                     .and_then(|query| promql::query_body(&store, &tenant, query, self.window, &item_memory));
                 if i > 0 { sink.out.push(','); }
-                crate::api_loki::json_str(&mut sink.out, &entry.ref_id);
+                crate::text::json_str(&mut sink.out, &entry.ref_id);
                 sink.out.push(':');
                 match item {
                     Ok(Body::Stream(encode)) => encode(sink)?,

@@ -2,7 +2,7 @@
 //! `ObjMeta`, `Manifest`, `Engine<C>`, `FixedWindows` & `Adaptive` compaction, `Retire`).
 
 use crate::bloom::{build_bloom, bloom_has, DEFAULT_BLOOM_FLOOR_BITS};
-use crate::text::{crc32_ieee_parts, crc32_ieee_resume};
+use crate::text::{crc32_ieee_parts, crc32_ieee_resume, json_str};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
@@ -1470,10 +1470,12 @@ pub fn encode_manifest_doc(doc: &ManifestDoc) -> Vec<u8> {
         let mut optional = String::new();
         if o.count_tail != 0 { optional.push_str(&format!(",\"countTail\":{}", o.count_tail)); }
         if !o.routing.is_empty() { optional.push_str(&format!(",\"routing\":\"{}\"", hex_encode(&o.routing))); }
+        s.push_str("    {\"key\":");
+        json_str(&mut s, &o.key);
+        s.push_str(",\"level\":");
+        json_str(&mut s, &o.level);
         s.push_str(&format!(
-            "    {{\"key\":\"{}\",\"level\":\"{}\",\"minT\":{},\"maxT\":{},\"size\":{},\"idxLen\":{}{},\"bloom\":\"{}\",\"rawSize\":{}}}{}\n",
-            escape_json_str(&o.key),
-            escape_json_str(&o.level),
+            ",\"minT\":{},\"maxT\":{},\"size\":{},\"idxLen\":{}{},\"bloom\":\"{}\",\"rawSize\":{}}}{}\n",
             o.min_t,
             o.max_t,
             o.size,
@@ -1487,7 +1489,9 @@ pub fn encode_manifest_doc(doc: &ManifestDoc) -> Vec<u8> {
     s.push_str("  ],\n  \"retired\": [\n");
     for (i, r) in doc.retired.iter().enumerate() {
         let comma = if i + 1 < doc.retired.len() { "," } else { "" };
-        s.push_str(&format!("    {{\"key\":\"{}\",\"at\":{}}}{}\n", escape_json_str(&r.key), r.at, comma));
+        s.push_str("    {\"key\":");
+        json_str(&mut s, &r.key);
+        s.push_str(&format!(",\"at\":{}}}{}\n", r.at, comma));
     }
     s.push_str("  ]\n}\n");
     s.into_bytes()
@@ -1586,21 +1590,6 @@ fn decode_manifest_bloom(text: &str) -> Option<Vec<u8>> {
 pub struct RetiredObj {
     pub key: String,
     pub at: i64,
-}
-
-fn escape_json_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            other => out.push(other),
-        }
-    }
-    out
 }
 
 /// Drops any object fully covered in time by a higher-level object from the same writer.

@@ -8,6 +8,7 @@ use crate::metrics::{
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
+use crate::text::json_str;
 use crate::resources::{QueryMemory, Reservation};
 use crate::server::{Body, BodySink};
 
@@ -1470,29 +1471,6 @@ fn push_ts(out: &mut String, ms: i64) {
     let mut buf = [0u8; 24];
     let end = put_ts(&mut buf, 0, ms);
     push_ascii(out, &buf[..end]);
-}
-
-fn json_str(out: &mut String, s: &str) {
-    out.push('"');
-    if !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
-        out.push_str(s);
-        out.push('"');
-        return;
-    }
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
 }
 
 fn json_point(out: &mut String, t: i64, v: &str) {

@@ -26,7 +26,7 @@ impl SqlResponse {
             if i > 0 {
                 out.push(',');
             }
-            crate::api_loki::json_str(&mut out, c);
+            crate::text::json_str(&mut out, c);
         }
         out.push_str("],\"rows\":[");
         for (i, row) in self.rows.iter().enumerate() {
@@ -39,7 +39,7 @@ impl SqlResponse {
                     out.push(',');
                 }
                 match cell {
-                    Some(s) => crate::api_loki::json_str(&mut out, s),
+                    Some(s) => crate::text::json_str(&mut out, s),
                     None => out.push_str("null"),
                 }
             }

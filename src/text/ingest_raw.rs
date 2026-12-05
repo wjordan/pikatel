@@ -3,6 +3,7 @@ pub use log_object::ingest_raw::*;
 use super::rows::{Target, TimeUnit};
 use log_object::json::day_of_ms;
 use std::collections::HashMap;
+use super::json_str;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct WrittenObjMeta {
@@ -112,7 +113,7 @@ pub fn write_manifest_v3(
         if i > 0 {
             json.push(',');
         }
-        json_quote(&mut json, p);
+        json_str(&mut json, p);
     }
     json.push_str("],\"blooms\":[");
     for (i, b) in blooms_list.iter().enumerate() {
@@ -130,7 +131,7 @@ pub fn write_manifest_v3(
             if i > 0 {
                 json.push(',');
             }
-            json_quote(&mut json, p);
+            json_str(&mut json, p);
         }
         json.push(']');
     }
@@ -153,7 +154,7 @@ pub fn write_manifest_v3(
         }
         comma(&mut json);
         json.push_str("\"l\":");
-        json_quote(&mut json, &r.l);
+        json_str(&mut json, &r.l);
         comma(&mut json);
         json.push_str(&format!("\"t0\":{},\"t1\":{}", r.t0, r.t1));
         if r.id != 0 {
@@ -183,20 +184,6 @@ pub fn write_manifest_v3(
     json.push_str("]}");
 
     target.put(&format!("{}/_manifest/{}.json", prefix, owner), json.as_bytes())
-}
-
-/// Tenant prefixes and levels are caller-chosen, so quote what `"` or `\` would break.
-fn json_quote(out: &mut String, s: &str) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
 }
 
 /// Where an object goes and what the manifest says about it.

@@ -519,7 +519,7 @@ pub(crate) fn prom_error(e: String) -> Resp {
 
 fn prom_error_response(status: u16, kind: &str, message: &str) -> Resp {
     let mut out = format!("{{\"status\":\"error\",\"errorType\":\"{kind}\",\"error\":");
-    crate::api_loki::json_str(&mut out, message);
+    crate::text::json_str(&mut out, message);
     out.push('}');
     Resp::json(status, out)
 }
@@ -627,7 +627,7 @@ pub(crate) fn dispatch_stream(
         })();
         return match result {
             Ok(result) => Resp { query_memory: result.memory.clone(), ..Resp::json(200, result.to_json()) },
-            Err(e) => { let mut out = String::from("{\"error\":"); crate::api_loki::json_str(&mut out, &e.message); out.push('}'); Resp::json(e.status, out) }
+            Err(e) => { let mut out = String::from("{\"error\":"); crate::text::json_str(&mut out, &e.message); out.push('}'); Resp::json(e.status, out) }
         };
     }
 
@@ -1061,7 +1061,7 @@ fn route_request(
                     write!(&mut row, ",\"score\":{score:.4}").unwrap();
                 }
                 row.push_str(",\"line\":");
-                crate::api_loki::json_str(&mut row, &entry.line);
+                crate::text::json_str(&mut row, &entry.line);
                 row.push('}');
                 row
             };
@@ -1101,7 +1101,7 @@ fn route_request(
                     None => db.logs.bm25_search(tenant, bm25_q, min_t, max_t, &[], limit)?,
                 };
                 if db.logs.ranked_index_enabled() {
-                    use crate::api_loki::{json_pairs, json_str};
+                    use crate::{api_loki::json_pairs, text::json_str};
                     use std::fmt::Write;
                     let mut out = String::from(r#"{"hits":["#);
                     for (i, hit) in hits.iter().enumerate() {
