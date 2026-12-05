@@ -58,6 +58,14 @@ mod json_str_tests {
     fn crc32_matches_the_ieee_check_value() {
         assert_eq!(super::crc32_ieee(b"123456789"), 0xCBF4_3926);
         assert_eq!(super::crc32_ieee(b""), 0);
+        // Long parts take the folding path; each length and split must match the tables.
+        let data: Vec<u8> = (0..1100u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        for len in (0..400).chain([1023, 1100]) {
+            let want = super::text_search::crc32_table(0, &data[..len]);
+            assert_eq!(super::crc32_ieee(&data[..len]), want, "{len}");
+            let (a, b) = data[..len].split_at(len / 3);
+            assert_eq!(super::crc32_ieee_resume(super::crc32_ieee(a), &[b]), want, "{len}");
+        }
     }
 
     #[test]

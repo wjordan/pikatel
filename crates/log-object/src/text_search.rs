@@ -269,17 +269,75 @@ pub(super) const T: [[u32; 256]; 8] = {
 
 /// Continues a CRC-32 (IEEE) over more `parts`; `crc` is a previous result or 0 to start.
 pub fn crc32_ieee_resume(crc: u32, parts: &[&[u8]]) -> u32 {
-    let byte = |crc: u32, b: u8| (crc >> 8) ^ T[0][((crc ^ b as u32) & 0xff) as usize];
-    !parts.iter().fold(!crc, |mut crc, p| {
-        let mut words = p.chunks_exact(8);
-        for w in &mut words {
-            let lo = u32::from_le_bytes([w[0], w[1], w[2], w[3]]) ^ crc;
-            let hi = u32::from_le_bytes([w[4], w[5], w[6], w[7]]);
-            crc = T[7][(lo & 0xff) as usize] ^ T[6][(lo >> 8 & 0xff) as usize] ^ T[5][(lo >> 16 & 0xff) as usize] ^ T[4][(lo >> 24) as usize]
-                ^ T[3][(hi & 0xff) as usize] ^ T[2][(hi >> 8 & 0xff) as usize] ^ T[1][(hi >> 16 & 0xff) as usize] ^ T[0][(hi >> 24) as usize];
+    parts.iter().fold(crc, |crc, p| {
+        #[cfg(target_arch = "x86_64")]
+        if p.len() >= 128 && std::is_x86_feature_detected!("pclmulqdq") && std::is_x86_feature_detected!("sse4.1") {
+            // SAFETY: the features were detected above.
+            return unsafe { clmul::resume(crc, p) };
         }
-        words.remainder().iter().fold(crc, |crc, &b| byte(crc, b))
+        crc32_table(crc, p)
     })
+}
+
+pub(crate) fn crc32_table(crc: u32, p: &[u8]) -> u32 {
+    let byte = |crc: u32, b: u8| (crc >> 8) ^ T[0][((crc ^ b as u32) & 0xff) as usize];
+    let mut crc = !crc;
+    let mut words = p.chunks_exact(8);
+    for w in &mut words {
+        let lo = u32::from_le_bytes([w[0], w[1], w[2], w[3]]) ^ crc;
+        let hi = u32::from_le_bytes([w[4], w[5], w[6], w[7]]);
+        crc = T[7][(lo & 0xff) as usize] ^ T[6][(lo >> 8 & 0xff) as usize] ^ T[5][(lo >> 16 & 0xff) as usize] ^ T[4][(lo >> 24) as usize]
+            ^ T[3][(hi & 0xff) as usize] ^ T[2][(hi >> 8 & 0xff) as usize] ^ T[1][(hi >> 16 & 0xff) as usize] ^ T[0][(hi >> 24) as usize];
+    }
+    !words.remainder().iter().fold(crc, |crc, &b| byte(crc, b))
+}
+
+/// Carry-less multiply folding (Intel, "Fast CRC Computation for Generic Polynomials Using
+/// PCLMULQDQ", bit-reflected): a tenth of the table version's instructions per byte.
+#[cfg(target_arch = "x86_64")]
+mod clmul {
+    use std::arch::x86_64::*;
+
+    const K1: i64 = 0x1_5444_2bd4;
+    const K2: i64 = 0x1_c6e4_1596;
+    const K3: i64 = 0x1_7519_97d0;
+    const K4: i64 = 0x0_ccaa_009e;
+    const K5: i64 = 0x1_63cd_6124;
+    const P_X: i64 = 0x1_db71_0641;
+    const U_PRIME: i64 = 0x1_f701_1641;
+
+    #[target_feature(enable = "pclmulqdq,sse4.1")]
+    fn fold(a: __m128i, b: __m128i, k: __m128i) -> __m128i {
+        _mm_xor_si128(_mm_xor_si128(b, _mm_clmulepi64_si128(a, k, 0x00)), _mm_clmulepi64_si128(a, k, 0x11))
+    }
+
+    /// `p` must hold at least 64 bytes.
+    #[target_feature(enable = "pclmulqdq,sse4.1")]
+    pub(super) unsafe fn resume(crc: u32, p: &[u8]) -> u32 {
+        let mut chunks = p.chunks_exact(16);
+        // SAFETY: each chunk is 16 bytes.
+        let mut next = || unsafe { _mm_loadu_si128(chunks.next().unwrap().as_ptr().cast()) };
+        let mut x = [next(), next(), next(), next()];
+        x[0] = _mm_xor_si128(x[0], _mm_cvtsi32_si128(!crc as i32));
+        let k1k2 = _mm_set_epi64x(K2, K1);
+        let mut left = p.len() / 16 - 4;
+        while left >= 4 {
+            for x in &mut x { *x = fold(*x, next(), k1k2); }
+            left -= 4;
+        }
+        let k3k4 = _mm_set_epi64x(K4, K3);
+        let mut x = fold(fold(fold(x[0], x[1], k3k4), x[2], k3k4), x[3], k3k4);
+        for _ in 0..left { x = fold(x, next(), k3k4); }
+        // 128 bits to 64, then a Barrett reduction to 32.
+        let low32 = _mm_set_epi32(0, 0, 0, !0);
+        let x = _mm_xor_si128(_mm_clmulepi64_si128(x, k3k4, 0x10), _mm_srli_si128(x, 8));
+        let x = _mm_xor_si128(_mm_clmulepi64_si128(_mm_and_si128(x, low32), _mm_set_epi64x(0, K5), 0x00), _mm_srli_si128(x, 4));
+        let pu = _mm_set_epi64x(U_PRIME, P_X);
+        let t1 = _mm_clmulepi64_si128(_mm_and_si128(x, low32), pu, 0x10);
+        let t2 = _mm_clmulepi64_si128(_mm_and_si128(t1, low32), pu, 0x00);
+        let c = _mm_extract_epi32(_mm_xor_si128(x, t2), 1) as u32;
+        super::crc32_table(!c, chunks.remainder())
+    }
 }
 
 #[inline(always)]
