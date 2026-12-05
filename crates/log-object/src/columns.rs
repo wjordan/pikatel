@@ -182,8 +182,13 @@ pub(super) fn column_rows_where(raw: &[u8], count: usize, test: &dyn Fn(&[u8]) -
 /// when a kept row is empty, as its value may come from the line.
 pub(super) fn col_rows_where(column: &Col, test: &dyn Fn(&[u8]) -> bool, keep: &mut [bool], deferred: &mut bool) -> Result<(), String> {
     let matches = zform::column::matching(column, |v| v.is_empty() || test(v)).map_err(|e| e.to_string())?;
-    let empty = zform::column::matching(column, <[u8]>::is_empty).map_err(|e| e.to_string())?;
-    for ((k,m), e) in keep.iter_mut().zip(matches).zip(empty) { *k &= m; *deferred |= *k && e; }
+    let mut buf = Vec::new();
+    for (r, (k, m)) in keep.iter_mut().zip(matches).enumerate() {
+        *k &= m;
+        if *k && !*deferred {
+            *deferred = column.get(r, &mut buf).map_err(|e| e.to_string())?.is_empty();
+        }
+    }
     Ok(())
 }
 
@@ -197,6 +202,19 @@ pub(super) fn column_rows_num(raw: &[u8], count: usize, test: &dyn Fn(f64)->bool
 }
 
 pub(super) fn column_rows_eq(raw: &[u8], count: usize, target: &[u8], zdec: &mut BlockDecoder, keep: &mut [bool], deferred: &mut bool) -> Result<(), String> {
+    if let Some((&COL_HEX, payload)) = raw.split_first() {
+        // Compared packed: no value is empty, and a target that is not lowercase hex of the
+        // column's width matches nothing.
+        let (width, bytes) = decode_hex(payload, count)?;
+        let want: Option<Vec<u8>> = (target.len() == 2 * width).then(|| target.chunks_exact(2).map(|p| {
+            let (hi, lo) = (NIBBLE[p[0] as usize], NIBBLE[p[1] as usize]);
+            (hi | lo < 16).then_some(hi << 4 | lo)
+        }).collect()).flatten();
+        for (k, v) in keep.iter_mut().zip(bytes.chunks_exact(width)) {
+            *k &= want.as_deref() == Some(v);
+        }
+        return Ok(());
+    }
     column_rows_where(raw, count, &|v| v == target, zdec, keep, deferred)
 }
 
@@ -308,6 +326,12 @@ mod tests {
             assert_eq!(open_column(&raw, 3).unwrap().to_cells().unwrap().iter().collect::<Vec<_>>(), values);
             assert_eq!(decode_column_rows(&raw, 3, &[1, 0, 1], &mut dec).unwrap(), [values[1], values[0], values[1]]);
             assert_eq!(predicate_mask(&raw, 3, |v| v == values[0]).unwrap(), [true, false, true]);
+            let upper = values[1].to_ascii_uppercase();
+            for (target, want) in [(values[0], [true, false, true]), (&upper, [false; 3]), (&values[1][1..], [false; 3])] {
+                let (mut keep, mut deferred) = (vec![true; 3], false);
+                column_rows_eq(&raw, 3, target, &mut dec, &mut keep, &mut deferred).unwrap();
+                assert_eq!((keep.as_slice(), deferred), (want.as_slice(), false));
+            }
             assert!(decode_column_rows(&raw, 3, &[3], &mut dec).is_err());
             assert!(open_column(&raw, 4).is_err());
             assert!(open_column(&raw[..raw.len()-1], 3).is_err());
