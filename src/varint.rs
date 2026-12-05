@@ -1,13 +1,5 @@
 //! LEB128 and ZigZag primitives for database framing.
-/// Encodes an unsigned 64-bit integer as LEB128 uvarint.
-#[inline]
-pub fn append_uvarint(dst: &mut Vec<u8>, mut x: u64) {
-    while x >= 0x80 {
-        dst.push((x as u8) | 0x80);
-        x >>= 7;
-    }
-    dst.push(x as u8);
-}
+pub use log_object::ingest_raw::{append_uvarint, append_varint};
 
 /// Decodes an unsigned 64-bit LEB128 uvarint from `buf`, returning `(value, bytes_read)`.
 #[inline]
@@ -28,11 +20,4 @@ pub fn read_uvarint(buf: &[u8]) -> Option<(u64, usize)> {
         s += 7;
     }
     None
-}
-
-/// Encodes a signed 64-bit integer using ZigZag + LEB128 varint.
-#[inline]
-pub fn append_varint(dst: &mut Vec<u8>, v: i64) {
-    let ux = ((v << 1) ^ (v >> 63)) as u64;
-    append_uvarint(dst, ux);
 }
