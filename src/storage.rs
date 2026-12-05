@@ -1396,17 +1396,13 @@ fn format_utc_day(ts: i64, unit_ns: i64) -> String {
     format!("{:04}{:02}{:02}", year.clamp(0, 9999), m, d)
 }
 
-pub fn level_rank(level: &str) -> u8 {
+fn level_rank(level: &str) -> u8 {
     match level {
         LEVEL_RAW => 0,
         LEVEL_1H => 1,
         LEVEL_1D => 2,
         _ => 0,
     }
-}
-
-pub fn is_terminal_level(level: &str) -> bool {
-    level_rank(level) >= 2
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
