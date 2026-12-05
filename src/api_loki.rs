@@ -1289,7 +1289,8 @@ fn query(cx: &Ctx, p: &Params, ranged: bool) -> Result<String, String> {
         }
         let limit = param(p, "limit").map(|s| s.parse::<usize>().map_err(|_| format!("invalid limit {s:?}"))).transpose()?.unwrap_or(100);
         let backward = param(p, "direction").is_none_or(|d| d.eq_ignore_ascii_case("backward"));
-        return select_logs(cx, le, start, end, limit, backward);
+        // Loki selects log lines in [start, end); the store's bounds are inclusive.
+        return select_logs(cx, le, start, end - 1, limit, backward);
     }
     if (end - start) / step + 1 > MAX_POINTS {
         return Err("exceeded maximum resolution of 11,000 points per timeseries. Try decreasing the query resolution (?step=XX)".into());
@@ -1658,6 +1659,19 @@ mod tests {
 
         let (_, v) = get(&db, "/loki/api/v1/query_range", &[("query", "{app=\"api\"} |~ \"(?i)get /a|get /c\""), ("start", S), ("end", E), ("direction", "forward")]);
         assert_eq!(values(&result(&v, "streams")[0]).len(), 2);
+    }
+
+    #[test]
+    fn query_range_end_is_exclusive_for_flushed_and_buffered_rows() {
+        let db = db("end_exclusive");
+        let times = |q: &str, end: i64| -> Vec<String> {
+            let end = (end / NS).to_string();
+            let (_, v) = get(&db, "/loki/api/v1/query_range", &[("query", q), ("start", S), ("end", &end), ("direction", "forward")]);
+            result(&v, "streams").iter().flat_map(values).map(|(t, _)| t).collect()
+        };
+        assert_eq!(times("{app=\"api\"}", T0 + 20 * NS), [T0.to_string(), (T0 + 10 * NS).to_string()]);
+        assert_eq!(times("{app=\"web\"}", T0 + 65 * NS), [(T0 + 5 * NS).to_string()]);
+        assert!(times("{app=\"api\"}", T0).is_empty());
     }
 
     #[test]
