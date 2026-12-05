@@ -73,8 +73,13 @@ fn each<'a>(b: &'a [u8], num: u64, mut f: impl FnMut(&'a [u8]) -> Result<(), Str
     Ok(())
 }
 
+/// `from_utf8` checks ASCII a word at a time; the lossy scan goes byte by byte.
+fn lossy(b: &[u8]) -> std::borrow::Cow<'_, str> {
+    std::str::from_utf8(b).map_or_else(|_| String::from_utf8_lossy(b), Into::into)
+}
+
 fn text(b: &[u8]) -> String {
-    String::from_utf8_lossy(b).into_owned()
+    lossy(b).into_owned()
 }
 
 fn loki_streams(raw: &[u8]) -> Result<Vec<StreamData>, String> {
@@ -123,7 +128,7 @@ fn loki_entry(b: &[u8]) -> Result<LogEntry, String> {
                         _ => {}
                     }
                 }
-                fields.push(&String::from_utf8_lossy(name), &String::from_utf8_lossy(value));
+                fields.push(&lossy(name), &lossy(value));
             }
             _ => {}
         }
