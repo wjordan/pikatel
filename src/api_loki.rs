@@ -1334,7 +1334,9 @@ fn select_logs(cx: &Ctx, le: &LogExpr, start: i64, end: i64, limit: usize, backw
     // Literal equality already selected candidates. Projecting whole blocks again also
     // loses ambiguous escaped keys that the candidate scan left to the row parser.
     let field_only = q.field_literals.is_empty() && !le.stages.is_empty() && le.stages.iter().all(|s| matches!(s, Stage::Filter(..)));
-    let (labels, rows, stats) = cx.db.logs.query_ordered_where(cx.tenant, &q, dir, limit, field_only.then_some(&field), &mut stream, le.stages.is_empty(), &mut keep)?;
+    // A positive line filter is a store line test, so it keeps every row the store yields.
+    let every = le.stages.iter().all(|s| matches!(s, Stage::Contains(false, _)));
+    let (labels, rows, stats) = cx.db.logs.query_ordered_where(cx.tenant, &q, dir, limit, field_only.then_some(&field), &mut stream, every, &mut keep)?;
     cx.add_scan(stats);
     // Without reshaping stages a stream's rows share its output labels, found once.
     let reshapes = le.reshapes();

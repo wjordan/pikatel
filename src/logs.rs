@@ -3218,9 +3218,9 @@ impl LogsStore {
         let mut order: Vec<(i64, usize)> = plan.blocks.iter().enumerate().map(|(i, b)| (bound(b), i)).collect();
         order.sort_by_key(|&(b, _)| std::cmp::Reverse(b));
         let read_error = |e: String| if e.contains("resource exhausted:") { StoreError::ResourceExhausted(e) } else { StoreError::Corrupt(e) };
-        // Where time alone decides the rows, a block is read only for those that can still be
-        // among the best, which spares rebuilding the lines of the rest.
-        let by_time = limit != usize::MAX && every && q.scan_free();
+        // Where time and the line tests a block read applies decide the rows, a block is read
+        // only for those that can still be among the best, which spares rebuilding the rest.
+        let by_time = limit != usize::MAX && every && q.line_any.is_empty() && q.field_eq.is_empty() && q.field_num_cmp.is_empty();
         let mut at = 0;
         // Candidate rows read so far, those of them the blocks yielded, and the last batch's.
         let (mut read, mut yielded, mut last) = (0usize, 0usize, 0usize);
@@ -4644,6 +4644,14 @@ mod tests {
         // rows it has left; the older object is never needed.
         assert_eq!(run(Direction::Backward, 8, true).1, 2);
         assert_eq!(run(Direction::Forward, 3, true).1, 1);
+        // A line test the read applies leaves time to decide among the rows it keeps.
+        let q = LogQuery { line_contains: vec!["a 10".into()], ..q };
+        for (dir, want) in [(Direction::Backward, [109, 108, 107]), (Direction::Forward, [100, 101, 102])] {
+            for every in [false, true] {
+                let (_, rows, _) = store.query_ordered_where("t1", &q, dir, 3, None, &mut |_| true, every, &mut |_, _| true).unwrap();
+                assert_eq!(rows.iter().map(|(_, e)| (e.t - T_NS) / SEC).collect::<Vec<i64>>(), want, "{dir:?} {every}");
+            }
+        }
     }
 
     #[test]
