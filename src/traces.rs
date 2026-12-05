@@ -829,11 +829,17 @@ impl TracesStore {
         let narrow = (others || trace_ids.len() < 64).then_some((F_TRACE_ID, trace_ids));
         let slot: ByteMap<&[u8], usize> = trace_ids.iter().enumerate().map(|(i, t)| (t.as_bytes(), i)).collect();
         let mut matched = vec![MatchedSpans::default(); trace_ids.len()];
+        // Per trace, span ids written as 16 hex digits by value; any other form by its bytes.
+        let mut seen_hex = vec![crate::text::ingest_raw::HashSet64::default(); trace_ids.len()];
         let mut seen = std::collections::HashSet::new();
         let fields = [F_TRACE_ID, F_SPAN_ID, F_DURATION, "_msg"];
         self.inner.scan_fields_line_eq(tenant, q, name_eq, &fields, narrow, &mut |labels, start_ns, v| {
             let Some(&i) = slot.get(v[0]) else { return true };
-            if seen.insert((i, SpanIdKey::from_bytes(v[1]))) {
+            let new = match hex16(v[1]) {
+                Some(id) if v[1].len() == 16 => seen_hex[i].insert(id),
+                _ => seen.insert((i, SpanIdKey::from_bytes(v[1]))),
+            };
+            if new {
                 let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
                 matched[i].count += 1;
                 list_span(&mut matched[i].spans, keep, || MatchedSpan {
@@ -959,9 +965,9 @@ mod tests {
         let t0 = 1_700_000_000_000_000_000;
         // Trace a: root in one service, children in another, a child whose parent is missing (a
         // second root, later), one span repeated across flushes; trace b: a single span.
-        store.append_spans("t", &[span("aa", "1", "", "GET /", "front", t0 + 10, 100), span("aa", "2", "1", "db", "store", t0 + 20, 30)]);
+        store.append_spans("t", &[span("aa", "1", "", "GET /", "front", t0 + 10, 100), span("aa", "000000000000000a", "1", "db", "store", t0 + 20, 30)]);
         store.flush("t").unwrap();
-        store.append_spans("t", &[span("aa", "3", "9", "orphan", "store", t0 + 5, 200), span("aa", "2", "1", "db", "store", t0 + 20, 30), span("bb", "7", "", "job", "cron", t0, 1)]);
+        store.append_spans("t", &[span("aa", "3", "9", "orphan", "store", t0 + 5, 200), span("aa", "000000000000000a", "1", "db", "store", t0 + 20, 30), span("bb", "7", "", "job", "cron", t0, 1)]);
         store.flush("t").unwrap();
         store.append_spans("t", &[span("aa", "4", "1", "late", "front", t0 + 300, 50)]);
         for compacted in [false, true] {
@@ -974,7 +980,7 @@ mod tests {
             let got = store.summarize_many("t", &["bb", "cc", "aa"]).unwrap();
             let each: Vec<Option<TraceSummary>> = ["bb", "cc", "aa"].iter().map(|t| store.summarize("t", t).unwrap()).collect();
             assert_eq!(got, each, "compacted={compacted}");
-            // Span "2" is stored twice: counted once, listed once, the list in (start, id) order.
+            // Span "000000000000000a" is stored twice: counted once, listed once, the list in (start, id) order.
             let all = LogQuery { min_t: i64::MIN, max_t: i64::MAX, ..Default::default() };
             let s = store.summarize("t", "aa").unwrap().unwrap();
             let m = store.matched_spans("t", &all, None, &["aa"], true, 10).unwrap().remove(0);
