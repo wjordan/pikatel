@@ -201,6 +201,9 @@ fn handle_request(db: &Arc<UnifiedDb>, stream: &mut TcpStream, token: Option<&st
                 || k.trim().eq_ignore_ascii_case("x-tenant")
             {
                 let id = v.trim();
+                if !valid_tenant(id) {
+                    return close(write_json_response(stream, 400, "{\"error\":\"invalid tenant\"}"));
+                }
                 if fleet.is_some() && tenant_header && tenant != id {
                     return close(write_json_response(stream, 400, "{\"error\":\"conflicting tenant headers\"}"));
                 }
@@ -733,6 +736,16 @@ pub(crate) fn retry_after(status: u16) -> &'static str {
 /// HTTP/1.1 connections persist unless told otherwise.
 pub(crate) fn connection_header(keep: bool) -> &'static str {
     if keep { "" } else { "Connection: close\r\n" }
+}
+
+/// A tenant ID is one segment of every object key it owns: a `/` would put its objects
+/// under another tenant's prefix.
+fn valid_tenant(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id != "."
+        && !id.contains("..")
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 fn write_json_response(stream: &mut TcpStream, status: u16, body: &str) -> Result<(), String> {
@@ -2030,6 +2043,25 @@ mod tests {
             if sql && crate::sql_addon::AVAILABLE { assert!(response.contains(r#""rows":[["1"]]"#), "{response}"); }
             if !sql { assert!(response.contains(r#""7""#), "{response}"); }
         }
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tenant_header_must_be_one_key_segment() {
+        for ok in ["default", "team-a_1", "v1.2"] { assert!(valid_tenant(ok), "{ok}"); }
+        for bad in ["", ".", "a..b", "a/b", "a/_manifest", "a\\b", "ctl\u{1}x", "a b", &"x".repeat(129)] { assert!(!valid_tenant(bad), "{bad:?}"); }
+
+        let dir = std::env::temp_dir().join(format!("pikatel-tenant-header-{}", std::process::id()));
+        let db = Arc::new(UnifiedDb::new(MemBucket::new(), &dir, "w", 1 << 20).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker = thread::spawn(move || HttpServer::new(db).serve_listener(listener, Some(1)).unwrap());
+        let mut socket = TcpStream::connect(addr).unwrap();
+        socket.set_read_timeout(Some(std::time::Duration::from_millis(500))).unwrap();
+        socket.write_all(b"GET /api/v1/query?query=up&time=1 HTTP/1.1\r\nX-Scope-OrgID: a/b\r\nConnection: close\r\n\r\n").unwrap();
+        let mut response = String::new(); socket.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 400") && response.contains("invalid tenant"), "{response}");
         worker.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
