@@ -186,14 +186,12 @@ fn aggregate(
         let mut points = Vec::new();
         let mut t = start;
         for (index, accumulator) in accumulators.into_iter().enumerate() {
-            if let Some(value) = accumulator.finish(*op) {
-                memory.charge(64)?;
-                points.push((t, value));
-            }
+            if let Some(value) = accumulator.finish(*op) { points.push((t, value)); }
             if index + 1 != steps { t += step; }
         }
         if !points.is_empty() {
-            memory.charge(512usize.saturating_add(crate::metrics::labels_memory(&labels).saturating_mul(4)))?;
+            memory.charge(512usize.saturating_add(crate::metrics::labels_memory(&labels).saturating_mul(4))
+                .saturating_add(points.len().saturating_mul(64)))?;
             output.push((labels, points));
         }
     }

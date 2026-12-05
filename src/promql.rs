@@ -1320,14 +1320,14 @@ fn aggregate_selector_range(ev: &Eval<'_>, start: i64, end: i64, step: i64) -> R
                     AggOp::Max => vals.fold(f64::NAN, |m, x| if m < x || m.is_nan() { x } else { m }),
                     _ => unreachable!(),
                 };
-                ev.memory.charge(64)?;
                 points.push((t, value));
             }
             let Some(next) = t.checked_add(step) else { break };
             t = next;
         }
         if !points.is_empty() {
-            ev.memory.charge(512usize.saturating_add(crate::metrics::labels_memory(&labels).saturating_mul(4)))?;
+            ev.memory.charge(512usize.saturating_add(crate::metrics::labels_memory(&labels).saturating_mul(4))
+                .saturating_add(points.len().saturating_mul(64)))?;
             out.push((labels, points));
         }
     }
@@ -1356,12 +1356,12 @@ fn eval_range_accounted(store: &MetricsStore, tenant: &str, q: &Query, start: i6
             Value::Scalar(v) => vec![Elem { labels: Vec::new(), v }],
             Value::Vector(vs) => vs,
         };
+        memory.charge(elems.len().saturating_mul(64))?;
         for e in elems {
             let key = labels_key(&e.labels);
             if !series.contains_key(&key) {
                 memory.charge(512usize.saturating_add(crate::metrics::labels_memory(&e.labels).saturating_mul(4)))?;
             }
-            memory.charge(64)?;
             let ent = series.entry(key).or_insert_with(|| (e.labels, Vec::new()));
             if ent.1.last().is_some_and(|p| p.0 == t) {
                 return Err("vector cannot contain metrics with the same labelset".into());
