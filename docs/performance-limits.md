@@ -21,10 +21,10 @@ Metrics chunks are cached by the exact range fetched, so a draw that picks new s
 still fetches (r1), except that an object within the fetch gap (512 KiB) is read whole.
 Fetching whole objects after a touch is what a local-disk cache tier is for.
 
-**A cold metrics query is three dependent rounds**: manifest and raw-tail listing, index
-tail, chunks. The index tail's offset is only known from the object, so it cannot join the
-first round. Putting an index hint (offset, length) in the manifest removes one; that is a
-manifest format change. The same shape costs traces a second warm round when a draw
+**A cold metrics query on a large object is three dependent rounds**: manifest and raw-tail
+listing, index tail, chunks (the 16500-series fleet's 1.5-2.5 MB objects). Objects up to
+about 1 MB, every default corpus, come whole in the second round. The index tail's offset
+is only known from the object; an index hint in the manifest is a format change. The same shape costs traces a second warm round when a draw
 touches an object whose index has not been read (crisp `trace_by_id`, `span_attribute`),
 and logs a round for the count index of an unopened object (cloudtrail `group_low` third
 draw, 21 ms r2). Loading every object's index when the manifest is read would trade those
