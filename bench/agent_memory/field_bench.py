@@ -18,7 +18,7 @@ from tempfile import TemporaryDirectory
 from chat import history_objects
 from external import RankedPikatel
 from inputs import CHAT_NAME, CHAT_SHA, CHAT_URL, sha256, source_file, write_row
-from local_retrieval import MiniLM, retrieve
+from local_retrieval import CrossEncoder, retrieve
 from suite.process import Phase
 
 FIELD = "user_text"
@@ -26,8 +26,6 @@ EPOCH = 1_700_000_000
 LABELS = {"source": "sessions"}
 MEDIUM_NAME = "longmemeval_m_cleaned.json"
 MEDIUM_SHA = "9d79e5524794a2e6900a3aa9cb7d9152c5a3e8319c9a87c25494ba1eacee495f"
-DATE_HEADER = re.compile(r"^(?:\[(?:Additional source session date|Source session date):[^\n]*\]\n)+")
-ROLE_MARKER = re.compile(r"(?:^|\n\n)\[(user|assistant|system|tool)\] ")
 
 
 class FieldPikatel(RankedPikatel):
@@ -83,12 +81,6 @@ def documents(row):
     return records
 
 
-def transcript_passages(row):
-    turns = ROLE_MARKER.split(DATE_HEADER.sub("", row["line"]))
-    user = [content for role, content in zip(turns[1::2], turns[2::2]) if role == "user"]
-    return "\n".join(user), "\n".join(turns[2::2])
-
-
 def check_hits(hits, records):
     found = []
     ids = set()
@@ -113,7 +105,7 @@ def main():
     parser.add_argument("--cache", type=Path, default=Path.home() / ".cache/pikatel-bench/agent-memory")
     parser.add_argument("--split", choices=("small", "medium"), default="small")
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--model-dir", type=Path, help="also run the local MiniLM reranker")
+    parser.add_argument("--model-dir", type=Path, help="also run the local cross-encoder reranker")
     parser.add_argument("--field-limit", type=int, default=60)
     parser.add_argument("--limit", type=int, help="run the first N answerable questions")
     args = parser.parse_args()
@@ -125,7 +117,7 @@ def main():
     url = CHAT_URL.rsplit("/", 1)[0] + "/" + name
     data = source_file(args.cache / name, url, digest)
     binary = args.pikatel.resolve(strict=True)
-    model = MiniLM(args.model_dir) if args.model_dir else None
+    model = CrossEncoder(args.model_dir) if args.model_dir else None
     args.out.mkdir(parents=True, exist_ok=False)
 
     def questions():
@@ -177,20 +169,17 @@ def main():
                 gold = set(row["answer_session_ids"])
                 post = partial(db.call, tenant, "POST")
                 start = time.perf_counter_ns()
-                for selector in ({"line_only": True}, {"field": FIELD}):
-                    post("/v1/logs/query", {
-                        "bm25": question, "refs_only": True, "limit": args.field_limit, **selector,
-                    })
+                post("/v1/logs/query", {
+                    "bm25": question, "refs_only": True, "limit": args.field_limit,
+                    "fuse": [{"line_only": True}, {"field": FIELD}], "fuse_depth": args.field_limit,
+                })
                 first_probes.append((time.perf_counter_ns() - start) / 1e6)
                 for name, reranker in arms.items():
                     db.payload = Counter()
                     with Phase(db.proc.pid, counter=False) as engine:
                         cpu_start = time.process_time_ns()
                         start = time.perf_counter_ns()
-                        hits = retrieve(
-                            post, question, FIELD, reranker, passages=transcript_passages,
-                            field_limit=args.field_limit,
-                        )
+                        hits = retrieve(post, question, FIELD, reranker, field_limit=args.field_limit)
                         elapsed = (time.perf_counter_ns() - start) / 1e6
                         client_ms = (time.process_time_ns() - cpu_start) / 1e6
                     cpu[name].update(client=client_ms, engine=engine.metrics["cpu_s"] * 1000)

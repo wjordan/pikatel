@@ -2,13 +2,13 @@
 
 ## search a transcript and a named field
 
-`local_retrieval.py` searches a tenant's log messages and one configured string field.
-The client requests up to 60 source references per field. A source at rank `r` earns
-`1 / (60 + r)` from that field. A source found in both fields gets the sum.
-Lexical mode reads the five winners in one batch. With a local MiniLM model, the client
-reads 15 candidates in one batch. It scores the first 512 characters of both views
-and returns five original rows. It keeps 60% of the normalized lexical score and 40% of the
-normalized cross-encoder score. Install the model once to run inference offline on CPU.
+`local_retrieval.py` searches a tenant's log messages and, optionally, one ranked string field.
+One [fused request](../../docs/ranked-search.md) ranks both with up to 60 hits each and
+returns the five best rows. With a local cross-encoder, the client instead asks for 15
+references with the 512-character window of each field that best covers the question
+(two windows when only the message is searched), scores those, and reads the five winners
+in one batch. It keeps 60% of the normalized lexical score and 40% of the normalized
+cross-encoder score. Install the model once to run inference offline on CPU.
 
 Start Pikatel with `--log-term-index=ranked --log-ranked-fields=user_text`. Ingest one
 row per source with the original transcript in `line` and the user messages in
@@ -20,10 +20,8 @@ python3 bench/agent_memory/local_retrieval.py --tenant demo --field user_text 'W
 
 The client accepts `--endpoint`, `--field-limit` (60 by default), and the
 `PIKATEL_TOKEN` environment variable. Python callers can import
-`retrieve(post, question, field, reranker=None, *, passages=None, field_limit=60)`.
-`post(path, body)` is a tenant-bound JSON transport. The optional `passages(row)`
-returns two strings to score when the application's source format includes markup.
-Pass each hit's `id` and nanosecond timestamp string `t` unchanged to the batch read.
+`retrieve(post, question, field=None, reranker=None, *, field_limit=60)`.
+`post(path, body)` is a tenant-bound JSON transport.
 
 To reproduce the local neural run with Python 3.12 on Linux x86-64, install the CPU dependencies and
 download the pinned model files. The ONNX export below targets AVX-512 VNNI. For
@@ -43,20 +41,23 @@ OPENBLAS_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false taskset -c 0-3 \
   --model-dir "$model_dir" --out /tmp/pikatel-field-results
 ```
 
+`cross-encoder/ms-marco-TinyBERT-L2-v2` at revision `81d1926f67cb8eee2c2be17ca9f793c7c3bd20cc`
+installs the same way and trades accuracy for time. On four Ryzen 9 7900X cores it took
+17.6 ms and 33 CPU-ms per question against 95 ms and 328 for MiniLM-L6, and passed
+426 against 432 questions on LongMemEval-S and 360 against 378 on Medium.
+
 Omit `--model-dir` to run lexical retrieval with the Python standard library. The
 benchmark compacts the store, reopens it, and scores 470 answerable LongMemEval-S
 questions. Use `--split medium` for the same questions with roughly ten times as
 many sessions. A question passes when the first five results contain every labeled
 evidence session.
 
-BM25 sees the date and role markers in each source. For neural scoring, the
-benchmark's `passages(row)` removes those markers before taking the two prefixes.
-The standalone CLI uses the raw field and line prefixes. The runner uses synthetic
-timestamps to check results and verifies returned transcripts, fields and labels
-against the fixture. The client joins the rankings by source ID.
+BM25 and the cross-encoder both see the date and role markers in each source. The
+runner uses synthetic timestamps to check results and verifies returned transcripts,
+fields and labels against the fixture.
 
-The report gives wall time for the first two field queries per tenant after reopen.
-These queries can use the OS page cache warmed by writes and inspection. Warm
+The report gives wall time for the first fused query per tenant after reopen.
+That query can use the OS page cache warmed by writes and inspection. Warm
 retrieval times include the source read and any local inference. The runner hashes
 the dataset before ingestion and reads the fixture outside timed queries.
 

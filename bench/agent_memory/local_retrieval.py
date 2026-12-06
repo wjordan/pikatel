@@ -1,4 +1,4 @@
-"""Search two ranked log fields and return up to five original records."""
+"""Search a tenant's log messages and one ranked field and return up to five original records."""
 
 import argparse
 import http.client
@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
-class MiniLM:
+class CrossEncoder:
     """Score question/passage pairs with a local ONNX cross-encoder."""
 
     def __init__(self, model_dir, threads=4):
@@ -58,50 +58,37 @@ class MiniLM:
         return scores
 
 
-def retrieve(post, question, field, reranker=None, *, passages=None, field_limit=60):
-    """Use a tenant-bound post(path, body); passages(row) may customize the two model inputs."""
+def retrieve(post, question, field=None, reranker=None, *, field_limit=60):
+    """Use a tenant-bound post(path, body). The engine fuses the message ranking with the field's, if any."""
     if not isinstance(field_limit, int) or isinstance(field_limit, bool) or field_limit < 1:
         raise ValueError("field_limit must be a positive integer")
-    query = {"bm25": question, "refs_only": True, "limit": field_limit}
-    full = post("/v1/logs/query", {**query, "line_only": True})["hits"]
-    named = post("/v1/logs/query", {**query, "field": field})["hits"]
-    refs = {}
-    fused = {}
-    for hits in (full, named):
-        for rank, hit in enumerate(hits, 1):
-            key = hit["id"]
-            refs[key] = {"id": key, "t": hit["t"]}
-            fused[key] = fused.get(key, 0) + 1 / (60 + rank)
-    # Stable sorting breaks ties by the first search's rank, then by the second's.
-    keys = sorted(fused, key=fused.get, reverse=True)[:15 if reranker else 5]
-    if not keys:
+    fuse = [{"line_only": True}, *([{"field": field}] if field else [])]
+    query = {"bm25": question, "fuse": fuse, "fuse_depth": field_limit}
+    if not reranker:
+        return post("/v1/logs/query", {**query, "limit": 5})["hits"]
+    # The model reads two windows per candidate, chosen by the engine; only the winners' rows are fetched.
+    passages = {"count": 2 // len(fuse), "chars": 512}
+    hits = post("/v1/logs/query", {**query, "limit": 15, "refs_only": True, "passages": passages})["hits"]
+    if not hits:
         return []
-    rows = post("/v1/logs/read", {"refs": [refs[k] for k in keys]})["entries"]
+    views = [tuple(p["text"] for texts in hit["passages"] for p in texts) or ("",) for hit in hits]
+    logits = reranker.score(question, [text for view in views for text in view])
+    neural = [max(logits[text] for text in view) for view in views]
+    low, high = min(neural), max(neural)
+    best = hits[0]["score"]
+
+    def score(i):
+        return 0.6 * hits[i]["score"] / best + 0.4 * ((neural[i] - low) / (high - low) if high > low else 0.5)
+
+    refs = [{"id": hits[i]["id"], "t": hits[i]["t"]} for i in sorted(range(len(hits)), key=score, reverse=True)[:5]]
     found = []
-    for key, row in zip(keys, rows, strict=True):
+    for ref, row in zip(refs, post("/v1/logs/read", {"refs": refs})["entries"], strict=True):
         if row is None:  # The source can expire between ranking and reading.
             continue
-        if row["id"] != key or row["t"] != refs[key]["t"]:
+        if row["id"] != ref["id"] or row["t"] != ref["t"]:
             raise ValueError("batch read returned a different reference")
         found.append(row)
-    if not reranker or not found:
-        return found[:5]
-
-    views = {}
-    for row in found:
-        pair = passages(row) if passages else (row["fields"].get(field, ""), row["line"])
-        views[row["id"]] = tuple(text[:512] for text in pair if text) or ("",)
-    logits = reranker.score(question, [text for pair in views.values() for text in pair])
-    model_score = {key: max(logits[text] for text in pair) for key, pair in views.items()}
-    low, high = min(model_score.values()), max(model_score.values())
-    best_lexical = fused[found[0]["id"]]
-
-    def score(row):
-        key = row["id"]
-        neural = (model_score[key] - low) / (high - low) if high > low else 0.5
-        return 0.6 * fused[key] / best_lexical + 0.4 * neural
-
-    return sorted(found, key=score, reverse=True)[:5]
+    return found
 
 
 def main():
@@ -109,7 +96,7 @@ def main():
     parser.add_argument("question")
     parser.add_argument("--endpoint", default="http://127.0.0.1:8080")
     parser.add_argument("--tenant", required=True)
-    parser.add_argument("--field", required=True)
+    parser.add_argument("--field", help="ranked field to fuse with the message")
     parser.add_argument("--field-limit", type=int, default=60, help="maximum hits requested per field")
     parser.add_argument("--model-dir", type=Path, help="directory with model.onnx and tokenizer.json")
     args = parser.parse_args()
@@ -123,7 +110,7 @@ def main():
     if endpoint.scheme not in ("http", "https") or not endpoint.hostname or endpoint.query or endpoint.fragment:
         parser.error("--endpoint must be an HTTP(S) base URL")
     connection = http.client.HTTPSConnection if endpoint.scheme == "https" else http.client.HTTPConnection
-    model = MiniLM(args.model_dir) if args.model_dir else None
+    model = CrossEncoder(args.model_dir) if args.model_dir else None
     with closing(connection(endpoint.hostname, endpoint.port, timeout=30)) as client:
         def post(path, body):
             payload = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
