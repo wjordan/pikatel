@@ -382,7 +382,7 @@ fn handle_request(db: &Arc<UnifiedDb>, stream: &mut TcpStream, token: Option<&st
 
     let resp = match batch {
         Some(batch) => batch_response(db, &tenant, batch),
-        None => crate::ingest_pb::route(db, method, path, query_str, &tenant, &content_type, body, request_memory)
+        None => crate::ingest_pb::route(db, method, path, query_str, &tenant, &content_type, body, raw_body, request_memory)
             .unwrap_or_else(|| dispatch_stream(db, method, path, query_str, &tenant, &accept, body)),
     };
     let request = || format!("{method} {raw_target} {}", String::from_utf8_lossy(&body[..body.len().min(512)]));
@@ -657,7 +657,7 @@ pub(crate) fn dispatch_stream(
 pub fn gunzip_bytes(src: &[u8]) -> Result<Vec<u8>, String> {
     gunzip_budgeted(src, crate::resources::Budget::new(128 << 20)).map(|b| b.into_untracked_vec())
 }
-fn gunzip_budgeted(src: &[u8], budget: Arc<crate::resources::Budget>) -> Result<crate::resources::MemoryBuffer, String> {
+pub(crate) fn gunzip_budgeted(src: &[u8], budget: Arc<crate::resources::Budget>) -> Result<crate::resources::MemoryBuffer, String> {
     use std::ffi::c_void;
     #[repr(C)]
     struct ZStream {

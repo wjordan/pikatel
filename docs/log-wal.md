@@ -1,10 +1,10 @@
 # Log WAL row batches
 
-Log WAL records retain the existing `TWAL` framing, tenant, signal tag 2, and
-IEEE CRC-32. A Loki protobuf push is logged as it arrived: `TLP1`, then the snappy
-body, which replay decodes as the push route does; compressing it again costs more
-than its parse. Other log payloads contain `TLW1`, a little-endian u32 decoded length,
-then a single zstd level-1 frame. The decoded batch is at most 64 MiB.
+Log and trace WAL records retain the existing `TWAL` framing, tenant, signal tag 2
+or 3, and IEEE CRC-32. A protobuf push is logged as it arrived and replay decodes it
+as the push route does: `TLP1` then a Loki snappy body, or `TTP1` then an OTLP body,
+gzipped if it came so: encoding its rows costs more than its parse. Other payloads hold
+`TLW1`, a u32 decoded length (at most 64 MiB), then a single zstd level-1 frame.
 
 All lengths and counts are little-endian u32. Strings are a byte length followed
 by UTF-8 bytes. The decoded payload contains:
@@ -61,6 +61,6 @@ ingest and flush threads, with a background purge thread and 100 ms dirty decay 
 in (`_RJEM_MALLOC_CONF` overrides). `--no-default-features` keeps the system allocator;
 library consumers choose their own.
 
-Recovery accepts both legacy searchable-object payloads and new `TLW1` row batches,
-including mixed segments. Old binaries cannot replay `TLW1` or `TLP1` payloads: flush and
-checkpoint with the new binary before downgrading. No object-data migration is needed.
+Recovery accepts legacy searchable-object payloads and `TLW1` batches, including mixed
+segments. Old binaries cannot replay `TLW1`, `TLP1` or `TTP1` payloads: flush and
+checkpoint with the new binary before downgrading.

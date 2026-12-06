@@ -229,6 +229,11 @@ impl UnifiedDb {
                                 if e.starts_with("resource exhausted:") { StoreError::ResourceExhausted(e) } else { StoreError::Corrupt(e) })?;
                             db.append_logs_owned(tenant, streams).map_err(StoreError::Io)?;
                         }
+                        WAL_TAG_TRACES if crate::ingest_pb::is_otlp_wal_record(payload) => {
+                            let spans = crate::ingest_pb::replay_otlp(payload, &db.memory_budget()).map_err(|e|
+                                if e.starts_with("resource exhausted:") { StoreError::ResourceExhausted(e) } else { StoreError::Corrupt(e) })?;
+                            db.append_traces(tenant, &spans).map_err(StoreError::Io)?;
+                        }
                         WAL_TAG_TRACES => {
                             let (streams, _charge) = crate::log_wal::decode(payload, &db.memory_budget()).map_err(|e|
                                 if e.starts_with("resource exhausted:") { StoreError::ResourceExhausted(e) } else { StoreError::Corrupt(e) })?;
@@ -466,21 +471,33 @@ impl UnifiedDb {
     /// Appends traces with durable WAL framing when WAL is enabled, holding `checkpoint_gate`
     /// across both the WAL write and head append so background checkpoints cannot race.
     pub fn append_traces(&self, tenant: &str, spans: &[Span]) -> Result<(), String> {
+        self.append_traces_from(tenant, spans, None)
+    }
+
+    /// `append_traces` for spans decoded from an OTLP protobuf export `body`, which the WAL
+    /// keeps as it came: replay decodes it to the same spans, and encoding rows costs more.
+    pub(crate) fn append_otlp_push(&self, tenant: &str, spans: &[Span], body: &[u8]) -> Result<(), String> {
+        self.append_traces_from(tenant, spans, Some(body))
+    }
+
+    fn append_traces_from(&self, tenant: &str, spans: &[Span], body: Option<&[u8]>) -> Result<(), String> {
         if spans.is_empty() {
             return Ok(());
         }
         let streams = crate::traces::span_streams(spans);
         let mut charge = self.admission.reserve(tenant, crate::ingestion::log_bytes(&streams))?;
-        let wal_bytes = if self.wal.is_some() {
-            Some(crate::log_wal::encode(&streams, &self.memory_budget())?)
-        } else {
-            None
+        let wal_bytes = match (&self.wal, body) {
+            (Some(_), None) => Some(crate::log_wal::encode(&streams, &self.memory_budget())?),
+            _ => None,
         };
         let full = {
             let _guard = self.checkpoint_gate.read().unwrap();
-            if let (Some(wal), Some((bytes, _charge))) = (&self.wal, &wal_bytes) {
-                wal.append(WAL_TAG_TRACES, tenant, bytes)
-                    .map_err(|e| e.to_string())?;
+            if let Some(wal) = &self.wal {
+                let parts: &[&[u8]] = match (&wal_bytes, body) {
+                    (Some((bytes, _charge)), _) => &[bytes],
+                    (None, body) => &[crate::ingest_pb::OTLP_WAL_MAGIC, body.unwrap_or_default()],
+                };
+                wal.append_parts(WAL_TAG_TRACES, tenant, parts).map_err(|e| e.to_string())?;
             }
             let (full, heap) = self.traces.publish_streams(tenant, streams);
             charge.shrink_to(crate::ingestion::retained(heap).min(charge.bytes()));

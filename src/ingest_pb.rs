@@ -28,16 +28,17 @@ fn loki_protobuf(content_type: &str, body: &[u8]) -> bool {
 }
 
 /// The response to a protobuf push, or None when the request belongs to the JSON routes.
+/// `raw` is `body` as it arrived, before any gzip decoding.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn route(db: &UnifiedDb, method: &str, path: &str, query_str: &str, tenant: &str, content_type: &str,
-    body: &[u8], budget: &Arc<Budget>) -> Option<Resp> {
+    body: &[u8], raw: &[u8], budget: &Arc<Budget>) -> Option<Resp> {
     if method != "POST" { return None; }
     let flush = query_str.contains("flush=true") || query_str.contains("flush=1");
     let result = match path {
         "/loki/api/v1/push" if loki_protobuf(content_type, body) => push_loki(db, tenant, body, budget, flush)
             .map(|()| Resp { content_type: "text/plain", ..Resp::json(204, String::new()) }),
         // An empty body is an encoded empty ExportTraceServiceResponse.
-        "/v1/traces" if is_protobuf(content_type) => push_traces(db, tenant, body, flush)
+        "/v1/traces" if is_protobuf(content_type) => push_traces(db, tenant, body, raw, flush)
             .map(|()| Resp { content_type: "application/x-protobuf", ..Resp::json(200, String::new()) }),
         _ => return None,
     };
@@ -68,9 +69,21 @@ fn push_loki(db: &UnifiedDb, tenant: &str, body: &[u8], budget: &Arc<Budget>, fl
     Ok(())
 }
 
-fn push_traces(db: &UnifiedDb, tenant: &str, body: &[u8], flush: bool) -> Result<(), Failure> {
+/// Starts a traces WAL record holding an OTLP protobuf export body as it arrived, gzipped or not.
+pub(crate) const OTLP_WAL_MAGIC: &[u8] = b"TTP1";
+
+pub(crate) fn is_otlp_wal_record(payload: &[u8]) -> bool { payload.starts_with(OTLP_WAL_MAGIC) }
+
+/// The spans of an OTLP export body's WAL record. A protobuf message never starts with the gzip magic.
+pub(crate) fn replay_otlp(payload: &[u8], memory: &Arc<Budget>) -> Result<Vec<Span>, String> {
+    let body = &payload[OTLP_WAL_MAGIC.len()..];
+    if !body.starts_with(&[0x1f, 0x8b]) { return otlp_spans(body); }
+    otlp_spans(&crate::server::gunzip_budgeted(body, memory.clone())?)
+}
+
+fn push_traces(db: &UnifiedDb, tenant: &str, body: &[u8], raw: &[u8], flush: bool) -> Result<(), Failure> {
     let spans = otlp_spans(body).map_err(bad)?;
-    if !spans.is_empty() { db.append_traces(tenant, &spans).map_err(failed)?; }
+    if !spans.is_empty() { db.append_otlp_push(tenant, &spans, raw).map_err(failed)?; }
     if flush { db.flush_traces(tenant).map_err(failed)?; }
     Ok(())
 }
@@ -349,7 +362,7 @@ mod tests {
     }
     fn budget() -> Arc<Budget> { Budget::new(64 << 20) }
     fn post(db: &UnifiedDb, path: &str, query: &str, tenant: &str, content_type: &str, body: &[u8]) -> Resp {
-        route(db, "POST", path, query, tenant, content_type, body, &budget()).expect("protobuf route")
+        route(db, "POST", path, query, tenant, content_type, body, body, &budget()).expect("protobuf route")
     }
 
     fn push_request() -> Vec<u8> {
@@ -529,6 +542,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// gzip member holding one stored deflate block.
+    fn gzip(raw: &[u8]) -> Vec<u8> {
+        unsafe extern "C" { fn crc32(crc: std::ffi::c_ulong, buf: *const u8, len: u32) -> std::ffi::c_ulong; }
+        let mut gz = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 1];
+        let n = raw.len() as u16;
+        gz.extend_from_slice(&n.to_le_bytes());
+        gz.extend_from_slice(&(!n).to_le_bytes());
+        gz.extend_from_slice(raw);
+        gz.extend_from_slice(&(unsafe { crc32(0, raw.as_ptr(), raw.len() as u32) } as u32).to_le_bytes());
+        gz.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        gz
+    }
+
+    #[test]
+    fn wal_keeps_otlp_push_bodies_and_replays_their_spans() {
+        let dir = std::env::temp_dir().join(format!("pikatel_ingest_pb_otlp_wal_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let open = || UnifiedDb::new_with_wal(MemBucket::new(), dir.join("vec"), dir.join("wal"), "w", 1 << 20).unwrap();
+        let (body, gz) = (export_request(), gzip(&export_request()));
+        let heads = |db: &UnifiedDb, tenant| db.traces.logs_store().head_streams(tenant, &crate::logs::LogQuery::default());
+        let want = {
+            let (db, _) = open();
+            for (tenant, raw) in [("t", &body), ("g", &gz)] {
+                let r = route(&db, "POST", "/v1/traces", "", tenant, "application/x-protobuf", &body, raw, &budget()).unwrap();
+                assert_eq!(r.status, 200);
+            }
+            let mut records = Vec::new();
+            db.wal().unwrap().replay(|_, _, payload| { records.push(payload.to_vec()); Ok(()) }).unwrap();
+            assert_eq!(records, [[OTLP_WAL_MAGIC, &body].concat(), [OTLP_WAL_MAGIC, &gz].concat()]);
+            assert_eq!(heads(&db, "t"), heads(&db, "g"));
+            heads(&db, "t")
+        };
+        let (db, replayed) = open();
+        assert_eq!((replayed, heads(&db, "t"), heads(&db, "g")), (2, want.clone(), want));
+        assert_eq!(db.traces.find_trace("g", TA).unwrap().unwrap().spans.len(), 2);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn malformed_protobuf_bodies_are_rejected() {
         let (db, dir) = db("malformed");
@@ -543,15 +595,14 @@ mod tests {
         assert_eq!(traces.status, 400);
         assert!(db.logs.head_streams("t", &crate::logs::LogQuery::default()).is_empty());
         // Untyped JSON stays on the JSON route; protobuf types never reach it.
-        assert!(route(&db, "POST", "/loki/api/v1/push", "", "t", "", br#" {"streams":[]}"#, &budget()).is_none());
-        assert!(route(&db, "POST", "/v1/traces", "", "t", "application/json", b"{}", &budget()).is_none());
+        assert!(route(&db, "POST", "/loki/api/v1/push", "", "t", "", br#" {"streams":[]}"#, b"", &budget()).is_none());
+        assert!(route(&db, "POST", "/v1/traces", "", "t", "application/json", b"{}", b"{}", &budget()).is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn http_routes_by_content_type_and_gunzips_traces() {
         use std::io::{Read, Write};
-        unsafe extern "C" { fn crc32(crc: std::ffi::c_ulong, buf: *const u8, len: u32) -> std::ffi::c_ulong; }
         let (db, dir) = db("http");
         let db = Arc::new(db);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -572,16 +623,7 @@ mod tests {
         assert!(r.starts_with("HTTP/1.1 204"), "{r}");
         let r = send("/loki/api/v1/push", "", PUSH_JSON.as_bytes());
         assert!(r.starts_with("HTTP/1.1 200") && r.ends_with(r#"{"status":"ok","ingested":3}"#), "{r}");
-        // gzip member holding one stored deflate block.
-        let raw = export_request();
-        let mut gz = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 1];
-        let n = raw.len() as u16;
-        gz.extend_from_slice(&n.to_le_bytes());
-        gz.extend_from_slice(&(!n).to_le_bytes());
-        gz.extend_from_slice(&raw);
-        gz.extend_from_slice(&(unsafe { crc32(0, raw.as_ptr(), raw.len() as u32) } as u32).to_le_bytes());
-        gz.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-        let r = send("/v1/traces", "Content-Type: application/x-protobuf\r\nContent-Encoding: gzip\r\n", &gz);
+        let r = send("/v1/traces", "Content-Type: application/x-protobuf\r\nContent-Encoding: gzip\r\n", &gzip(&export_request()));
         assert!(r.starts_with("HTTP/1.1 200") && r.contains("Content-Type: application/x-protobuf\r\nContent-Length: 0\r\n"), "{r}");
         worker.join().unwrap();
         assert_eq!(db.traces.find_trace("default", TA).unwrap().unwrap().spans.len(), 2);
