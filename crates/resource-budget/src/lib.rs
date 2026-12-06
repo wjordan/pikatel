@@ -345,7 +345,6 @@ impl MemoryBuffer {
         self.grow(len)?;
         self.bytes.append(bytes)
     }
-    pub fn into_untracked_vec(self) -> Vec<u8> { self.bytes.into_untracked_vec() }
 }
 impl std::ops::Deref for MemoryBuffer { type Target = [u8]; fn deref(&self) -> &[u8] { &self.bytes } }
 impl std::ops::DerefMut for MemoryBuffer { fn deref_mut(&mut self) -> &mut [u8] { &mut self.bytes } }

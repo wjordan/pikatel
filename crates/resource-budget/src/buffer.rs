@@ -60,8 +60,6 @@ impl OwnedBuffer {
         self.bytes.resize(len, 0);
         Ok(())
     }
-    /// Only compatibility APIs returning caller-owned Vecs may detach accounting.
-    pub(crate) fn into_untracked_vec(self) -> Vec<u8> { self.bytes }
 }
 impl std::ops::Deref for OwnedBuffer { type Target = [u8]; fn deref(&self) -> &[u8] { &self.bytes } }
 impl std::ops::DerefMut for OwnedBuffer { fn deref_mut(&mut self) -> &mut [u8] { &mut self.bytes } }

@@ -720,9 +720,6 @@ fn fused_log_json(hits: &[crate::logs::FusedLogHit]) -> String {
     out
 }
 
-pub fn gunzip_bytes(src: &[u8]) -> Result<Vec<u8>, String> {
-    gunzip_budgeted(src, crate::resources::Budget::new(128 << 20)).map(|b| b.into_untracked_vec())
-}
 pub(crate) fn gunzip_budgeted(src: &[u8], budget: Arc<crate::resources::Budget>) -> Result<crate::resources::MemoryBuffer, String> {
     use std::ffi::c_void;
     #[repr(C)]
