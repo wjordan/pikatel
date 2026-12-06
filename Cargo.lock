@@ -2859,7 +2859,7 @@ dependencies = [
 [[package]]
 name = "zform"
 version = "0.1.0"
-source = "git+https://github.com/wjordan/zform?rev=7464bc78e8bd9f269b876b0deb6327532236bfab#7464bc78e8bd9f269b876b0deb6327532236bfab"
+source = "git+https://github.com/wjordan/zform?rev=4edbf6a46af7e0426070bc401a7549debfb03162#4edbf6a46af7e0426070bc401a7549debfb03162"
 dependencies = [
  "zform-core",
 ]
@@ -2867,7 +2867,7 @@ dependencies = [
 [[package]]
 name = "zform-core"
 version = "0.1.0"
-source = "git+https://github.com/wjordan/zform?rev=7464bc78e8bd9f269b876b0deb6327532236bfab#7464bc78e8bd9f269b876b0deb6327532236bfab"
+source = "git+https://github.com/wjordan/zform?rev=4edbf6a46af7e0426070bc401a7549debfb03162#4edbf6a46af7e0426070bc401a7549debfb03162"
 dependencies = [
  "lz4_flex",
  "memchr",
