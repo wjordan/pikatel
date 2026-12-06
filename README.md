@@ -107,8 +107,9 @@ its selected field. Missing or empty field values do not count toward that field
 
 Older objects and fields without an index remain searchable through a scan. Use the same
 flags with `pikatel maintain ./data --tenant=NAME --recompact` to index an existing archive.
-To combine two rankings and optionally rerank their candidates on CPU, see the
-[local retrieval client](bench/agent_memory/README.md).
+`"fuse":[{"line_only":true},{"field":"user_text"}]` ranks both views in one request, combines
+them by reciprocal rank, and can return the passages of each hit that cover the query.
+[Fused search](docs/ranked-search.md) · [CPU reranking client](bench/agent_memory/README.md)
 
 </details>
 
@@ -193,6 +194,7 @@ bench/bench claims check
 - [`docs/fleet.md`](docs/fleet.md): multi-writer pools, gateways, and live-head reads
 - [`docs/metrics-tsm2.md`](docs/metrics-tsm2.md): TSM2 metrics format, postings, and selective reads
 - [`docs/log-wal.md`](docs/log-wal.md): local WAL format and crash recovery
+- [`docs/ranked-search.md`](docs/ranked-search.md): fused multi-field BM25 requests and query-covering passages
 - [`docs/scope.md`](docs/scope.md): supported protocols, query coverage, and intentional limits
 - [`docs/sql-datafusion.md`](docs/sql-datafusion.md): optional DataFusion SQL schemas and limits
 - [`docs/performance-limits.md`](docs/performance-limits.md): recorded architectural tradeoffs against other engines

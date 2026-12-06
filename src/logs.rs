@@ -21,6 +21,7 @@ pub use crate::log_fields::{Fields, FieldsBuilder};
 use crate::mem_gauges;
 
 mod ranked;
+pub use ranked::{FusedLogHit, FusedQuery};
 mod source_reads;
 pub(crate) use source_reads::{SourceRefs, group_source_refs};
 

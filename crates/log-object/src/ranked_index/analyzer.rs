@@ -105,6 +105,7 @@ fn stem(w: &mut String) {
         w.pop();
     }
 }
+#[inline]
 fn unicode61(c: char) -> (u8, Option<char>) {
     if c.is_ascii() {
         return (
@@ -112,6 +113,9 @@ fn unicode61(c: char) -> (u8, Option<char>) {
             Some(c.to_ascii_lowercase()),
         );
     }
+    unicode61_table(c)
+}
+fn unicode61_table(c: char) -> (u8, Option<char>) {
     // FTS5's UTF-8 decoder maps the two BMP noncharacters to U+FFFD before classification.
     let cp = match c as u32 {
         0xfffe | 0xffff => 0xfffd,
@@ -127,32 +131,53 @@ fn unicode61(c: char) -> (u8, Option<char>) {
     (class, folded)
 }
 pub(super) fn tokens<E>(s: &str, mut consume: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
+    spans(s, |_| true, |term, _, _| consume(term))
+}
+/// Terms with the half-open range of characters (not bytes) each one came from.
+/// Stemming keeps a word's first byte, so words whose first byte fails `wanted` are skipped
+/// before the stemmer runs.
+pub(super) fn spans<E>(
+    s: &str,
+    wanted: impl Fn(u8) -> bool,
+    mut consume: impl FnMut(&str, usize, usize) -> Result<(), E>,
+) -> Result<(), E> {
     let mut word = String::with_capacity(48);
-    let mut full = false;
-    for c in s.chars() {
+    let (mut full, mut skip) = (false, false);
+    let (mut start, mut len) = (0, 0);
+    for (at, c) in s.chars().enumerate() {
+        len = at + 1;
         let (class, folded) = unicode61(c);
         if class == 1 || class == 2 && !word.is_empty() {
+            if word.is_empty() {
+                start = at;
+            }
             if let Some(f) = folded
                 && !full
             {
                 // Keep a UTF-8 prefix of long opaque values; scan the remainder
                 // as the same token without retaining its original bytes.
-                if word.len() + f.len_utf8() <= 32_768 {
+                if word.is_empty() {
+                    word.push(f);
+                    skip = !wanted(word.as_bytes()[0]);
+                    full = skip;
+                } else if word.len() + f.len_utf8() <= 32_768 {
                     word.push(f);
                 } else {
                     full = true;
                 }
             }
         } else if !word.is_empty() {
-            stem(&mut word);
-            consume(&word)?;
+            if !skip {
+                stem(&mut word);
+                consume(&word, start, at)?;
+            }
             word.clear();
             full = false;
         }
     }
-    if !word.is_empty() {
+    if !word.is_empty() && !skip {
         stem(&mut word);
-        consume(&word)?;
+        consume(&word, start, len)?;
     }
     Ok(())
 }

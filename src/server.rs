@@ -654,6 +654,72 @@ pub(crate) fn dispatch_stream(
     }
 }
 
+/// `fuse` lists `{"line_only":true}` and `{"field":NAME}` selectors, each ranked on its own.
+fn fused_log_hits(
+    db: &UnifiedDb, tenant: &str, bm25: &str, obj: &HashMap<String, JsonVal>, fuse: &JsonVal,
+    time: (i64, i64), limit: usize, rows: bool,
+) -> Result<Vec<crate::logs::FusedLogHit>, String> {
+    use crate::logs::Bm25Field;
+    let fields = fuse.as_arr().filter(|list| (1..=8).contains(&list.len())).ok_or("fuse must list one to eight selectors")?
+        .iter().map(|selector| {
+            let entry = selector.as_obj().filter(|o| o.len() == 1).and_then(|o| o.iter().next());
+            match entry.map(|(key, value)| (key.as_str(), value)) {
+                Some(("line_only", JsonVal::Bool(true))) => Ok(Bm25Field::Line),
+                Some(("field", JsonVal::Str(name))) if !name.is_empty() => Ok(Bm25Field::Field(name)),
+                _ => Err(r#"each fuse selector is {"line_only":true} or {"field":NAME}"#),
+            }
+        }).collect::<Result<Vec<_>, _>>()?;
+    let uint = |from: &HashMap<String, JsonVal>, key: &str, default: usize, range: std::ops::RangeInclusive<usize>| match from.get(key) {
+        None => Ok(default),
+        Some(JsonVal::Num(_, n, f)) if f.fract() == 0.0 && usize::try_from(*n).is_ok_and(|n| *f >= 0.0 && range.contains(&n)) => Ok(*n as usize),
+        Some(_) => Err(format!("{key} must be an integer from {} to {}", range.start(), range.end())),
+    };
+    let passages = match obj.get("passages") {
+        None => None,
+        Some(spec) => {
+            let spec = spec.as_obj().ok_or("passages must be an object")?;
+            if spec.keys().any(|key| !matches!(key.as_str(), "count" | "chars")) { return Err("passages accepts count and chars".into()); }
+            Some((uint(spec, "count", 1, 1..=16)?, uint(spec, "chars", 512, 16..=65_536)?))
+        }
+    };
+    let request = crate::logs::FusedQuery { fields: &fields, time, depth: uint(obj, "fuse_depth", 60, 1..=10_000)?, limit, rows, passages };
+    Ok(db.logs.bm25_fused(tenant, bm25, &request)?)
+}
+
+fn fused_log_json(hits: &[crate::logs::FusedLogHit]) -> String {
+    use crate::api_loki::{json_pairs, json_str};
+    use std::fmt::Write;
+    let mut out = String::from(r#"{"hits":["#);
+    for (i, hit) in hits.iter().enumerate() {
+        if i > 0 { out.push(','); }
+        write!(out, r#"{{"id":"{}","t":"{}","score":{}"#, crate::digest::hex_encode(&hit.id), hit.t, hit.score).unwrap();
+        if let Some((labels, entry)) = &hit.row {
+            out.push_str(r#","line":"#);
+            json_str(&mut out, &entry.line);
+            out.push_str(r#","labels":"#);
+            json_pairs(&mut out, labels.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+            out.push_str(r#","fields":"#);
+            json_pairs(&mut out, entry.fields.iter());
+        }
+        if !hit.passages.is_empty() {
+            out.push_str(r#","passages":["#);
+            for (f, field) in hit.passages.iter().enumerate() {
+                out.push_str(if f > 0 { ",[" } else { "[" });
+                for (n, (text, score)) in field.iter().enumerate() {
+                    out.push_str(if n > 0 { r#",{"text":"# } else { r#"{"text":"# });
+                    json_str(&mut out, text);
+                    write!(out, r#","score":{score}}}"#).unwrap();
+                }
+                out.push(']');
+            }
+            out.push(']');
+        }
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
+}
+
 pub fn gunzip_bytes(src: &[u8]) -> Result<Vec<u8>, String> {
     gunzip_budgeted(src, crate::resources::Budget::new(128 << 20)).map(|b| b.into_untracked_vec())
 }
@@ -1083,6 +1149,16 @@ fn route_request(
             if refs_only || field.is_some() {
                 if bm25.is_none() { return Err("field selection and refs_only require a BM25 query".into()); }
                 if !db.logs.ranked_index_enabled() { return Err("field selection and refs_only require --log-term-index=ranked".into()); }
+            }
+            if let Some(fuse) = obj.get("fuse") {
+                let Some(bm25_q) = bm25 else { return Err("fuse requires a BM25 query".into()) };
+                if field.is_some() { return Err("choose either fuse or a single field".into()); }
+                if !db.logs.ranked_index_enabled() { return Err("fuse requires --log-term-index=ranked".into()); }
+                let hits = fused_log_hits(db, tenant, bm25_q, obj, fuse, (min_t, max_t), limit, !refs_only)?;
+                return Ok(fused_log_json(&hits));
+            }
+            if obj.contains_key("passages") || obj.contains_key("fuse_depth") {
+                return Err("passages and fuse_depth require fuse".into());
             }
             if let Some(bm25_q) = bm25 {
                 if refs_only {
@@ -2256,6 +2332,117 @@ mod tests {
         assert_eq!(search("a"), fresh);
         drop(db);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fused_ranking_equals_fusing_field_references_and_returns_covering_passages() {
+        use serde_json::{Value, json};
+        let dir = std::env::temp_dir().join(format!("fused-refs-{}", std::process::id()));
+        let db = UnifiedDb::new(MemBucket::new(), &dir, "w", 1 << 20).unwrap();
+        let call = |path, body: Value| dispatch(&db, "POST", path, "", "acme", "", body.to_string().as_bytes());
+        let post = |path, body: Value| {
+            let resp = call(path, body);
+            assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+            serde_json::from_slice::<Value>(&resp.body).unwrap()
+        };
+        let fuse = json!([{"line_only":true},{"field":"prompt"}]);
+        assert_eq!(call("/v1/logs/query", json!({"bm25":"sleep","fuse":fuse})).status, 400);
+        db.logs.set_log_index_mode(Some(log_object::LogIndexMode::Ranked));
+        db.logs.set_ranked_fields(vec!["prompt".to_string()]);
+        let long = format!("{}deep sleep cycles{}", "é ".repeat(40), " z".repeat(40));
+        let ingest = |entries: Value| post("/v1/logs/ingest", json!({"labels":{"agent":"test"},"entries":entries}));
+        ingest(json!([
+            {"t":1,"line":"sleep notes on rest and more","fields":{"prompt":"how to sleep"}},
+            {"t":2,"line":"weather report","fields":{"prompt":"sleep sleep sleep schedule"}},
+            {"t":3,"line":"sleep"},
+            {"t":4,"line":long,"fields":{"prompt":"dream"}},
+            {"t":5,"line":"five","fields":{"prompt":"other"}},
+            {"t":6,"line":"six","fields":{"prompt":"other"}},
+            {"t":7,"line":"seven","fields":{"prompt":"other"}},
+            {"t":8,"line":"eight","fields":{"prompt":"other"}},
+        ]));
+        let check = || {
+            // What a client computes from the two field rankings.
+            let mut expected: Vec<(String, String, f64)> = Vec::new();
+            for selector in [json!({"line_only":true}), json!({"field":"prompt"})] {
+                let mut request = json!({"bm25":"sleep","refs_only":true,"limit":60});
+                request.as_object_mut().unwrap().extend(selector.as_object().unwrap().clone());
+                for (rank, hit) in post("/v1/logs/query", request)["hits"].as_array().unwrap().iter().enumerate() {
+                    let (id, t) = (hit["id"].as_str().unwrap(), hit["t"].as_str().unwrap());
+                    let gain = 1.0 / (61.0 + rank as f64);
+                    match expected.iter_mut().find(|e| e.0 == id) {
+                        Some(e) => e.2 += gain,
+                        None => expected.push((id.into(), t.into(), gain)),
+                    }
+                }
+            }
+            expected.sort_by(|a, b| b.2.total_cmp(&a.2));
+            let refs = post("/v1/logs/query", json!({"bm25":"sleep","fuse":fuse,"refs_only":true}));
+            let refs = refs["hits"].as_array().unwrap();
+            let got: Vec<_> = refs.iter().map(|h| {
+                assert_eq!(h.as_object().unwrap().len(), 3);
+                (h["id"].as_str().unwrap().to_string(), h["t"].as_str().unwrap().to_string(), h["score"].as_f64().unwrap())
+            }).collect();
+            assert_eq!(got, expected);
+            // Both fields found t=1. Rows 3 and 2 lead one list each and keep the line's order.
+            let seconds = |t: &str| t.parse::<i64>().unwrap() / 1_000_000_000;
+            assert_eq!(got.iter().map(|h| seconds(&h.1)).collect::<Vec<_>>(), [1, 3, 2, 4]);
+            assert_eq!(got[1].2, got[2].2);
+
+            let request = json!({"bm25":"sleep","fuse":fuse,"limit":3,"fuse_depth":2,"passages":{"chars":16,"count":2}});
+            let rows = post("/v1/logs/query", request.clone());
+            let rows = rows["hits"].as_array().unwrap();
+            // Two hits per field leave t=4, third in the line ranking, out of the fusion.
+            assert_eq!(rows.iter().map(|h| seconds(h["t"].as_str().unwrap())).collect::<Vec<_>>(), [1, 3, 2]);
+            let read = post("/v1/logs/read", json!({"refs": rows.iter().map(|h| json!({"id":h["id"],"t":h["t"]})).collect::<Vec<_>>()}));
+            for (hit, source) in rows.iter().zip(read["entries"].as_array().unwrap()) {
+                for key in ["id", "t", "line", "labels", "fields"] {
+                    assert_eq!(hit[key], source[key]);
+                }
+            }
+            let texts = |hit: &Value, field: usize| hit["passages"][field].as_array().unwrap().iter()
+                .map(|p| (p["text"].as_str().unwrap().to_string(), p["score"].as_f64().unwrap() > 0.0)).collect::<Vec<_>>();
+            assert_eq!(texts(&rows[0], 0), [("sleep notes on r".into(), true), ("on rest and more".into(), false)]);
+            assert_eq!(texts(&rows[0], 1), [("how to sleep".into(), true)]);
+            assert_eq!(texts(&rows[1], 0), [("sleep".into(), true)]);
+            assert_eq!(texts(&rows[1], 1), []);
+            assert_eq!(texts(&rows[2], 0), [("weather report".into(), false)]);
+            let mut lean = request;
+            lean.as_object_mut().unwrap().extend([("refs_only".to_string(), json!(true)), ("limit".to_string(), json!(4)), ("fuse_depth".to_string(), json!(60))]);
+            let lean = post("/v1/logs/query", lean);
+            let deep = &lean["hits"][3];
+            assert_eq!((seconds(deep["t"].as_str().unwrap()), deep.get("line")), (4, None));
+            // Twelve-character steps: "sleep" spans characters 85..90, whole only in the window from 84.
+            assert_eq!(texts(deep, 0)[0], (" sleep cycles z ".into(), true));
+            got
+        };
+        let expect = check();
+        db.flush_logs("acme").unwrap();
+        assert_eq!(expect, check());
+        post("/v1/maintain", json!({"now_ns":"1700172800000000000"}));
+        assert_eq!(expect, check());
+        // A replayed row and a new row in the head join the compacted object without duplicates.
+        ingest(json!([{"t":3,"line":"sleep"},{"t":9,"line":"nine","fields":{"prompt":"other"}}]));
+        let mixed = check();
+        assert_eq!(mixed.iter().map(|h| &h.0).collect::<Vec<_>>(), expect.iter().map(|h| &h.0).collect::<Vec<_>>());
+        assert_eq!(expect.len(), 4);
+        for bad in [
+            json!({"fuse":fuse}),
+            json!({"bm25":"x","fuse":[]}),
+            json!({"bm25":"x","fuse":[{"field":""}]}),
+            json!({"bm25":"x","fuse":[{"line_only":false}]}),
+            json!({"bm25":"x","fuse":[{"line_only":true,"field":"prompt"}]}),
+            json!({"bm25":"x","fuse":fuse,"line_only":true}),
+            json!({"bm25":"x","fuse":fuse,"fuse_depth":0}),
+            json!({"bm25":"x","fuse":fuse,"passages":{"chars":8}}),
+            json!({"bm25":"x","fuse":fuse,"passages":{"size":64}}),
+            json!({"bm25":"x","line_only":true,"passages":{}}),
+        ] {
+            assert_eq!(call("/v1/logs/query", bad.clone()).status, 400, "{bad}");
+        }
+        assert_eq!(post("/v1/logs/query", json!({"bm25":"?","fuse":fuse}))["hits"], json!([]));
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

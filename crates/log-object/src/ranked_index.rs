@@ -413,6 +413,95 @@ impl Query {
     }
 }
 
+/// A window of a text, as a byte range, with its query-term coverage.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Passage {
+    pub bytes: std::ops::Range<usize>,
+    pub score: f64,
+}
+
+impl Query {
+    /// The `count` windows of `chars` characters that best cover the query, best first.
+    /// Windows start every three quarters of their width. A window scores each query term
+    /// it contains by that term's corpus weight, plus a tenth of the weight per log-count
+    /// so repeats break ties. Equal windows keep text order, so a text with no query term
+    /// yields its opening.
+    pub fn passages(
+        &self,
+        text: &str,
+        corpus: &CorpusStats,
+        chars: usize,
+        count: usize,
+    ) -> Vec<Passage> {
+        if text.is_empty() || chars == 0 || count == 0 {
+            return Vec::new();
+        }
+        let idf = &corpus.weights().idf;
+        let stride = (chars - chars / 4).max(1);
+        // (first character, one past the last character, term slots)
+        let mut hits: Vec<(usize, usize, &[usize])> = Vec::new();
+        // A query has few terms: comparing against each is cheaper than hashing every word.
+        let wanted: Vec<(&str, &[usize])> = self
+            .slots
+            .iter()
+            .map(|(term, slots)| (term.as_str(), slots.as_slice()))
+            .collect();
+        let mut initial = [false; 256];
+        for (term, _) in &wanted {
+            initial[usize::from(term.as_bytes()[0])] = true;
+        }
+        let Ok(()) = analyzer::spans(text, |first| initial[usize::from(first)], |term, from, to| {
+            // Terms are short; a byte loop beats a library call per candidate.
+            let same = |wanted: &str| wanted.len() == term.len() && wanted.bytes().eq(term.bytes());
+            if let Some((_, slots)) = wanted.iter().find(|(wanted, _)| same(wanted)) {
+                hits.push((from, to, slots));
+            }
+            Ok::<_, Infallible>(())
+        });
+        let total = text.chars().count();
+        // A window that starts inside the last full one adds no text.
+        let windows = 1 + total.saturating_sub(chars).div_ceil(stride);
+        let byte_at = |at: usize| match text.is_ascii() {
+            true => at.min(text.len()),
+            false => text.char_indices().nth(at).map_or(text.len(), |(byte, _)| byte),
+        };
+        let mut counts = vec![0u32; self.terms.len()];
+        let mut first = 0;
+        let mut scored: Vec<(f64, usize)> = (0..windows)
+            .map(|w| {
+                let (from, to) = (w * stride, w * stride + chars);
+                while first < hits.len() && hits[first].0 < from {
+                    first += 1;
+                }
+                counts.fill(0);
+                for (_, end, slots) in hits[first..].iter().take_while(|hit| hit.0 < to) {
+                    if *end <= to {
+                        for &slot in *slots {
+                            counts[slot] += 1;
+                        }
+                    }
+                }
+                let score = counts
+                    .iter()
+                    .zip(idf)
+                    .filter(|(n, _)| **n != 0)
+                    .map(|(&n, &idf)| idf * (1.0 + 0.1 * f64::from(n).ln_1p()))
+                    .sum();
+                (score, w)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        scored.truncate(count);
+        scored
+            .into_iter()
+            .map(|(score, w)| Passage {
+                bytes: byte_at(w * stride)..byte_at(w * stride + chars),
+                score,
+            })
+            .collect()
+    }
+}
+
 pub struct RowTerms {
     length: u64,
     counts: Vec<u64>,
@@ -845,6 +934,63 @@ mod tests {
             assert!(Index::admit(&bytes).is_err());
             bytes[i] ^= 1;
         }
+    }
+
+    #[test]
+    fn first_byte_filter_skips_only_words_whose_stem_starts_elsewhere() {
+        let text = "ies dies skies eed feed agreed bed red ing sing string sky happy by yes its ied tied \
+            relational conditional rational lion ion onion sses asses caresses ponies ties ss s a an aed \
+            oed eing ying yed eye aye all ell roll controlling yielding using being ed es \
+            \u{c9}clairs \u{c9}T\u{c9}S \u{e9}t\u{e9} \u{e6}ons I'd don't x1 3rd 2024-05-01 e\u{301}tude \u{301}mark";
+        let text = format!("{text} {} tail", "z".repeat(40_000));
+        let collect = |wanted: &dyn Fn(u8) -> bool| {
+            let mut out = Vec::new();
+            let Ok(()) = analyzer::spans(&text, wanted, |term, from, to| {
+                out.push((term.to_owned(), from, to));
+                Ok::<_, Infallible>(())
+            });
+            out
+        };
+        let all = collect(&|_| true);
+        assert!(all.len() > 50, "{}", all.len());
+        assert_eq!(all.last().unwrap().0, "tail");
+        let mut firsts: Vec<u8> = all.iter().map(|(term, ..)| term.as_bytes()[0]).collect();
+        firsts.sort_unstable();
+        firsts.dedup();
+        for first in firsts {
+            let expected: Vec<_> = all.iter().filter(|(term, ..)| term.as_bytes()[0] == first).cloned().collect();
+            assert_eq!(collect(&|b| b == first), expected, "{}", first as char);
+        }
+    }
+
+    #[test]
+    fn passages_prefer_windows_covering_rare_query_terms() {
+        let filler = "né ".repeat(40); // 120 characters, 160 bytes
+        let text = format!("{filler}common {filler}rare common rare {filler}tail");
+        let query = Query::new("rare common absent");
+        let mut corpus = query.stats();
+        for doc in [text.as_str(), "common", "common", "other", "other", "other"] {
+            query.analyze_row(doc.as_bytes()).add_stats(&mut corpus);
+        }
+        let best = query.passages(&text, &corpus, 40, 2);
+        assert_eq!(best.len(), 2);
+        // 30-character steps: "rare common rare" starts at character 247, inside window 8.
+        let window = &text[best[0].bytes.clone()];
+        assert_eq!(window.chars().count(), 40);
+        assert!(window.contains("rare common rare"));
+        assert_eq!(text[..best[0].bytes.start].chars().count(), 240);
+        assert!(best[0].score > best[1].score && best[1].score > 0.0);
+        // No query term: the opening, then the next window, each cut on character boundaries.
+        let plain = query.passages(&filler, &corpus, 40, 3);
+        let offsets: Vec<_> = plain.iter().map(|p| (p.bytes.start, p.bytes.end)).collect();
+        assert_eq!(offsets, [(0, 53), (40, 93), (80, 133)]);
+        assert!(plain.iter().all(|p| p.score == 0.0));
+        // A term cut by the window edge does not count for that window.
+        let cut = query.passages("xxxx rare", &corpus, 8, 1);
+        assert_eq!((cut[0].bytes.clone(), cut[0].score), (0..8, 0.0));
+        assert_eq!(query.passages("rare", &corpus, 8, 5).len(), 1);
+        assert_eq!(query.passages("rare then more", &corpus, 12, 5).len(), 2);
+        assert!(query.passages("", &corpus, 8, 1).is_empty());
     }
 
     #[test]

@@ -1,8 +1,33 @@
 //! BM25 over one tenant's live object set and unflushed rows.
 use super::*;
 use crate::cache::CacheRef;
-use crate::text::ranked_index::{FieldPostings, Index, Query, RowTerms};
+use crate::text::ranked_index::{CorpusStats, FieldPostings, Index, Query, RowTerms};
 use std::cmp::Ordering;
+
+/// Reciprocal rank fusion: a row at 1-based rank `r` of a field's list earns `1 / (60 + r)`.
+const FUSION_RANK_CONSTANT: f64 = 60.0;
+
+/// Several fields ranked over one snapshot and fused by reciprocal rank.
+pub struct FusedQuery<'a> {
+    pub fields: &'a [Bm25Field<'a>],
+    pub time: (i64, i64),
+    /// Hits each field contributes.
+    pub depth: usize,
+    pub limit: usize,
+    /// Return each hit's labels and whole entry.
+    pub rows: bool,
+    /// `(count, chars)`: per field, the windows of each hit that best cover the query.
+    pub passages: Option<(usize, usize)>,
+}
+
+pub struct FusedLogHit {
+    pub id: [u8; 32],
+    pub t: i64,
+    pub score: f64,
+    pub row: Option<(Labels, LogEntry)>,
+    /// One list per queried field in request order, each best first.
+    pub passages: Vec<Vec<(String, f64)>>,
+}
 
 struct Block {
     first: usize,
@@ -77,14 +102,18 @@ impl Source {
 
 struct Segment {
     source: Source,
+    excluded: HashSet<usize>,
+}
+
+/// One field's view of a segment: its postings, or the query-term counts of each row.
+struct Scorer {
     index: Option<CacheRef<Vec<u8>>>,
     // Fallback rows carry query-term frequencies only. Text stays in its original location.
     terms: Vec<RowTerms>,
     _terms_charge: crate::resources::Reservation,
-    excluded: HashSet<usize>,
 }
 
-impl Segment {
+impl Scorer {
     fn index(&self) -> Result<Option<Index<'_>>, String> {
         self.index
             .as_ref()
@@ -410,13 +439,13 @@ impl LogsStore {
         Ok(())
     }
 
-    fn disk_segment(
+    fn disk_scorer(
         &self,
         om: &ObjMeta,
+        disk: &DiskLayout,
         query: &Query,
         field: Option<Bm25Field<'_>>,
-    ) -> Result<Segment, String> {
-        let disk = self.ranked_disk_layout(om)?;
+    ) -> Result<Scorer, String> {
         let index = if let Some(postings) = disk.postings(field) {
             let (off, len) = (postings.offset, postings.stored);
             let key = format!("ranked-postings:{}:{off}:{len}:{}", om.size, om.key);
@@ -458,9 +487,7 @@ impl LogsStore {
                 return Err("incomplete unindexed object".into());
             }
         }
-        Ok(Segment {
-            excluded: disk.duplicates.clone(),
-            source: Source::Disk(om.clone(), disk),
+        Ok(Scorer {
             index,
             terms,
             _terms_charge: charge,
@@ -507,8 +534,112 @@ impl LogsStore {
             field,
             &filter,
             top_k,
-            |segments, candidates| self.materialize_refs(tenant, segments, candidates, top_k),
+            |segments, candidates| {
+                let refs = self.ordered_refs(tenant, segments, candidates, top_k)?;
+                Ok(refs.into_iter().map(|(c, id)| c.reference(id)).collect())
+            },
         )
+    }
+
+    /// A row found by several fields sums its reciprocal ranks. Equal sums keep the order
+    /// of first appearance: the earlier field's list, then rank within it.
+    pub fn bm25_fused(
+        &self,
+        tenant: &str,
+        input: &str,
+        request: &FusedQuery<'_>,
+    ) -> Result<Vec<FusedLogHit>, StoreError> {
+        let query = Query::new(input);
+        if query.is_empty() || request.limit.min(request.depth) == 0 || request.time.0 > request.time.1 {
+            return Ok(Vec::new());
+        }
+        let filter = RankedLogFilter {
+            time: request.time,
+            matchers: &[],
+            attribute: None,
+        };
+        self.with_snapshot(tenant, |objects, streams| {
+            let segments = self.open_segments(tenant, objects, streams)?;
+            let _fusion_charge = self.ranked_reserve(
+                request
+                    .fields
+                    .len()
+                    .saturating_mul(request.depth)
+                    .saturating_mul(2 * std::mem::size_of::<(Candidate, [u8; 32], f64)>()),
+            )?;
+            let mut fused: Vec<(Candidate, [u8; 32], f64)> = Vec::new();
+            let mut slot = HashMap::new();
+            let mut stats = Vec::with_capacity(request.fields.len());
+            for &field in request.fields {
+                let scorers = self.scorers(&segments, &query, Some(field))?;
+                let (candidates, corpus) =
+                    self.rank(&segments, &scorers, &query, &filter, request.depth)?;
+                let ordered = self.ordered_refs(tenant, &segments, &candidates, request.depth)?;
+                for (rank, (c, id)) in ordered.into_iter().enumerate() {
+                    let gain = 1.0 / (FUSION_RANK_CONSTANT + (rank + 1) as f64);
+                    let at = *slot.entry((c.src, c.row)).or_insert(fused.len());
+                    match fused.get_mut(at) {
+                        Some(hit) => hit.2 += gain,
+                        None => fused.push((c, id, gain)),
+                    }
+                }
+                stats.push(corpus);
+            }
+            fused.sort_by(|a, b| b.2.total_cmp(&a.2));
+            fused.truncate(request.limit);
+
+            let mut entries: Vec<Option<LogEntry>> = vec![None; fused.len()];
+            let mut _row_charge = self.ranked_reserve(0)?;
+            if request.rows || request.passages.is_some() {
+                let mut groups = BTreeMap::<usize, Vec<(usize, usize)>>::new();
+                for (i, (c, _, _)) in fused.iter().enumerate() {
+                    groups.entry(c.src).or_default().push((c.row, i));
+                }
+                for (src, mut group) in groups {
+                    group.sort_unstable();
+                    let rows: Vec<_> = group.iter().map(|&(row, _)| row).collect();
+                    for (entry, (_, i)) in segments[src].source.read(self, &rows)?.into_iter().zip(group) {
+                        _row_charge.absorb(self.ranked_reserve(
+                            entry.line.capacity().saturating_add(entry.fields.heap_bytes()),
+                        )?);
+                        entries[i] = Some(entry);
+                    }
+                }
+            }
+            Ok(fused
+                .into_iter()
+                .zip(entries)
+                .map(|((c, id, score), entry)| {
+                    let passages = match (request.passages, &entry) {
+                        (Some((count, chars)), Some(entry)) => request
+                            .fields
+                            .iter()
+                            .zip(&stats)
+                            .map(|(field, corpus)| {
+                                let text = match field {
+                                    Bm25Field::Line => entry.line.as_str(),
+                                    Bm25Field::Field(name) => entry.fields.get(name).unwrap_or(""),
+                                };
+                                query
+                                    .passages(text, corpus, chars, count)
+                                    .into_iter()
+                                    .map(|p| (text[p.bytes].to_owned(), p.score))
+                                    .collect()
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    let labels = || segments[c.src].source.layout().labels(c.row).clone();
+                    FusedLogHit {
+                        id,
+                        t: c.t,
+                        score,
+                        row: entry.filter(|_| request.rows).map(|entry| (labels(), entry)),
+                        passages,
+                    }
+                })
+                .collect())
+        })
     }
 
     fn run_bm25<T>(
@@ -527,6 +658,20 @@ impl LogsStore {
         if query.is_empty() {
             return Ok(Vec::new());
         }
+        self.with_snapshot(tenant, |objects, streams| {
+            let segments = self.open_segments(tenant, objects, streams)?;
+            let scorers = self.scorers(&segments, &query, field)?;
+            let (candidates, _) = self.rank(&segments, &scorers, &query, filter, top_k)?;
+            finish(&segments, &candidates)
+        })
+    }
+
+    /// Runs `rank` over the tenant's live objects and unflushed rows as of one revision.
+    fn with_snapshot<T>(
+        &self,
+        tenant: &str,
+        rank: impl Fn(&[ObjMeta], Vec<StreamData>) -> Result<T, String>,
+    ) -> Result<T, StoreError> {
         for attempt in 0..2 {
             let mut revision = self.engine.revision(tenant);
             let plan = || {
@@ -574,9 +719,7 @@ impl LogsStore {
                     charge,
                 )
             };
-            let result = self.rank_snapshot(
-                tenant, &objects, streams, &query, field, filter, top_k, &finish,
-            );
+            let result = rank(&objects, streams);
             // GC can remove an old object between planning and winner materialization.
             if let Err(e) = result {
                 if attempt == 0 && revision != self.engine.revision(tenant) {
@@ -593,20 +736,21 @@ impl LogsStore {
         unreachable!()
     }
 
-    fn rank_snapshot<T>(
+    /// Every field of one query ranks the same segments, with replays excluded once.
+    fn open_segments(
         &self,
         tenant: &str,
         objects: &[ObjMeta],
         streams: Vec<StreamData>,
-        query: &Query,
-        field: Option<Bm25Field<'_>>,
-        filter: &RankedLogFilter<'_>,
-        top_k: usize,
-        finish: &impl Fn(&[Segment], &[Candidate]) -> Result<Vec<T>, String>,
-    ) -> Result<Vec<T>, String> {
+    ) -> Result<Vec<Segment>, String> {
         let mut segments = self.engine.config().fetch().each(objects, |om| {
-            self.disk_segment(om, query, field)
-                .map_err(|e| format!("{}: {e}", om.key))
+            let disk = self
+                .ranked_disk_layout(om)
+                .map_err(|e| format!("{}: {e}", om.key))?;
+            Ok::<_, String>(Segment {
+                excluded: disk.duplicates.clone(),
+                source: Source::Disk(om.clone(), disk),
+            })
         })?;
         if !streams.is_empty() {
             let mut layout = Layout::default();
@@ -625,13 +769,6 @@ impl LogsStore {
             for entry in &mut entries {
                 entry.normalize_source_fields(&mut derived);
             }
-            let mut charge = self.ranked_reserve(
-                entries
-                    .len()
-                    .saturating_mul(std::mem::size_of::<RowTerms>()),
-            )?;
-            let mut terms = Vec::with_capacity(entries.len());
-            self.fallback_terms(query, &entries, field, &mut terms, &mut charge)?;
             let collisions = local_collisions(&layout);
             let excluded = local_duplicates(
                 &layout,
@@ -640,24 +777,62 @@ impl LogsStore {
             );
             segments.push(Segment {
                 source: Source::Head(layout, entries),
-                index: None,
-                terms,
-                _terms_charge: charge,
                 excluded,
             });
         }
         self.exclude_replays(tenant, &mut segments)?;
+        Ok(segments)
+    }
 
+    fn scorers(
+        &self,
+        segments: &[Segment],
+        query: &Query,
+        field: Option<Bm25Field<'_>>,
+    ) -> Result<Vec<Scorer>, String> {
+        self.engine
+            .config()
+            .fetch()
+            .each(segments, |segment| match &segment.source {
+                Source::Disk(om, disk) => self
+                    .disk_scorer(om, disk, query, field)
+                    .map_err(|e| format!("{}: {e}", om.key)),
+                Source::Head(_, entries) => {
+                    let mut charge = self.ranked_reserve(
+                        entries
+                            .len()
+                            .saturating_mul(std::mem::size_of::<RowTerms>()),
+                    )?;
+                    let mut terms = Vec::with_capacity(entries.len());
+                    self.fallback_terms(query, entries, field, &mut terms, &mut charge)?;
+                    Ok(Scorer {
+                        index: None,
+                        terms,
+                        _terms_charge: charge,
+                    })
+                }
+            })
+    }
+
+    /// The best `top_k` rows of one field, best first, and the statistics that scored them.
+    fn rank(
+        &self,
+        segments: &[Segment],
+        scorers: &[Scorer],
+        query: &Query,
+        filter: &RankedLogFilter<'_>,
+        top_k: usize,
+    ) -> Result<(Vec<Candidate>, CorpusStats), String> {
         let mut stats = query.stats();
-        for segment in &segments {
-            if let Some(index) = segment.index()? {
+        for (segment, scorer) in segments.iter().zip(scorers) {
+            if let Some(index) = scorer.index()? {
                 if segment.excluded.is_empty() {
                     index.add_stats(query, &mut stats)?;
                 } else {
                     index.add_stats_where(query, &mut stats, |i| !segment.excluded.contains(&i))?;
                 }
             } else {
-                for (i, term) in segment.terms.iter().enumerate() {
+                for (i, term) in scorer.terms.iter().enumerate() {
                     if !segment.excluded.contains(&i) {
                         term.add_stats(&mut stats);
                     }
@@ -668,7 +843,7 @@ impl LogsStore {
         let mut scratch = self.ranked_reserve(0)?;
         let mut floor: Option<Candidate> = None;
         let mut next_cut = top_k.saturating_mul(2).max(64);
-        for (src, segment) in segments.iter().enumerate() {
+        for (src, (segment, scorer)) in segments.iter().zip(scorers).enumerate() {
             let layout = segment.source.layout();
             if let Source::Disk(om, _) = &segment.source
                 && (om.max_t < filter.time.0 || om.min_t > filter.time.1)
@@ -681,9 +856,9 @@ impl LogsStore {
                     .len()
                     .saturating_mul(std::mem::size_of::<f64>()),
             )?;
-            let scores = match segment.index()? {
+            let scores = match scorer.index()? {
                 Some(index) => index.scores(query, &stats)?,
-                None => segment.terms.iter().map(|t| t.score(&stats)).collect(),
+                None => scorer.terms.iter().map(|t| t.score(&stats)).collect(),
             };
             for (b, block) in layout.blocks.iter().enumerate() {
                 if !filter
@@ -733,7 +908,7 @@ impl LogsStore {
             Candidate::cut(&mut candidates, top_k);
         }
         candidates.sort_unstable_by(Candidate::compare);
-        finish(&segments, &candidates)
+        Ok((candidates, stats))
     }
 
     fn materialize_ranked_rows(
@@ -789,13 +964,14 @@ impl LogsStore {
         Ok(hits.into_iter().take(top_k).map(|(_, hit)| hit).collect())
     }
 
-    fn materialize_refs(
+    /// The first `top_k` candidates in their final order, each with its logical row ID.
+    fn ordered_refs(
         &self,
         tenant: &str,
         segments: &[Segment],
         candidates: &[Candidate],
         top_k: usize,
-    ) -> Result<Vec<RankedLogRef>, String> {
+    ) -> Result<Vec<(Candidate, [u8; 32])>, String> {
         let source = |c: Candidate| &segments[c.src].source;
         let labels = |c: Candidate| source(c).layout().labels(c.row);
         let compare_keys =
@@ -812,11 +988,6 @@ impl LogsStore {
 
         let mut refs = Vec::with_capacity(top_k.min(candidates.len()));
         let mut legacy = BTreeMap::<usize, Vec<(usize, usize)>>::new();
-        let make_ref = |c: Candidate, id| RankedLogRef {
-            id,
-            t: c.t,
-            score: c.score as f32,
-        };
         for group in ordered.chunk_by(|a, b| compare_keys(a, b).is_eq()) {
             let remaining = top_k - refs.len();
             if remaining == 0 {
@@ -830,7 +1001,7 @@ impl LogsStore {
                 if id.is_none() {
                     legacy.entry(c.src).or_default().push((c.row, refs.len()));
                 }
-                refs.push(make_ref(*c, id.unwrap_or_default()));
+                refs.push((*c, id.unwrap_or_default()));
                 continue;
             }
 
@@ -869,7 +1040,7 @@ impl LogsStore {
                     Source::Disk(_, disk) => disk.logical_id(c.row).copied(),
                     Source::Head(_, _) => None,
                 };
-                refs.push(make_ref(
+                refs.push((
                     c,
                     stored.unwrap_or_else(|| winner.entry.digest(tenant, labels(c))),
                 ));
@@ -881,7 +1052,7 @@ impl LogsStore {
             for chunk in group.chunks(32) {
                 let rows: Vec<_> = chunk.iter().map(|&(row, _)| row).collect();
                 for (entry, &(row, i)) in source.read(self, &rows)?.into_iter().zip(chunk) {
-                    refs[i].id = entry.digest(tenant, source.layout().labels(row));
+                    refs[i].1 = entry.digest(tenant, source.layout().labels(row));
                 }
             }
         }
@@ -1019,6 +1190,13 @@ struct Candidate {
 }
 
 impl Candidate {
+    fn reference(self, id: [u8; 32]) -> RankedLogRef {
+        RankedLogRef {
+            id,
+            t: self.t,
+            score: self.score as f32,
+        }
+    }
     fn cut(candidates: &mut Vec<Self>, k: usize) -> Self {
         let cutoff = *candidates.select_nth_unstable_by(k - 1, Self::compare).1;
         candidates.retain(|c| c.compare(&cutoff) != Ordering::Greater);
