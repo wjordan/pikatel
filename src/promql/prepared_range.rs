@@ -4,6 +4,7 @@ use crate::storage::StoreError;
 struct Contribution {
     labels: Labels,
     values: Vec<Option<f64>>,
+    in_subset: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -46,6 +47,11 @@ pub(super) fn evaluate(
         && is_sum_rate(lhs) && is_sum_rate(rhs)
     {
         let denominators = memory.scoped();
+        if let Some(extra) = numerator_subset(q, lhs, rhs) {
+            let Some([right, left]) = aggregate_parts(store, tenant, q, rhs, start, end, step, Some(&extra), [&denominators, memory])?
+                else { return Ok(None) };
+            return Ok(Some(divide_rates(left, right)));
+        }
         let Some(right) = aggregate(store, tenant, q, rhs, start, end, step, &denominators)? else { return Ok(None) };
         let Some(left) = aggregate(store, tenant, q, lhs, start, end, step, memory)? else { return Ok(None) };
         return Ok(Some(divide_rates(left, right)));
@@ -60,6 +66,21 @@ pub(super) fn evaluate(
 fn is_sum_rate(expr: &Expr) -> bool {
     matches!(expr, Expr::Agg { op: AggOp::Sum, param: None, expr, .. }
         if matches!(expr.as_ref(), Expr::Call(Func::Rate, args) if matches!(args.as_slice(), [Expr::Sel(_)])))
+}
+
+/// When both sides group alike and read the same window, and the numerator's selector only
+/// adds matchers to the denominator's, its series are a subset that one read can serve.
+fn numerator_subset(q: &Query, lhs: &Expr, rhs: &Expr) -> Option<Vec<LabelMatcher>> {
+    fn parts<'a>(q: &'a Query, e: &'a Expr) -> Option<(bool, &'a [String], &'a SelSpec)> {
+        let Expr::Agg { without, labels, expr, .. } = e else { return None };
+        let Expr::Call(_, args) = expr.as_ref() else { return None };
+        let [Expr::Sel(id)] = args.as_slice() else { return None };
+        Some((*without, labels, &q.sels[*id]))
+    }
+    let ((lw, lby, l), (rw, rby, r)) = (parts(q, lhs)?, parts(q, rhs)?);
+    if lw != rw || lby != rby || l.range != r.range || l.offset != r.offset
+        || !r.matchers.iter().all(|m| l.matchers.contains(m)) { return None; }
+    Some(l.matchers.iter().filter(|m| !r.matchers.contains(m)).cloned().collect())
 }
 
 // rate drops the metric name, so each complete label set is a unique vector-match key.
@@ -101,6 +122,15 @@ fn aggregate(
     store: &MetricsStore, tenant: &str, q: &Query, expr: &Expr, start: i64, end: i64, step: i64,
     memory: &QueryMemory,
 ) -> Result<Option<Vec<RangeSeries>>, String> {
+    Ok(aggregate_parts(store, tenant, q, expr, start, end, step, None, [memory, memory])?.map(|[all, _]| all))
+}
+
+/// `[all series, the series that also match subset]`, from one read; outputs charge their own memory.
+fn aggregate_parts(
+    store: &MetricsStore, tenant: &str, q: &Query, expr: &Expr, start: i64, end: i64, step: i64,
+    subset: Option<&[LabelMatcher]>, outputs: [&QueryMemory; 2],
+) -> Result<Option<[Vec<RangeSeries>; 2]>, String> {
+    let memory = outputs[1];
     let Expr::Agg { op, param: None, without, labels: by, expr } = expr else { return Ok(None) };
     if !matches!(op, AggOp::Sum | AggOp::Avg | AggOp::Min | AggOp::Max | AggOp::Count) { return Ok(None); }
     let Expr::Call(function, args) = expr.as_ref() else { return Ok(None) };
@@ -108,7 +138,7 @@ fn aggregate(
     let selector = &q.sels[*id];
     let Some(range) = selector.range else { return Ok(None) };
     if step <= 0 { return Err("range query step must be positive".into()); }
-    if start > end { return Ok(Some(Vec::new())); }
+    if start > end { return Ok(Some([Vec::new(), Vec::new()])); }
     let Some(first_end) = start.checked_sub(selector.offset) else { return Ok(None) };
     let Some(first_start) = first_end.checked_sub(range) else { return Ok(None) };
     let Some(last_end) = end.checked_sub(selector.offset) else { return Ok(None) };
@@ -123,6 +153,8 @@ fn aggregate(
             && if *without { name != "__name__" && !by.iter().any(|n| n == name) }
                else { by.iter().any(|n| n == name) }
     };
+    let compiled: Vec<_> = subset.unwrap_or_default().iter().map(crate::metrics::CompiledMatcher::new).collect();
+    let kept = |name: &str| grouped(name) || subset.unwrap_or_default().iter().any(|m| m.name == name);
     let reduce = |series: SeriesData| -> Result<Option<Contribution>, StoreError> {
         let has_stale = series.samples.iter().any(|sample| sample.v.to_bits() == STALE_NAN_BITS);
         let _filtered = if has_stale { Some(streamed_memory.reserve(series.samples.len().saturating_mul(std::mem::size_of::<Sample>()))
@@ -133,7 +165,9 @@ fn aggregate(
         if samples.is_empty() { return Ok(None); }
         streamed_memory.charge(256usize.saturating_add(crate::metrics::labels_memory(&series.labels).saturating_mul(2))
             .saturating_add(steps_bytes)).map_err(StoreError::ResourceExhausted)?;
-        let labels = series.labels; // already projected to the grouping labels
+        let mut labels = series.labels; // already projected to the grouping and subset labels
+        let in_subset = subset.is_some() && compiled.iter().all(|m| m.matches_labels(&labels));
+        if subset.is_some() { labels.retain(|(name, _)| grouped(name)); }
         // Counter resets are found once, not by every overlapping window walking its samples.
         let counter = matches!(function, Func::Rate | Func::Increase);
         let resets: Vec<usize> = if counter { (1..samples.len()).filter(|&i| samples[i].v < samples[i - 1].v).collect() } else { Vec::new() };
@@ -157,15 +191,15 @@ fn aggregate(
             } else { range_fn(*function, window, lo, hi) });
             if index + 1 != steps { t += step; }
         }
-        Ok(Some(Contribution { labels, values }))
+        Ok(Some(Contribution { labels, values, in_subset }))
     };
     let temporary = memory.scoped();
     let contributions = store.map_projected_accounted(
-        tenant, first_start.saturating_add(1), last_end, &selector.matchers, &grouped, &streamed_memory, reduce,
+        tenant, first_start.saturating_add(1), last_end, &selector.matchers, &kept, &streamed_memory, reduce,
     ).map_err(|e| e.to_string())?;
-    let mut groups: HashMap<Labels, Vec<Accumulator>> = HashMap::new();
-    for contribution in contributions.into_iter().flatten() {
-        let group = match groups.entry(contribution.labels) {
+    let mut groups: [HashMap<Labels, Vec<Accumulator>>; 2] = [HashMap::new(), HashMap::new()];
+    let fold = |groups: &mut HashMap<Labels, Vec<Accumulator>>, labels: Labels, values: &[Option<f64>]| -> Result<(), String> {
+        let group = match groups.entry(labels) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 temporary.charge(512usize.saturating_add(crate::metrics::labels_memory(entry.key()).saturating_mul(4))
@@ -173,29 +207,37 @@ fn aggregate(
                 entry.insert(vec![Accumulator::new(*op); steps])
             }
         };
-        // Storage returns original series order, preserving floating-point fold order.
-        for (accumulator, value) in group.iter_mut().zip(contribution.values) {
-            if let Some(value) = value { accumulator.push(*op, value); }
+        // Storage returns series in label order whatever the projection, so a subset folds
+        // in the order its own read would give.
+        for (accumulator, value) in group.iter_mut().zip(values) {
+            if let Some(value) = value { accumulator.push(*op, *value); }
+        }
+        Ok(())
+    };
+    for contribution in contributions.into_iter().flatten() {
+        if contribution.in_subset { fold(&mut groups[1], contribution.labels.clone(), &contribution.values)?; }
+        fold(&mut groups[0], contribution.labels, &contribution.values)?;
+    }
+    let mut parts = [Vec::new(), Vec::new()];
+    for ((groups, memory), output) in groups.into_iter().zip(outputs).zip(&mut parts) {
+        let mut sorted_groups: Vec<(String, Labels, Vec<Accumulator>)> = groups.into_iter()
+            .map(|(labels, accs)| (labels_key(&labels), labels, accs)).collect();
+        sorted_groups.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (_, labels, accumulators) in sorted_groups {
+            let mut points = Vec::new();
+            let mut t = start;
+            for (index, accumulator) in accumulators.into_iter().enumerate() {
+                if let Some(value) = accumulator.finish(*op) { points.push((t, value)); }
+                if index + 1 != steps { t += step; }
+            }
+            if !points.is_empty() {
+                memory.charge(512usize.saturating_add(crate::metrics::labels_memory(&labels).saturating_mul(4))
+                    .saturating_add(points.len().saturating_mul(64)))?;
+                output.push((labels, points));
+            }
         }
     }
-    let mut sorted_groups: Vec<(String, Labels, Vec<Accumulator>)> = groups.into_iter()
-        .map(|(labels, accs)| (labels_key(&labels), labels, accs)).collect();
-    sorted_groups.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let mut output = Vec::with_capacity(sorted_groups.len());
-    for (_, labels, accumulators) in sorted_groups {
-        let mut points = Vec::new();
-        let mut t = start;
-        for (index, accumulator) in accumulators.into_iter().enumerate() {
-            if let Some(value) = accumulator.finish(*op) { points.push((t, value)); }
-            if index + 1 != steps { t += step; }
-        }
-        if !points.is_empty() {
-            memory.charge(512usize.saturating_add(crate::metrics::labels_memory(&labels).saturating_mul(4))
-                .saturating_add(points.len().saturating_mul(64)))?;
-            output.push((labels, points));
-        }
-    }
-    Ok(Some(output))
+    Ok(Some(parts))
 }
 
 #[cfg(test)]
@@ -260,6 +302,35 @@ mod tests {
             assert!(result[0].1.iter().any(|(_, v)| v.is_infinite()));
             assert!(result[0].1.iter().any(|(_, v)| v.is_nan()));
             check(&store, "sum(rate(failed[20s] offset 10s)) / sum(rate(total[35s]))", 90_000, 10_000);
+        }
+    }
+
+    #[test]
+    fn subset_ratios_from_one_read_match_generic() {
+        let store = MetricsStore::new(MemBucket::new(), EngineConfig::default(), 1 << 20);
+        let rows: Vec<_> = (0..12).map(|i: i64| {
+            let mut labels = vec![("__name__".into(), "req".into()), ("job".into(), ["a", "b"][i as usize % 2].into())];
+            if i % 5 != 4 { labels.push(("code".into(), ["200", "500", "503", "404"][i as usize % 4].into())); }
+            labels.push(("zone".into(), (i / 3).to_string()));
+            SeriesData { labels, samples: (0..10).map(|j| Sample { t: j * 10_000, v: ((j * (i + 1)) % 23) as f64 * 0.1 }).collect() }
+        }).collect();
+        store.append("t", &rows);
+        for stage in 0..3 {
+            if stage == 1 { store.flush("t").unwrap(); }
+            if stage == 2 { store.append("t", &rows.iter().map(|r| SeriesData { labels: r.labels.clone(),
+                samples: r.samples.iter().map(|s| Sample { t: s.t + 100_000, v: s.v }).collect() }).collect::<Vec<_>>()); }
+            for source in [
+                "sum by (job) (rate(req{code=~\"5..\"}[25s])) / sum by (job) (rate(req[25s]))",
+                "sum(rate(req{code!=\"200\",zone=~\"[12]\"}[25s] offset 5s)) / sum(rate(req{zone=~\"[12]\"}[25s] offset 5s))",
+                "sum by (code) (rate(req{code=~\"5..\"}[25s])) / sum by (code) (rate(req[25s]))",
+                "sum without (zone) (rate(req{code=\"\"}[25s])) / sum without (zone) (rate(req[25s]))",
+                "sum(rate({__name__=\"req\",job=\"a\"}[25s])) / sum(rate({job=\"a\"}[25s]))",
+            ] {
+                let query = parse(source).unwrap();
+                let Expr::Bin { lhs, rhs, .. } = &query.expr else { panic!() };
+                assert!(numerator_subset(&query, lhs, rhs).is_some());
+                check(&store, source, 190_000, 10_000);
+            }
         }
     }
 
