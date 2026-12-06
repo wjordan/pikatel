@@ -240,7 +240,9 @@ class Pikatel(Engine):
         )
         # Loki interprets short integer timestamps as seconds. A decimal bound
         # preserves nanoseconds even for events close to the Unix epoch.
-        bounds = [f"{ns // 10**9}.{ns % 10**9:09d}" for ns in time_range]
+        # Loki's end is exclusive; the range holds a row at its last instant.
+        first, last = time_range
+        bounds = [f"{ns // 10**9}.{ns % 10**9:09d}" for ns in (first, min(last + 1, 2**63 - 1))]
         params = urlencode(
             {
                 "query": selector,
