@@ -1418,7 +1418,7 @@ mod tests {
         assert!(data("GET", "/api/v1/rules", "", "").as_obj().unwrap()["groups"].as_arr().unwrap().is_empty());
         assert!(data("POST", "/api/v1/query_exemplars", "", "query=up").as_arr().unwrap().is_empty());
         assert_eq!(call(&db, "POST", "/api/v1/query", "", "query=1%2B1&time=4").0, 200, "Grafana health probe");
-        let (st, v) = call(&db, "POST", "/api/v1/query_range", "", "query=quantile_over_time%280.9%2Cup%5B1m%5D%29&start=0&end=10&step=1");
+        let (st, v) = call(&db, "POST", "/api/v1/query_range", "", "query=count_values%28%22v%22%2Cup%29&start=0&end=10&step=1");
         assert_eq!((st, get(&v, &["status"]).as_str()), (400, Some("error")), "unsupported PromQL must not look like no data");
         assert_eq!(call(&db, "GET", "/api/metrics/query_range", "q=%7B%7D", "").0, 404);
         // Native Prometheus routes still fall through.

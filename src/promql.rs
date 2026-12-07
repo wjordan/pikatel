@@ -14,6 +14,9 @@ use crate::server::{Body, BodySink};
 
 mod prepared_threshold;
 mod prepared_range;
+mod stats;
+
+use stats::RangeOp;
 
 const LOOKBACK_MS: i64 = 5 * 60_000;
 const MAX_POINTS: i64 = 11_000;
@@ -187,11 +190,18 @@ enum BinOp {
     Lt,
     Ge,
     Le,
+    And,
+    Or,
+    Unless,
 }
 
 impl BinOp {
     fn is_cmp(self) -> bool {
         matches!(self, BinOp::Eq | BinOp::Ne | BinOp::Gt | BinOp::Lt | BinOp::Ge | BinOp::Le)
+    }
+
+    fn is_set(self) -> bool {
+        matches!(self, BinOp::And | BinOp::Or | BinOp::Unless)
     }
 
     /// Arithmetic result, or for comparisons the lhs value and whether the comparison holds.
@@ -210,8 +220,23 @@ impl BinOp {
             BinOp::Lt => cmp(a < b),
             BinOp::Ge => cmp(a >= b),
             BinOp::Le => cmp(a <= b),
+            BinOp::And | BinOp::Or | BinOp::Unless => unreachable!("set op handled separately"),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GroupCard {
+    OneToOne,
+    ManyToOne(Vec<String>),
+    OneToMany(Vec<String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VectorMatching {
+    on: bool,
+    labels: Vec<String>,
+    card: GroupCard,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,6 +249,22 @@ enum AggOp {
     Group,
     Topk,
     Bottomk,
+    Stddev,
+    Stdvar,
+    Quantile,
+    Median,
+    Zscore,
+    OutliersMad,
+    OutliersIqr,
+}
+
+impl AggOp {
+    fn has_param(self) -> bool {
+        matches!(
+            self,
+            AggOp::Topk | AggOp::Bottomk | AggOp::Quantile | AggOp::OutliersMad | AggOp::OutliersIqr
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,6 +283,16 @@ enum Func {
     LastOT,
     StddevOT,
     StdvarOT,
+    QuantileOT,
+    MadOT,
+    MedianOT,
+    ZscoreOT,
+    PredictLinear,
+    Changes,
+    Resets,
+    DoubleExpSmooth,
+    ShareGtOT,
+    ShareLeOT,
     HistogramQuantile,
     Abs,
     Ceil,
@@ -280,6 +331,17 @@ const FUNCS: &[(&str, Func, &[Ty], usize)] = &[
     ("last_over_time", Func::LastOT, &[M], 1),
     ("stddev_over_time", Func::StddevOT, &[M], 1),
     ("stdvar_over_time", Func::StdvarOT, &[M], 1),
+    ("quantile_over_time", Func::QuantileOT, &[S, M], 2),
+    ("mad_over_time", Func::MadOT, &[M], 1),
+    ("median_over_time", Func::MedianOT, &[M], 1),
+    ("zscore_over_time", Func::ZscoreOT, &[M], 1),
+    ("predict_linear", Func::PredictLinear, &[M, S], 2),
+    ("changes", Func::Changes, &[M], 1),
+    ("resets", Func::Resets, &[M], 1),
+    ("holt_winters", Func::DoubleExpSmooth, &[M, S, S], 3),
+    ("double_exponential_smoothing", Func::DoubleExpSmooth, &[M, S, S], 3),
+    ("share_gt_over_time", Func::ShareGtOT, &[M, S], 2),
+    ("share_le_over_time", Func::ShareLeOT, &[M, S], 2),
     ("histogram_quantile", Func::HistogramQuantile, &[S, V], 2),
     ("abs", Func::Abs, &[V], 1),
     ("ceil", Func::Ceil, &[V], 1),
@@ -307,11 +369,16 @@ enum Expr {
     Num(f64),
     Str(String),
     Sel(usize),
+    Subquery { id: usize, expr: Box<Expr>, range: i64, step: Option<i64> },
+    Offset { expr: Box<Expr>, offset: i64 },
     Neg(Box<Expr>),
     Call(Func, Vec<Expr>),
+    RangeTransform { id: usize, op: RangeOp, param: Option<Box<Expr>>, expr: Box<Expr> },
+    QuantilesAgg { label: String, phis: Vec<Expr>, without: bool, labels: Vec<String>, expr: Box<Expr> },
+    QuantilesOT { label: String, phis: Vec<Expr>, expr: Box<Expr> },
     LabelReplace { expr: Box<Expr>, dst: String, repl: String, src: String, re: Regex },
     Agg { op: AggOp, param: Option<Box<Expr>>, without: bool, labels: Vec<String>, expr: Box<Expr> },
-    Bin { op: BinOp, ret_bool: bool, lhs: Box<Expr>, rhs: Box<Expr> },
+    Bin { op: BinOp, ret_bool: bool, matching: Option<VectorMatching>, lhs: Box<Expr>, rhs: Box<Expr> },
 }
 
 impl Expr {
@@ -319,9 +386,16 @@ impl Expr {
     // grouping map or sort scratch. Label replacement can expand each input string.
     fn workspace_units(&self) -> usize {
         let children = match self {
-            Self::Neg(e) => e.workspace_units(),
+            Self::Neg(e) | Self::Offset { expr: e, .. } => e.workspace_units(),
+            Self::Subquery { expr, .. } => expr.workspace_units().saturating_add(1),
             Self::Bin { lhs, rhs, .. } => lhs.workspace_units().saturating_add(rhs.workspace_units()),
-            Self::Agg { expr, param, .. } => expr.workspace_units().saturating_add(param.as_deref().map_or(0, Self::workspace_units)),
+            Self::Agg { expr, param, .. } | Self::RangeTransform { expr, param, .. } => {
+                expr.workspace_units().saturating_add(param.as_deref().map_or(0, Self::workspace_units))
+            }
+            Self::QuantilesAgg { phis, expr, .. } | Self::QuantilesOT { phis, expr, .. } => {
+                let ps = phis.iter().fold(0usize, |n, e| n.saturating_add(e.workspace_units()));
+                expr.workspace_units().saturating_mul(phis.len().max(1)).saturating_add(ps)
+            }
             Self::Call(_, args) => args.iter().fold(0usize, |n, e| n.saturating_add(e.workspace_units())),
             Self::LabelReplace { expr, dst, repl, .. } => expr.workspace_units()
                 .saturating_mul(repl.len().saturating_add(dst.len()).saturating_add(2)),
@@ -338,29 +412,137 @@ struct SelSpec {
     offset: i64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SelBound {
+    lo: i64,
+    hi: i64,
+    latest: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GridSpec {
+    start: i64,
+    end: i64,
+    step: i64,
+}
+
+struct QueryPlan {
+    sels: Vec<SelBound>,
+    subqueries: Vec<GridSpec>,
+    range_transforms: Vec<GridSpec>,
+}
+
+/// First and last timestamps aligned to `step` strictly inside `(lo, hi]` (in ms).
+fn aligned_subquery_span(lo: i128, hi: i128, step: i64) -> (i128, i128) {
+    let s = step.max(1) as i128;
+    let first = lo + (s - lo.rem_euclid(s));
+    let last = hi - hi.rem_euclid(s);
+    (first, last)
+}
+
 /// A parsed query: the expression plus every selector it reads, indexed by `Expr::Sel`.
 #[derive(Debug)]
 pub struct Query {
     expr: Expr,
     sels: Vec<SelSpec>,
+    subqueries: usize,
+    range_transforms: usize,
     ty: Ty,
 }
 
 impl Query {
     fn supports_range(&self) -> bool { matches!(self.ty, Ty::Scalar | Ty::Vector) }
 
+    fn plan(&self, start: i64, end: i64, step: i64) -> QueryPlan {
+        let mut plan = QueryPlan {
+            sels: vec![SelBound { lo: i64::MIN, hi: i64::MAX, latest: false }; self.sels.len()],
+            subqueries: vec![GridSpec { start, end, step: step.max(1) }; self.subqueries],
+            range_transforms: vec![GridSpec { start, end, step: step.max(1) }; self.range_transforms],
+        };
+        self.plan_expr(&self.expr, start, end, step.max(1), false, &mut plan);
+        plan
+    }
+
+    fn plan_expr(&self, e: &Expr, start: i64, end: i64, step: i64, in_subquery: bool, plan: &mut QueryPlan) {
+        match e {
+            Expr::Num(_) | Expr::Str(_) => {}
+            Expr::Sel(id) => {
+                let s = &self.sels[*id];
+                let back = s.range.unwrap_or(LOOKBACK_MS);
+                let lo = start.saturating_sub(s.offset).saturating_sub(back).saturating_add(1);
+                let hi = end.saturating_sub(s.offset);
+                let latest = !in_subquery && s.range.is_none() && start == end;
+                plan.sels[*id] = SelBound { lo, hi, latest };
+            }
+            Expr::Offset { expr, offset } => {
+                self.plan_expr(expr, start.saturating_sub(*offset), end.saturating_sub(*offset), step, in_subquery, plan);
+            }
+            Expr::Subquery { id, expr, range, step: sub_step } => {
+                let eff_step = sub_step.unwrap_or(step).max(1);
+                plan.subqueries[*id] = GridSpec { start, end, step: eff_step };
+                let (first, last) = aligned_subquery_span(start as i128 - *range as i128, end as i128, eff_step);
+                let (inner_lo, inner_hi) = if first <= last {
+                    (first.clamp(i64::MIN as i128, i64::MAX as i128) as i64,
+                     last.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
+                } else {
+                    (start.saturating_sub(*range), end)
+                };
+                self.plan_expr(expr, inner_lo, inner_hi, eff_step, true, plan);
+            }
+            Expr::RangeTransform { id, param, expr, .. } => {
+                plan.range_transforms[*id] = GridSpec { start, end, step };
+                if let Some(p) = param {
+                    self.plan_expr(p, start, end, step, in_subquery, plan);
+                }
+                self.plan_expr(expr, start, end, step, in_subquery, plan);
+            }
+            Expr::Neg(x) | Expr::LabelReplace { expr: x, .. } => {
+                self.plan_expr(x, start, end, step, in_subquery, plan);
+            }
+            Expr::Agg { param, expr, .. } => {
+                if let Some(p) = param {
+                    self.plan_expr(p, start, end, step, in_subquery, plan);
+                }
+                self.plan_expr(expr, start, end, step, in_subquery, plan);
+            }
+            Expr::QuantilesAgg { phis, expr, .. } | Expr::QuantilesOT { phis, expr, .. } => {
+                for p in phis {
+                    self.plan_expr(p, start, end, step, in_subquery, plan);
+                }
+                self.plan_expr(expr, start, end, step, in_subquery, plan);
+            }
+            Expr::Call(_, args) => {
+                for a in args {
+                    self.plan_expr(a, start, end, step, in_subquery, plan);
+                }
+            }
+            Expr::Bin { lhs, rhs, .. } => {
+                self.plan_expr(lhs, start, end, step, in_subquery, plan);
+                self.plan_expr(rhs, start, end, step, in_subquery, plan);
+            }
+        }
+    }
+
     pub(crate) fn head_selections(&self, times: Option<(i64, i64)>) -> Vec<crate::fleet::HeadSelection> {
-        self.sels.iter().map(|s| {
-            let (min_t, max_t) = times.map_or((i64::MIN, i64::MAX), |(start, end)|
-                (start.saturating_sub(s.offset).saturating_sub(s.range.unwrap_or(LOOKBACK_MS)).saturating_add(1), end.saturating_sub(s.offset)));
-            crate::fleet::HeadSelection { min_t, max_t, latest: s.range.is_none() && times.is_some_and(|(start,end)| start == end), matchers: s.matchers.iter()
-                .filter(|m| matches!(m.op, MatchOp::Eq | MatchOp::NotEq)).cloned().collect() }
+        let bounds = times.map(|(start, end)| self.plan(start, end, DEFAULT_STEP_MS).sels);
+        self.sels.iter().enumerate().map(|(id, s)| {
+            let (min_t, max_t, latest) = match &bounds {
+                None => (i64::MIN, i64::MAX, false),
+                Some(bs) => (bs[id].lo, bs[id].hi, bs[id].latest),
+            };
+            crate::fleet::HeadSelection {
+                min_t,
+                max_t,
+                latest,
+                matchers: s.matchers.iter()
+                    .filter(|m| matches!(m.op, MatchOp::Eq | MatchOp::NotEq)).cloned().collect(),
+            }
         }).collect()
     }
 }
 
 pub fn parse(src: &str) -> Result<Query, String> {
-    let mut p = Parser { t: lex(src)?, i: 0, sels: Vec::new() };
+    let mut p = Parser { t: lex(src)?, i: 0, sels: Vec::new(), subqueries: 0, range_transforms: 0 };
     if p.peek() == &Tok::Eof {
         return Err("empty query".into());
     }
@@ -369,13 +551,15 @@ pub fn parse(src: &str) -> Result<Query, String> {
         return Err(format!("unexpected {} after expression", desc(p.peek())));
     }
     let ty = p.ty(&expr);
-    Ok(Query { expr, sels: p.sels, ty })
+    Ok(Query { expr, sels: p.sels, subqueries: p.subqueries, range_transforms: p.range_transforms, ty })
 }
 
 struct Parser {
     t: Vec<Tok>,
     i: usize,
     sels: Vec<SelSpec>,
+    subqueries: usize,
+    range_transforms: usize,
 }
 
 impl Parser {
@@ -414,9 +598,15 @@ impl Parser {
             Expr::Num(_) => Ty::Scalar,
             Expr::Str(_) => Ty::Str,
             Expr::Sel(id) => if self.sels[*id].range.is_some() { Ty::Matrix } else { Ty::Vector },
-            Expr::Neg(x) => self.ty(x),
+            Expr::Subquery { .. } => Ty::Matrix,
+            Expr::Offset { expr, .. } | Expr::Neg(expr) => self.ty(expr),
             Expr::Call(Func::Time | Func::Scalar, _) => Ty::Scalar,
-            Expr::Call(..) | Expr::LabelReplace { .. } | Expr::Agg { .. } => Ty::Vector,
+            Expr::Call(..)
+            | Expr::RangeTransform { .. }
+            | Expr::QuantilesAgg { .. }
+            | Expr::QuantilesOT { .. }
+            | Expr::LabelReplace { .. }
+            | Expr::Agg { .. } => Ty::Vector,
             Expr::Bin { lhs, rhs, .. } => {
                 if self.ty(lhs) == Ty::Vector || self.ty(rhs) == Ty::Vector { Ty::Vector } else { Ty::Scalar }
             }
@@ -430,31 +620,108 @@ impl Parser {
         }
     }
 
-    fn bin(&self, op: BinOp, ret_bool: bool, lhs: Expr, rhs: Expr) -> Result<Expr, String> {
+    fn bin(&self, op: BinOp, ret_bool: bool, matching: Option<VectorMatching>, lhs: Expr, rhs: Expr) -> Result<Expr, String> {
         self.operand(&lhs, "binary")?;
         self.operand(&rhs, "binary")?;
+        if op.is_set() && (self.ty(&lhs) != Ty::Vector || self.ty(&rhs) != Ty::Vector) {
+            return Err("set binary operators (`and`, `or`, `unless`) require instant vector operands".into());
+        }
+        if matching.is_some() && (self.ty(&lhs) != Ty::Vector || self.ty(&rhs) != Ty::Vector) {
+            return Err("vector matching modifiers are only allowed between instant vectors".into());
+        }
         if op.is_cmp() && !ret_bool && self.ty(&lhs) == Ty::Scalar && self.ty(&rhs) == Ty::Scalar {
             return Err("comparisons between scalars must use the bool modifier".into());
         }
-        Ok(Expr::Bin { op, ret_bool, lhs: Box::new(lhs), rhs: Box::new(rhs) })
+        Ok(Expr::Bin { op, ret_bool, matching, lhs: Box::new(lhs), rhs: Box::new(rhs) })
     }
 
     fn binop(&self) -> Option<(BinOp, u8)> {
-        let Tok::P(p) = self.peek() else { return None };
-        Some(match *p {
-            "==" => (BinOp::Eq, 1),
-            "!=" => (BinOp::Ne, 1),
-            ">" => (BinOp::Gt, 1),
-            "<" => (BinOp::Lt, 1),
-            ">=" => (BinOp::Ge, 1),
-            "<=" => (BinOp::Le, 1),
-            "+" => (BinOp::Add, 2),
-            "-" => (BinOp::Sub, 2),
-            "*" => (BinOp::Mul, 3),
-            "/" => (BinOp::Div, 3),
-            "%" => (BinOp::Mod, 3),
-            _ => return None,
-        })
+        match self.peek() {
+            Tok::Ident(w) => match w.as_str() {
+                "or" => Some((BinOp::Or, 1)),
+                "and" => Some((BinOp::And, 2)),
+                "unless" => Some((BinOp::Unless, 2)),
+                _ => None,
+            },
+            Tok::P(p) => Some(match *p {
+                "==" => (BinOp::Eq, 3),
+                "!=" => (BinOp::Ne, 3),
+                ">" => (BinOp::Gt, 3),
+                "<" => (BinOp::Lt, 3),
+                ">=" => (BinOp::Ge, 3),
+                "<=" => (BinOp::Le, 3),
+                "+" => (BinOp::Add, 4),
+                "-" => (BinOp::Sub, 4),
+                "*" => (BinOp::Mul, 5),
+                "/" => (BinOp::Div, 5),
+                "%" => (BinOp::Mod, 5),
+                _ => return None,
+            }),
+            _ => None,
+        }
+    }
+
+    fn label_list(&mut self) -> Result<Vec<String>, String> {
+        self.expect("(")?;
+        let mut labels = Vec::new();
+        while !self.eat(")") {
+            let Tok::Ident(l) = self.next() else { return Err("expected a label name in label list".into()) };
+            labels.push(l);
+            if !self.eat(",") {
+                self.expect(")")?;
+                break;
+            }
+        }
+        Ok(labels)
+    }
+
+    fn vector_matching(&mut self, is_set: bool) -> Result<Option<VectorMatching>, String> {
+        let on = if self.eat_ident("on") {
+            Some(true)
+        } else if self.eat_ident("ignoring") {
+            Some(false)
+        } else {
+            None
+        };
+        let Some(on) = on else {
+            if let Tok::Ident(w) = self.peek() {
+                if matches!(w.as_str(), "group_left" | "group_right") {
+                    return Err(format!("`{w}` requires `on(...)` or `ignoring(...)`"));
+                }
+            }
+            return Ok(None);
+        };
+        let labels = self.label_list()?;
+        let card = if self.eat_ident("group_left") {
+            if is_set {
+                return Err("`group_left` is not allowed on set operators (`and`, `or`, `unless`)".into());
+            }
+            let include = if matches!(self.peek(), Tok::P("(")) { self.label_list()? } else { Vec::new() };
+            if on {
+                for l in &include {
+                    if labels.contains(l) {
+                        return Err(format!("label `{l}` must not appear in both `on` and `group_left`"));
+                    }
+                }
+            }
+            GroupCard::ManyToOne(include)
+        } else if self.eat_ident("group_right") {
+            if is_set {
+                return Err("`group_right` is not allowed on set operators (`and`, `or`, `unless`)".into());
+            }
+            let include = if matches!(self.peek(), Tok::P("(")) { self.label_list()? } else { Vec::new() };
+            if on {
+                for l in &include {
+                    if labels.contains(l) {
+                        return Err(format!("label `{l}` must not appear in both `on` and `group_right`"));
+                    }
+                }
+            }
+            GroupCard::OneToMany(include)
+        } else {
+            GroupCard::OneToOne
+        };
+        Ok(Some(VectorMatching { on, labels, card }))
     }
 
     /// Precedence climbing over the left-associative operators; `^` and unary signs live in `unary`.
@@ -462,8 +729,8 @@ impl Parser {
         let mut lhs = self.unary()?;
         loop {
             if let Tok::Ident(w) = self.peek() {
-                if matches!(w.as_str(), "and" | "or" | "unless" | "atan2") {
-                    return Err(format!("binary operator `{w}` is not supported"));
+                if w == "atan2" {
+                    return Err("binary operator `atan2` is not supported".into());
                 }
             }
             let Some((op, prec)) = self.binop() else { break };
@@ -472,13 +739,9 @@ impl Parser {
             }
             self.i += 1;
             let ret_bool = op.is_cmp() && self.eat_ident("bool");
-            if let Tok::Ident(w) = self.peek() {
-                if matches!(w.as_str(), "on" | "ignoring" | "group_left" | "group_right") {
-                    return Err(format!("vector matching modifier `{w}` is not supported"));
-                }
-            }
+            let matching = self.vector_matching(op.is_set())?;
             let rhs = self.expr(prec + 1)?;
-            lhs = self.bin(op, ret_bool, lhs, rhs)?;
+            lhs = self.bin(op, ret_bool, matching, lhs, rhs)?;
         }
         Ok(lhs)
     }
@@ -497,39 +760,70 @@ impl Parser {
         }
         let base = self.postfix()?;
         if self.eat("^") {
+            let matching = self.vector_matching(false)?;
             let rhs = self.unary()?;
-            return self.bin(BinOp::Pow, false, base, rhs);
+            return self.bin(BinOp::Pow, false, matching, base, rhs);
         }
         Ok(base)
     }
 
     fn postfix(&mut self) -> Result<Expr, String> {
-        let e = self.primary()?;
-        if self.eat("[") {
-            let Expr::Sel(id) = e else {
-                return Err("subqueries and ranges over non-selector expressions are not supported".into());
-            };
-            if self.sels[id].range.is_some() {
-                return Err("subqueries are not supported".into());
+        let mut e = self.primary()?;
+        loop {
+            if self.eat("[") {
+                let Tok::Dur(d) = self.next() else { return Err("expected a duration inside `[...]`".into()) };
+                if d <= 0 {
+                    return Err("range must be positive".into());
+                }
+                if self.eat(":") {
+                    let step = if self.eat("]") {
+                        None
+                    } else {
+                        let Tok::Dur(s) = self.next() else {
+                            return Err("expected a duration or `]` after `:` in subquery".into());
+                        };
+                        self.expect("]")?;
+                        if s <= 0 {
+                            return Err("subquery step must be positive".into());
+                        }
+                        if d as i128 / s as i128 > MAX_POINTS as i128 {
+                            return Err("exceeded maximum resolution of 11,000 points per subquery".into());
+                        }
+                        Some(s)
+                    };
+                    if !matches!(self.ty(&e), Ty::Vector | Ty::Scalar) {
+                        return Err(format!("subquery expects scalar or instant vector, got {}", ty_name(self.ty(&e))));
+                    }
+                    let id = self.subqueries;
+                    self.subqueries += 1;
+                    e = Expr::Subquery { id, expr: Box::new(e), range: d, step };
+                    continue;
+                }
+                self.expect("]")?;
+                let Expr::Sel(id) = e else {
+                    return Err("range selector without `:` is only valid on series selectors; use `[range:step]` for subqueries".into());
+                };
+                if self.sels[id].range.is_some() {
+                    return Err("range selector already applied; use `[range:step]` for subqueries".into());
+                }
+                self.sels[id].range = Some(d);
+                continue;
             }
-            let Tok::Dur(d) = self.next() else { return Err("expected a duration inside `[...]`".into()) };
-            if self.eat(":") {
-                return Err("subqueries are not supported".into());
+            if self.eat_ident("offset") {
+                let neg = self.eat("-");
+                let Tok::Dur(d) = self.next() else { return Err("expected a duration after `offset`".into()) };
+                let off = if neg { -d } else { d };
+                if let Expr::Sel(id) = e {
+                    self.sels[id].offset = self.sels[id].offset.saturating_add(off);
+                } else {
+                    e = Expr::Offset { expr: Box::new(e), offset: off };
+                }
+                continue;
             }
-            self.expect("]")?;
-            if d <= 0 {
-                return Err("range must be positive".into());
+            if self.eat("@") {
+                return Err("the `@` modifier is not supported".into());
             }
-            self.sels[id].range = Some(d);
-        }
-        if self.eat_ident("offset") {
-            let Expr::Sel(id) = e else { return Err("offset is only supported on series selectors".into()) };
-            let neg = self.eat("-");
-            let Tok::Dur(d) = self.next() else { return Err("expected a duration after `offset`".into()) };
-            self.sels[id].offset = if neg { -d } else { d };
-        }
-        if self.eat("@") {
-            return Err("the `@` modifier is not supported".into());
+            break;
         }
         Ok(e)
     }
@@ -554,6 +848,9 @@ impl Parser {
                 let starts_agg = matches!(self.peek(), Tok::P("("))
                     || matches!(self.peek(), Tok::Ident(x) if x == "by" || x == "without");
                 if starts_agg {
+                    if w == "quantiles" {
+                        return self.quantiles_agg();
+                    }
                     let op = match w.as_str() {
                         "sum" => Some(AggOp::Sum),
                         "avg" => Some(AggOp::Avg),
@@ -563,7 +860,14 @@ impl Parser {
                         "group" => Some(AggOp::Group),
                         "topk" => Some(AggOp::Topk),
                         "bottomk" => Some(AggOp::Bottomk),
-                        "stddev" | "stdvar" | "quantile" | "count_values" | "limitk" | "limit_ratio" => {
+                        "stddev" => Some(AggOp::Stddev),
+                        "stdvar" => Some(AggOp::Stdvar),
+                        "quantile" => Some(AggOp::Quantile),
+                        "median" => Some(AggOp::Median),
+                        "zscore" => Some(AggOp::Zscore),
+                        "outliers_mad" => Some(AggOp::OutliersMad),
+                        "outliers_iqr" => Some(AggOp::OutliersIqr),
+                        "count_values" | "limitk" | "limit_ratio" => {
                             return Err(format!("unsupported aggregation `{w}`"));
                         }
                         _ => None,
@@ -632,26 +936,16 @@ impl Parser {
         } else {
             return Ok(None);
         };
-        self.expect("(")?;
-        let mut labels = Vec::new();
-        while !self.eat(")") {
-            let Tok::Ident(l) = self.next() else { return Err("expected a label name in grouping".into()) };
-            labels.push(l);
-            if !self.eat(",") {
-                self.expect(")")?;
-                break;
-            }
-        }
-        Ok(Some((without, labels)))
+        Ok(Some((without, self.label_list()?)))
     }
 
     fn aggregation(&mut self, op: AggOp) -> Result<Expr, String> {
         let mut grouping = self.grouping()?;
         self.expect("(")?;
-        let param = if matches!(op, AggOp::Topk | AggOp::Bottomk) {
+        let param = if op.has_param() {
             let p = self.expr(0)?;
             if self.ty(&p) != Ty::Scalar {
-                return Err("topk/bottomk parameter must be a scalar".into());
+                return Err(format!("{op:?} parameter must be a scalar"));
             }
             self.expect(",")?;
             Some(Box::new(p))
@@ -668,6 +962,42 @@ impl Parser {
         }
         let (without, labels) = grouping.unwrap_or((false, Vec::new()));
         Ok(Expr::Agg { op, param, without, labels, expr: Box::new(expr) })
+    }
+
+    fn quantiles_agg(&mut self) -> Result<Expr, String> {
+        let mut grouping = self.grouping()?;
+        self.expect("(")?;
+        let mut args = Vec::new();
+        while !self.eat(")") {
+            args.push(self.expr(0)?);
+            if !self.eat(",") {
+                self.expect(")")?;
+                break;
+            }
+        }
+        if args.len() < 3 {
+            return Err("`quantiles` expects (\"label\", phi1, ..., instant vector)".into());
+        }
+        let Expr::Str(label) = args.remove(0) else {
+            return Err("`quantiles` first argument must be a label name string".into());
+        };
+        if !valid_label_name(&label) {
+            return Err(format!("invalid destination label name {label:?}"));
+        }
+        let expr = args.pop().unwrap();
+        if self.ty(&expr) != Ty::Vector {
+            return Err(format!("`quantiles` last argument must be instant vector, got {}", ty_name(self.ty(&expr))));
+        }
+        for (k, p) in args.iter().enumerate() {
+            if self.ty(p) != Ty::Scalar {
+                return Err(format!("`quantiles` quantile argument {} must be scalar, got {}", k + 2, ty_name(self.ty(p))));
+            }
+        }
+        if grouping.is_none() {
+            grouping = self.grouping()?;
+        }
+        let (without, labels) = grouping.unwrap_or((false, Vec::new()));
+        Ok(Expr::QuantilesAgg { label, phis: args, without, labels, expr: Box::new(expr) })
     }
 
     fn call(&mut self, name: &str) -> Result<Expr, String> {
@@ -690,12 +1020,78 @@ impl Parser {
                 _ => unreachable!(),
             });
             let (dst, repl, src, re) = (strs.next().unwrap(), strs.next().unwrap(), strs.next().unwrap(), strs.next().unwrap());
-            if dst.is_empty() || !dst.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            if !valid_label_name(&dst) {
                 return Err(format!("invalid destination label name {dst:?}"));
             }
             let re = Regex::new(&re)?;
             let expr = Box::new(args.swap_remove(0));
             return Ok(Expr::LabelReplace { expr, dst, repl, src, re });
+        }
+        if name == "quantiles_over_time" {
+            if args.len() < 3 {
+                return Err("`quantiles_over_time` expects (\"label\", phi1, ..., range vector)".into());
+            }
+            let Expr::Str(label) = args.remove(0) else {
+                return Err("`quantiles_over_time` first argument must be a label name string".into());
+            };
+            if !valid_label_name(&label) {
+                return Err(format!("invalid destination label name {label:?}"));
+            }
+            let expr = args.pop().unwrap();
+            if self.ty(&expr) != Ty::Matrix {
+                return Err(format!("`quantiles_over_time` last argument must be range vector, got {}", ty_name(self.ty(&expr))));
+            }
+            for (k, p) in args.iter().enumerate() {
+                if self.ty(p) != Ty::Scalar {
+                    return Err(format!("`quantiles_over_time` quantile argument {} must be scalar, got {}", k + 2, ty_name(self.ty(p))));
+                }
+            }
+            return Ok(Expr::QuantilesOT { label, phis: args, expr: Box::new(expr) });
+        }
+        if let Some((op, param_first)) = range_transform_op(name) {
+            let (param, expr) = match (op, param_first) {
+                (RangeOp::SmoothExponential, false) => {
+                    if args.len() != 2 {
+                        return Err(format!("`{name}` expects 2 arguments, got {}", args.len()));
+                    }
+                    let sf = args.pop().unwrap();
+                    let expr = args.pop().unwrap();
+                    if self.ty(&expr) != Ty::Vector {
+                        return Err(format!("`{name}` argument 1 must be instant vector, got {}", ty_name(self.ty(&expr))));
+                    }
+                    if self.ty(&sf) != Ty::Scalar {
+                        return Err(format!("`{name}` argument 2 must be scalar, got {}", ty_name(self.ty(&sf))));
+                    }
+                    (Some(Box::new(sf)), expr)
+                }
+                (RangeOp::RangeQuantile, true) => {
+                    if args.len() != 2 {
+                        return Err(format!("`{name}` expects 2 arguments, got {}", args.len()));
+                    }
+                    let expr = args.pop().unwrap();
+                    let phi = args.pop().unwrap();
+                    if self.ty(&phi) != Ty::Scalar {
+                        return Err(format!("`{name}` argument 1 must be scalar, got {}", ty_name(self.ty(&phi))));
+                    }
+                    if self.ty(&expr) != Ty::Vector {
+                        return Err(format!("`{name}` argument 2 must be instant vector, got {}", ty_name(self.ty(&expr))));
+                    }
+                    (Some(Box::new(phi)), expr)
+                }
+                _ => {
+                    if args.len() != 1 {
+                        return Err(format!("`{name}` expects 1 argument, got {}", args.len()));
+                    }
+                    let expr = args.pop().unwrap();
+                    if self.ty(&expr) != Ty::Vector {
+                        return Err(format!("`{name}` argument 1 must be instant vector, got {}", ty_name(self.ty(&expr))));
+                    }
+                    (None, expr)
+                }
+            };
+            let id = self.range_transforms;
+            self.range_transforms += 1;
+            return Ok(Expr::RangeTransform { id, op, param, expr: Box::new(expr) });
         }
         let &(_, f, tys, required) =
             FUNCS.iter().find(|x| x.0 == name).ok_or_else(|| format!("unsupported function `{name}`"))?;
@@ -710,6 +1106,27 @@ impl Parser {
         }
         Ok(Expr::Call(f, args))
     }
+}
+
+fn valid_label_name(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn range_transform_op(name: &str) -> Option<(RangeOp, bool)> {
+    Some(match name {
+        "smooth_exponential" => (RangeOp::SmoothExponential, false),
+        "range_avg" => (RangeOp::RangeAvg, false),
+        "range_min" => (RangeOp::RangeMin, false),
+        "range_max" => (RangeOp::RangeMax, false),
+        "range_median" => (RangeOp::RangeMedian, false),
+        "range_quantile" => (RangeOp::RangeQuantile, true),
+        "range_stddev" => (RangeOp::RangeStddev, false),
+        "running_sum" => (RangeOp::RunningSum, false),
+        "running_avg" => (RangeOp::RunningAvg, false),
+        "running_min" => (RangeOp::RunningMin, false),
+        "running_max" => (RangeOp::RunningMax, false),
+        _ => return None,
+    })
 }
 
 // ============================================================================
@@ -822,16 +1239,7 @@ fn range_fn(f: Func, w: &[Sample], lo: i64, hi: i64) -> Option<f64> {
                 _ => (l.v - p.v) / dt,
             }
         }
-        Func::Deriv => {
-            if n < 2 {
-                return None;
-            }
-            let xs = || w.iter().map(|s| (s.t - w[0].t) as f64 / 1000.0);
-            let (mx, my) = (xs().sum::<f64>() / n as f64, mean());
-            let cov: f64 = xs().zip(vals()).map(|(x, y)| (x - mx) * (y - my)).sum();
-            let var: f64 = xs().map(|x| (x - mx) * (x - mx)).sum();
-            cov / var
-        }
+        Func::Deriv => stats::linear_regression(w, w[0].t)?.0,
         Func::AvgOT => mean(),
         Func::SumOT => vals().sum(),
         Func::CountOT => n as f64,
@@ -839,11 +1247,21 @@ fn range_fn(f: Func, w: &[Sample], lo: i64, hi: i64) -> Option<f64> {
         Func::MinOT => vals().fold(f64::NAN, |m, x| if m > x || m.is_nan() { x } else { m }),
         Func::MaxOT => vals().fold(f64::NAN, |m, x| if m < x || m.is_nan() { x } else { m }),
         Func::StdvarOT | Func::StddevOT => {
-            let m = mean();
-            let var = vals().map(|x| (x - m) * (x - m)).sum::<f64>() / n as f64;
+            let (_, var) = stats::mean_and_var(vals());
             if f == Func::StddevOT { var.sqrt() } else { var }
         }
-        _ => unreachable!("not a range function"),
+        Func::MadOT => {
+            let v: Vec<f64> = vals().collect();
+            stats::mad(&v)
+        }
+        Func::MedianOT => {
+            let v: Vec<f64> = vals().collect();
+            stats::quantile(0.5, &v)
+        }
+        Func::ZscoreOT => stats::zscore_over_time(w)?,
+        Func::Changes => stats::changes(w)?,
+        Func::Resets => stats::resets(w)?,
+        _ => unreachable!("not a single-argument range function"),
     })
 }
 
@@ -945,9 +1363,17 @@ fn window(samples: &[Sample], lo: i64, hi: i64) -> &[Sample] {
 
 const MATRIX_HEAD: &str = "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[";
 
+struct RangeTransformData {
+    start: i64,
+    step: i64,
+    steps: Vec<Vec<Elem>>,
+}
+
 struct Eval<'a> {
     q: &'a Query,
     data: Vec<Vec<SeriesData>>,
+    subqueries: Vec<Vec<SeriesData>>,
+    range_transforms: Vec<RangeTransformData>,
     memory: QueryMemory,
     _workspace: Option<Reservation>,
 }
@@ -960,20 +1386,29 @@ impl Eval<'_> {
     }
 
     fn fetch_accounted<'q>(store: &MetricsStore, tenant: &str, q: &'q Query, start: i64, end: i64, memory: &QueryMemory) -> Result<Eval<'q>, String> {
+        Self::fetch_step_accounted(store, tenant, q, start, end, DEFAULT_STEP_MS, memory)
+    }
+
+    fn fetch_step_accounted<'q>(
+        store: &MetricsStore, tenant: &str, q: &'q Query, start: i64, end: i64, step: i64, memory: &QueryMemory,
+    ) -> Result<Eval<'q>, String> {
         memory.charge(q.sels.len().saturating_mul(256))?;
+        let plan = q.plan(start, end, step);
         let mut data = Vec::with_capacity(q.sels.len());
         for (id, s) in q.sels.iter().enumerate() {
-            let back = s.range.unwrap_or(LOOKBACK_MS);
-            let lo = start.saturating_sub(s.offset).saturating_sub(back).saturating_add(1);
-            let hi = end.saturating_sub(s.offset);
+            let bound = plan.sels[id];
+            let (lo, hi) = (bound.lo, bound.hi);
             let pre = &s.matchers;
             let projection = match &q.expr {
-                Expr::Agg { op: AggOp::Sum | AggOp::Avg | AggOp::Min | AggOp::Max | AggOp::Count,
-                    param: None, without, labels, expr } if s.range.is_none()
-                        && matches!(expr.as_ref(), Expr::Sel(selected) if *selected == id) => Some((*without, labels)),
+                Expr::Agg {
+                    op: AggOp::Sum | AggOp::Avg | AggOp::Min | AggOp::Max | AggOp::Count
+                        | AggOp::Stddev | AggOp::Stdvar | AggOp::Median,
+                    param: None, without, labels, expr,
+                } if s.range.is_none()
+                    && matches!(expr.as_ref(), Expr::Sel(selected) if *selected == id) => Some((*without, labels)),
                 _ => None,
             };
-            let mut v = if start == end && s.range.is_none() {
+            let mut v = if bound.latest {
                 if let Some((without, by)) = projection {
                     store.select_latest_projected_accounted(tenant, lo, hi, pre, &|name| {
                         if without { name != "__name__" && !by.iter().any(|n| n == name) } else { by.iter().any(|n| n == name) }
@@ -995,7 +1430,140 @@ impl Eval<'_> {
             }
             data.push(v);
         }
-        Ok(Eval { q, data, memory: memory.clone(), _workspace: None })
+        let mut ev = Eval {
+            q,
+            data,
+            subqueries: (0..q.subqueries).map(|_| Vec::new()).collect(),
+            range_transforms: (0..q.range_transforms)
+                .map(|_| RangeTransformData { start: 0, step: 1, steps: Vec::new() })
+                .collect(),
+            memory: memory.clone(),
+            _workspace: None,
+        };
+        if q.subqueries > 0 || q.range_transforms > 0 {
+            ev.prepare_derived(&q.expr, &plan)?;
+        }
+        Ok(ev)
+    }
+
+    /// Post-order evaluation of subqueries and range transforms so every inner timestamp is
+    /// evaluated once and `eval` stays purely read-only.
+    fn prepare_derived(&mut self, e: &Expr, plan: &QueryPlan) -> Result<(), String> {
+        match e {
+            Expr::Num(_) | Expr::Str(_) | Expr::Sel(_) => return Ok(()),
+            Expr::Offset { expr, .. } | Expr::Neg(expr) | Expr::LabelReplace { expr, .. } => {
+                self.prepare_derived(expr, plan)?;
+            }
+            Expr::Bin { lhs, rhs, .. } => {
+                self.prepare_derived(lhs, plan)?;
+                self.prepare_derived(rhs, plan)?;
+            }
+            Expr::Agg { param, expr, .. } => {
+                if let Some(p) = param { self.prepare_derived(p, plan)?; }
+                self.prepare_derived(expr, plan)?;
+            }
+            Expr::QuantilesAgg { phis, expr, .. } | Expr::QuantilesOT { phis, expr, .. } => {
+                for p in phis { self.prepare_derived(p, plan)?; }
+                self.prepare_derived(expr, plan)?;
+            }
+            Expr::Call(_, args) => {
+                for a in args { self.prepare_derived(a, plan)?; }
+            }
+            Expr::Subquery { id, expr, range, .. } => {
+                self.prepare_derived(expr, plan)?;
+                let grid = plan.subqueries[*id];
+                let eff_step = grid.step.max(1);
+                if *range as i128 / eff_step as i128 > MAX_POINTS as i128 {
+                    return Err("exceeded maximum resolution of 11,000 points per subquery".into());
+                }
+                let (first, last) = aligned_subquery_span(grid.start as i128 - *range as i128, grid.end as i128, eff_step);
+                let mut by_key: BTreeMap<String, SeriesData> = BTreeMap::new();
+                if first <= last {
+                    let count = (last - first) / eff_step as i128 + 1;
+                    if count > (MAX_POINTS as i128) * 4 {
+                        return Err("exceeded maximum resolution of subquery points across query range".into());
+                    }
+                    let mut ts_128 = first;
+                    while ts_128 <= last {
+                        if let Ok(ts) = i64::try_from(ts_128) {
+                            let elems = match self.eval(expr, ts)? {
+                                Value::Scalar(v) => vec![Elem { labels: Vec::new(), v }],
+                                Value::Vector(vs) => vs,
+                            };
+                            self.memory.charge(elems.len().saturating_mul(32))?;
+                            for el in elems {
+                                if el.v.to_bits() == STALE_NAN_BITS {
+                                    continue;
+                                }
+                                let key = labels_key(&el.labels);
+                                if !by_key.contains_key(&key) {
+                                    self.memory.charge(256usize.saturating_add(crate::metrics::labels_memory(&el.labels).saturating_mul(2)))?;
+                                }
+                                let sd = by_key.entry(key).or_insert_with(|| SeriesData { labels: el.labels, samples: Vec::new() });
+                                if sd.samples.last().is_some_and(|p| p.t == ts) {
+                                    return Err("vector cannot contain metrics with the same labelset".into());
+                                }
+                                sd.samples.push(Sample { t: ts, v: el.v });
+                            }
+                        }
+                        ts_128 += eff_step as i128;
+                    }
+                }
+                self.subqueries[*id] = by_key.into_values().collect();
+            }
+            Expr::RangeTransform { id, op, param, expr } => {
+                if let Some(p) = param { self.prepare_derived(p, plan)?; }
+                self.prepare_derived(expr, plan)?;
+                let grid = plan.range_transforms[*id];
+                let step = grid.step.max(1);
+                let n_steps = if grid.start <= grid.end {
+                    let count = (grid.end as i128 - grid.start as i128) / step as i128 + 1;
+                    if count > (MAX_POINTS as i128) * 4 {
+                        return Err("exceeded maximum resolution of range transform points".into());
+                    }
+                    count as usize
+                } else {
+                    0
+                };
+                let p_val = param.as_deref().map(|p| self.scalar(p, grid.start)).transpose()?;
+                if *op == RangeOp::SmoothExponential {
+                    let sf = p_val.unwrap_or(f64::NAN);
+                    if !(sf > 0.0 && sf <= 1.0) {
+                        return Err(format!("invalid smoothing factor {sf}: expected 0 < sf <= 1"));
+                    }
+                }
+                let mut per_series: BTreeMap<String, (Labels, Vec<(usize, f64)>)> = BTreeMap::new();
+                let mut t = grid.start;
+                for idx in 0..n_steps {
+                    let elems = self.vector(expr, t)?;
+                    self.memory.charge(elems.len().saturating_mul(32))?;
+                    for el in elems {
+                        let key = labels_key(&el.labels);
+                        if !per_series.contains_key(&key) {
+                            self.memory.charge(256usize.saturating_add(crate::metrics::labels_memory(&el.labels).saturating_mul(2)))?;
+                        }
+                        let entry = per_series.entry(key).or_insert_with(|| (el.labels, Vec::new()));
+                        if entry.1.last().is_some_and(|p| p.0 == idx) {
+                            return Err("vector cannot contain metrics with the same labelset".into());
+                        }
+                        entry.1.push((idx, el.v));
+                    }
+                    let Some(next) = t.checked_add(step) else { break };
+                    t = next;
+                }
+                let mut steps: Vec<Vec<Elem>> = vec![Vec::new(); n_steps];
+                for (_, (labels, pts)) in per_series {
+                    let out_labels = drop_name(labels);
+                    let transformed = stats::apply_range_transform(*op, p_val, &pts)?;
+                    self.memory.charge(transformed.len().saturating_mul(32))?;
+                    for (idx, v) in transformed {
+                        steps[idx].push(Elem { labels: out_labels.clone(), v });
+                    }
+                }
+                self.range_transforms[*id] = RangeTransformData { start: grid.start, step, steps };
+            }
+        }
+        Ok(())
     }
 
     /// General evaluation copies labels and samples per step; selector windows and streamed
@@ -1027,6 +1595,25 @@ impl Eval<'_> {
         (lo, hi, it)
     }
 
+    /// Resolves any matrix expression (range selector, subquery, or offset matrix) to `(lo, hi, series)`.
+    fn matrix_series<'a>(&'a self, e: &Expr, t: i64) -> Result<(i64, i64, &'a [SeriesData]), String> {
+        match e {
+            Expr::Sel(id) => {
+                let s = &self.q.sels[*id];
+                let hi = t.saturating_sub(s.offset);
+                let lo = hi.saturating_sub(s.range.unwrap_or(LOOKBACK_MS));
+                Ok((lo, hi, &self.data[*id]))
+            }
+            Expr::Subquery { id, range, .. } => {
+                let hi = t;
+                let lo = hi.saturating_sub(*range);
+                Ok((lo, hi, &self.subqueries[*id]))
+            }
+            Expr::Offset { expr, offset } => self.matrix_series(expr, t.saturating_sub(*offset)),
+            _ => Err("expected a range vector".into()),
+        }
+    }
+
     fn scalar(&self, e: &Expr, t: i64) -> Result<f64, String> {
         match self.eval(e, t)? {
             Value::Scalar(v) => Ok(v),
@@ -1046,16 +1633,54 @@ impl Eval<'_> {
             Expr::Num(v) => Value::Scalar(*v),
             Expr::Str(_) => return Err("a string literal is not allowed here".into()),
             Expr::Sel(id) => Value::Vector(self.instant(*id, t)),
+            Expr::Subquery { .. } => return Err("subquery evaluates to a range vector".into()),
+            Expr::Offset { expr, offset } => self.eval(expr, t.saturating_sub(*offset))?,
             Expr::Neg(x) => match self.eval(x, t)? {
                 Value::Scalar(v) => Value::Scalar(-v),
                 Value::Vector(vs) => {
                     Value::Vector(vs.into_iter().map(|e| Elem { labels: drop_name(e.labels), v: -e.v }).collect())
                 }
             },
-            Expr::Bin { op, ret_bool, lhs, rhs } => self.binary(*op, *ret_bool, self.eval(lhs, t)?, self.eval(rhs, t)?)?,
+            Expr::Bin { op, ret_bool, matching, lhs, rhs } => {
+                self.binary(*op, *ret_bool, matching.as_ref(), self.eval(lhs, t)?, self.eval(rhs, t)?)?
+            }
             Expr::Agg { op, param, without, labels, expr } => {
                 let k = param.as_deref().map(|p| self.scalar(p, t)).transpose()?;
                 Value::Vector(aggregate(*op, k, *without, labels, self.vector(expr, t)?))
+            }
+            Expr::QuantilesAgg { label, phis, without, labels, expr } => {
+                let ps: Vec<f64> = phis.iter().map(|p| self.scalar(p, t)).collect::<Result<_, _>>()?;
+                Value::Vector(aggregate_quantiles(label, &ps, *without, labels, self.vector(expr, t)?))
+            }
+            Expr::QuantilesOT { label, phis, expr } => {
+                let ps: Vec<f64> = phis.iter().map(|p| self.scalar(p, t)).collect::<Result<_, _>>()?;
+                let (lo, hi, series) = self.matrix_series(expr, t)?;
+                let mut out = Vec::new();
+                for sd in series {
+                    let w = window(&sd.samples, lo, hi);
+                    if w.is_empty() {
+                        continue;
+                    }
+                    let mut vals: Vec<f64> = w.iter().map(|s| s.v).filter(|v| !v.is_nan()).collect();
+                    vals.sort_by(f64::total_cmp);
+                    let base = drop_name(sd.labels.clone());
+                    for &phi in &ps {
+                        let v = stats::quantile_sorted(phi, &vals);
+                        out.push(Elem { labels: set_label(base.clone(), label, format_val_label(phi)), v });
+                    }
+                }
+                Value::Vector(out)
+            }
+            Expr::RangeTransform { id, .. } => {
+                let rt = &self.range_transforms[*id];
+                let diff = t as i128 - rt.start as i128;
+                let step = rt.step.max(1) as i128;
+                if diff >= 0 && diff % step == 0 {
+                    let idx = (diff / step) as usize;
+                    Value::Vector(rt.steps.get(idx).cloned().unwrap_or_default())
+                } else {
+                    Value::Vector(Vec::new())
+                }
             }
             Expr::Call(f, args) => self.call(*f, args, t)?,
             Expr::LabelReplace { expr, dst, repl, src, re } => {
@@ -1075,7 +1700,7 @@ impl Eval<'_> {
         })
     }
 
-    fn binary(&self, op: BinOp, ret_bool: bool, l: Value, r: Value) -> Result<Value, String> {
+    fn binary(&self, op: BinOp, ret_bool: bool, matching: Option<&VectorMatching>, l: Value, r: Value) -> Result<Value, String> {
         // Filtering comparisons keep the vector side's sample (and name); everything else drops the name.
         let combine = |out: &mut Vec<Elem>, e: Elem, a: f64, b: f64| {
             let (v, keep) = op.apply(a, b);
@@ -1102,22 +1727,100 @@ impl Eval<'_> {
                 combine(&mut out, e, s, b)
             }),
             (Value::Vector(ls), Value::Vector(rs)) => {
-                let sig = |l: &Labels| labels_key(&drop_name(l.clone()));
-                let mut right = HashMap::with_capacity(rs.len());
-                for e in &rs {
-                    if right.insert(sig(&e.labels), e.v).is_some() {
-                        return Err("many-to-many matching not allowed: matching labels must be unique on one side".into());
+                let sig = |labels: &Labels| match_key(labels, matching);
+                if op.is_set() {
+                    match op {
+                        BinOp::And => {
+                            let right_keys: HashSet<String> = rs.iter().map(|e| sig(&e.labels)).collect();
+                            for e in ls {
+                                if right_keys.contains(&sig(&e.labels)) {
+                                    out.push(e);
+                                }
+                            }
+                        }
+                        BinOp::Unless => {
+                            let right_keys: HashSet<String> = rs.iter().map(|e| sig(&e.labels)).collect();
+                            for e in ls {
+                                if !right_keys.contains(&sig(&e.labels)) {
+                                    out.push(e);
+                                }
+                            }
+                        }
+                        BinOp::Or => {
+                            let left_keys: HashSet<String> = ls.iter().map(|e| sig(&e.labels)).collect();
+                            out.extend(ls);
+                            for e in rs {
+                                if !left_keys.contains(&sig(&e.labels)) {
+                                    out.push(e);
+                                }
+                            }
+                        }
+                        _ => unreachable!(),
                     }
+                    return Ok(Value::Vector(out));
                 }
-                let mut seen = HashSet::new();
-                for e in ls {
-                    let k = sig(&e.labels);
-                    let Some(&b) = right.get(&k) else { continue };
-                    if !seen.insert(k) {
-                        return Err("multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)".into());
+                let card = matching.map_or(&GroupCard::OneToOne, |m| &m.card);
+                let keep_name = op.is_cmp() && !ret_bool;
+                match card {
+                    GroupCard::OneToOne => {
+                        let mut right = HashMap::with_capacity(rs.len());
+                        for e in &rs {
+                            if right.insert(sig(&e.labels), e.v).is_some() {
+                                return Err("many-to-many matching not allowed: matching labels must be unique on one side".into());
+                            }
+                        }
+                        let mut seen = HashSet::new();
+                        for e in ls {
+                            let k = sig(&e.labels);
+                            let Some(&b) = right.get(&k) else { continue };
+                            if !seen.insert(k) {
+                                return Err("multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)".into());
+                            }
+                            let a = e.v;
+                            let (v, keep) = op.apply(a, b);
+                            if !op.is_cmp() || ret_bool || keep {
+                                let labels = one_to_one_labels(e.labels, matching, keep_name);
+                                let val = if op.is_cmp() && ret_bool { if keep { 1.0 } else { 0.0 } } else { v };
+                                out.push(Elem { labels, v: val });
+                            }
+                        }
                     }
-                    let a = e.v;
-                    combine(&mut out, e, a, b);
+                    GroupCard::ManyToOne(include) => {
+                        let mut right = HashMap::with_capacity(rs.len());
+                        for e in rs {
+                            if right.insert(sig(&e.labels), e).is_some() {
+                                return Err("found duplicate series for the match group on the right hand-side of the operation".into());
+                            }
+                        }
+                        for e in ls {
+                            let k = sig(&e.labels);
+                            let Some(r) = right.get(&k) else { continue };
+                            let (v, keep) = op.apply(e.v, r.v);
+                            if !op.is_cmp() || ret_bool || keep {
+                                let labels = merge_included(e.labels, &r.labels, include, keep_name);
+                                let val = if op.is_cmp() && ret_bool { if keep { 1.0 } else { 0.0 } } else { v };
+                                out.push(Elem { labels, v: val });
+                            }
+                        }
+                    }
+                    GroupCard::OneToMany(include) => {
+                        let mut left = HashMap::with_capacity(ls.len());
+                        for e in ls {
+                            if left.insert(sig(&e.labels), e).is_some() {
+                                return Err("found duplicate series for the match group on the left hand-side of the operation".into());
+                            }
+                        }
+                        for r in rs {
+                            let k = sig(&r.labels);
+                            let Some(l) = left.get(&k) else { continue };
+                            let (v, keep) = op.apply(l.v, r.v);
+                            if !op.is_cmp() || ret_bool || keep {
+                                let labels = merge_included(r.labels, &l.labels, include, keep_name);
+                                let val = if op.is_cmp() && ret_bool { if keep { 1.0 } else { 0.0 } } else { v };
+                                out.push(Elem { labels, v: val });
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1125,22 +1828,108 @@ impl Eval<'_> {
     }
 
     fn call(&self, f: Func, args: &[Expr], t: i64) -> Result<Value, String> {
-        if let [Expr::Sel(id)] = args {
-            if self.q.sels[*id].range.is_some() {
-                let (lo, hi, wins) = self.windows(*id, t);
-                let out = wins
-                    .filter_map(|(l, w)| {
+        let arg = |k: usize| self.scalar(&args[k], t);
+        match f {
+            Func::Rate
+            | Func::Increase
+            | Func::Irate
+            | Func::Delta
+            | Func::Idelta
+            | Func::Deriv
+            | Func::AvgOT
+            | Func::SumOT
+            | Func::MinOT
+            | Func::MaxOT
+            | Func::CountOT
+            | Func::LastOT
+            | Func::StddevOT
+            | Func::StdvarOT
+            | Func::MadOT
+            | Func::MedianOT
+            | Func::ZscoreOT
+            | Func::Changes
+            | Func::Resets => {
+                let (lo, hi, series) = self.matrix_series(&args[0], t)?;
+                let out = series
+                    .iter()
+                    .filter_map(|sd| {
+                        let w = window(&sd.samples, lo, hi);
+                        if w.is_empty() {
+                            return None;
+                        }
                         let v = range_fn(f, w, lo, hi)?;
-                        Some(Elem { labels: if f == Func::LastOT { l.clone() } else { drop_name(l.clone()) }, v })
+                        let labels = if f == Func::LastOT { sd.labels.clone() } else { drop_name(sd.labels.clone()) };
+                        Some(Elem { labels, v })
                     })
                     .collect();
                 return Ok(Value::Vector(out));
             }
+            Func::QuantileOT => {
+                let phi = arg(0)?;
+                let (lo, hi, series) = self.matrix_series(&args[1], t)?;
+                let out = series
+                    .iter()
+                    .filter_map(|sd| {
+                        let w = window(&sd.samples, lo, hi);
+                        if w.is_empty() {
+                            return None;
+                        }
+                        let vals: Vec<f64> = w.iter().map(|s| s.v).collect();
+                        Some(Elem { labels: drop_name(sd.labels.clone()), v: stats::quantile(phi, &vals) })
+                    })
+                    .collect();
+                return Ok(Value::Vector(out));
+            }
+            Func::PredictLinear => {
+                let (lo, hi, series) = self.matrix_series(&args[0], t)?;
+                let horizon = arg(1)?;
+                let out = series
+                    .iter()
+                    .filter_map(|sd| {
+                        let w = window(&sd.samples, lo, hi);
+                        let (slope, intercept) = stats::linear_regression(w, hi)?;
+                        Some(Elem { labels: drop_name(sd.labels.clone()), v: intercept + slope * horizon })
+                    })
+                    .collect();
+                return Ok(Value::Vector(out));
+            }
+            Func::DoubleExpSmooth => {
+                let (lo, hi, series) = self.matrix_series(&args[0], t)?;
+                let (sf, tf) = (arg(1)?, arg(2)?);
+                if !(sf > 0.0 && sf < 1.0) {
+                    return Err(format!("invalid smoothing factor {sf}: expected 0 < sf < 1"));
+                }
+                if !(tf > 0.0 && tf < 1.0) {
+                    return Err(format!("invalid trend factor {tf}: expected 0 < tf < 1"));
+                }
+                let mut out = Vec::new();
+                for sd in series {
+                    let w = window(&sd.samples, lo, hi);
+                    if let Some(v) = stats::double_exponential_smoothing(w, sf, tf)? {
+                        out.push(Elem { labels: drop_name(sd.labels.clone()), v });
+                    }
+                }
+                return Ok(Value::Vector(out));
+            }
+            Func::ShareGtOT | Func::ShareLeOT => {
+                let (lo, hi, series) = self.matrix_series(&args[0], t)?;
+                let limit = arg(1)?;
+                let gt = f == Func::ShareGtOT;
+                let out = series
+                    .iter()
+                    .filter_map(|sd| {
+                        let w = window(&sd.samples, lo, hi);
+                        let v = stats::share_cmp(w, limit, gt)?;
+                        Some(Elem { labels: drop_name(sd.labels.clone()), v })
+                    })
+                    .collect();
+                return Ok(Value::Vector(out));
+            }
+            _ => {}
         }
         let map = |vs: Vec<Elem>, g: &dyn Fn(f64) -> f64| {
             Value::Vector(vs.into_iter().map(|e| Elem { labels: drop_name(e.labels), v: g(e.v) }).collect())
         };
-        let arg = |k: usize| self.scalar(&args[k], t);
         Ok(match f {
             Func::Time => Value::Scalar(t as f64 / 1000.0),
             Func::Vector => Value::Vector(vec![Elem { labels: Vec::new(), v: arg(0)? }]),
@@ -1217,12 +2006,89 @@ impl Eval<'_> {
                     Func::Log10 => f64::log10,
                     Func::Sqrt => f64::sqrt,
                     Func::Sgn => |v: f64| if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { v },
-                    _ => return Err(format!("{f:?} needs a range-vector selector argument")),
+                    _ => unreachable!("handled above"),
                 };
                 map(self.vector(&args[0], t)?, &g)
             }
         })
     }
+}
+
+fn match_key(labels: &Labels, matching: Option<&VectorMatching>) -> String {
+    let filtered: Labels = match matching {
+        None => labels.iter().filter(|(k, _)| k != "__name__").cloned().collect(),
+        Some(m) if m.on => labels.iter().filter(|(k, _)| m.labels.contains(k)).cloned().collect(),
+        Some(m) => labels.iter().filter(|(k, _)| k != "__name__" && !m.labels.contains(k)).cloned().collect(),
+    };
+    labels_key(&filtered)
+}
+
+fn one_to_one_labels(mut labels: Labels, matching: Option<&VectorMatching>, keep_name: bool) -> Labels {
+    if !keep_name {
+        labels.retain(|(k, _)| k != "__name__");
+    }
+    if let Some(m) = matching {
+        if m.on {
+            labels.retain(|(k, _)| m.labels.contains(k));
+        } else {
+            labels.retain(|(k, _)| !m.labels.contains(k));
+        }
+    }
+    labels
+}
+
+fn merge_included(mut base: Labels, donor: &Labels, include: &[String], keep_name: bool) -> Labels {
+    if !keep_name {
+        base.retain(|(k, _)| k != "__name__");
+    }
+    for inc in include {
+        base.retain(|(k, _)| k != inc);
+        if let Some((_, v)) = donor.iter().find(|(k, _)| k == inc) {
+            if !v.is_empty() {
+                base.push((inc.clone(), v.clone()));
+            }
+        }
+    }
+    base.sort();
+    base
+}
+
+fn set_label(mut labels: Labels, name: &str, value: String) -> Labels {
+    labels.retain(|(k, _)| k != name);
+    if !value.is_empty() {
+        labels.push((name.to_string(), value));
+        labels.sort();
+    }
+    labels
+}
+
+fn format_val_label(v: f64) -> String {
+    let mut s = String::new();
+    push_val(&mut s, v);
+    s
+}
+
+fn aggregate_quantiles(label_name: &str, phis: &[f64], without: bool, by: &[String], vs: Vec<Elem>) -> Vec<Elem> {
+    let mut groups: BTreeMap<String, (Labels, Vec<f64>)> = BTreeMap::new();
+    for e in vs {
+        let g: Labels = e
+            .labels
+            .iter()
+            .filter(|(n, _)| if without { n != "__name__" && !by.contains(n) } else { by.contains(n) })
+            .cloned()
+            .collect();
+        groups.entry(labels_key(&g)).or_insert_with(|| (g, Vec::new())).1.push(e.v);
+    }
+    let mut out = Vec::new();
+    for (_, (labels, raw)) in groups {
+        let mut vals: Vec<f64> = raw.into_iter().filter(|v| !v.is_nan()).collect();
+        vals.sort_by(f64::total_cmp);
+        for &phi in phis {
+            let v = stats::quantile_sorted(phi, &vals);
+            out.push(Elem { labels: set_label(labels.clone(), label_name, format_val_label(phi)), v });
+        }
+    }
+    out
 }
 
 fn aggregate(op: AggOp, k: Option<f64>, without: bool, by: &[String], vs: Vec<Elem>) -> Vec<Elem> {
@@ -1238,21 +2104,75 @@ fn aggregate(op: AggOp, k: Option<f64>, without: bool, by: &[String], vs: Vec<El
     }
     let mut out = Vec::new();
     for (_, (labels, mut es)) in groups {
-        if matches!(op, AggOp::Topk | AggOp::Bottomk) {
-            let k = k.unwrap_or(0.0);
-            if !(k >= 1.0) {
+        match op {
+            AggOp::Topk | AggOp::Bottomk => {
+                let k = k.unwrap_or(0.0);
+                if !(k >= 1.0) {
+                    continue;
+                }
+                let top = op == AggOp::Topk;
+                // NaN ranks last for both directions, as in Prometheus.
+                es.sort_by(|a, b| match (a.v.is_nan(), b.v.is_nan()) {
+                    (false, false) if top => b.v.total_cmp(&a.v),
+                    (false, false) => a.v.total_cmp(&b.v),
+                    (x, y) => x.cmp(&y),
+                });
+                es.truncate(k.min(es.len() as f64) as usize);
+                out.extend(es);
                 continue;
             }
-            let top = op == AggOp::Topk;
-            // NaN ranks last for both directions, as in Prometheus.
-            es.sort_by(|a, b| match (a.v.is_nan(), b.v.is_nan()) {
-                (false, false) if top => b.v.total_cmp(&a.v),
-                (false, false) => a.v.total_cmp(&b.v),
-                (x, y) => x.cmp(&y),
-            });
-            es.truncate(k.min(es.len() as f64) as usize);
-            out.extend(es);
-            continue;
+            AggOp::Zscore => {
+                let (mean, var) = stats::mean_and_var(es.iter().map(|e| e.v));
+                let sd = var.sqrt();
+                for e in es {
+                    let v = if sd == 0.0 {
+                        if e.v.is_nan() { f64::NAN } else { 0.0 }
+                    } else {
+                        (e.v - mean) / sd
+                    };
+                    out.push(Elem { labels: drop_name(e.labels), v });
+                }
+                continue;
+            }
+            AggOp::OutliersMad => {
+                let tol = k.unwrap_or(f64::NAN);
+                if !(tol >= 0.0) {
+                    continue;
+                }
+                let raw: Vec<f64> = es.iter().map(|e| e.v).collect();
+                let (med, mad) = stats::median_and_mad(&raw);
+                if !med.is_finite() || !mad.is_finite() {
+                    continue;
+                }
+                let thresh = tol * mad;
+                for e in es {
+                    if !e.v.is_nan() && (e.v - med).abs() > thresh {
+                        out.push(e);
+                    }
+                }
+                continue;
+            }
+            AggOp::OutliersIqr => {
+                let tol = k.unwrap_or(f64::NAN);
+                if !(tol >= 0.0) {
+                    continue;
+                }
+                let raw: Vec<f64> = es.iter().map(|e| e.v).collect();
+                let (q25, q75) = stats::quartiles(&raw);
+                if !q25.is_finite() || !q75.is_finite() {
+                    continue;
+                }
+                let iqr = q75 - q25;
+                let lo = q25 - tol * iqr;
+                let hi = q75 + tol * iqr;
+                for e in es {
+                    if !e.v.is_nan() && (e.v < lo || e.v > hi) {
+                        out.push(e);
+                    }
+                }
+                continue;
+            }
+            _ => {}
         }
         let vals = es.iter().map(|e| e.v);
         let n = es.len() as f64;
@@ -1263,7 +2183,17 @@ fn aggregate(op: AggOp, k: Option<f64>, without: bool, by: &[String], vs: Vec<El
             AggOp::Group => 1.0,
             AggOp::Min => vals.fold(f64::NAN, |m, x| if m > x || m.is_nan() { x } else { m }),
             AggOp::Max => vals.fold(f64::NAN, |m, x| if m < x || m.is_nan() { x } else { m }),
-            AggOp::Topk | AggOp::Bottomk => unreachable!(),
+            AggOp::Stdvar => stats::mean_and_var(vals).1,
+            AggOp::Stddev => stats::mean_and_var(vals).1.sqrt(),
+            AggOp::Quantile => {
+                let raw: Vec<f64> = vals.collect();
+                stats::quantile(k.unwrap_or(f64::NAN), &raw)
+            }
+            AggOp::Median => {
+                let raw: Vec<f64> = vals.collect();
+                stats::quantile(0.5, &raw)
+            }
+            AggOp::Topk | AggOp::Bottomk | AggOp::Zscore | AggOp::OutliersMad | AggOp::OutliersIqr => unreachable!(),
         };
         out.push(Elem { labels, v });
     }
@@ -1346,7 +2276,7 @@ fn eval_range_accounted(store: &MetricsStore, tenant: &str, q: &Query, start: i6
         return Err(format!("invalid expression type {:?} for range query, must be scalar or instant vector", ty_name(q.ty)));
     }
     if let Some(series) = prepared_range::evaluate(store, tenant, q, start, end, step, memory)? { return Ok(series); }
-    let ev = Eval::fetch_accounted(store, tenant, q, start, end, memory)?;
+    let ev = Eval::fetch_step_accounted(store, tenant, q, start, end, step, memory)?;
     if let Some(series) = prepared_threshold::evaluate(&ev, start, end, step)? { return Ok(series); }
     if let Some(series) = aggregate_selector_range(&ev, start, end, step)? { return Ok(series); }
     let ev = ev.with_workspace()?;
@@ -1656,6 +2586,23 @@ pub(crate) fn query_body(store: &MetricsStore, tenant: &str, q: Query, timing: Q
                 sink.out.push_str(MATRIX_HEAD);
                 let wins = series.iter().map(|sd| (&sd.labels, window(&sd.samples, lo, hi))).filter(|(_, w)| !w.is_empty());
                 json_matrix(sink, wins.map(|(l, w)| (l, w.iter().map(|s| (s.t, s.v)))))?;
+                sink.out.push_str("]}}");
+                Ok(())
+            })));
+        }
+        (Ty::Matrix, _) => {
+            let ev = Eval::fetch_accounted(store, tenant, &q, t, t, memory)?.with_workspace()?;
+            let (lo, hi, series) = ev.matrix_series(&q.expr, t)?;
+            let owned: Vec<RangeSeries> = series
+                .iter()
+                .filter_map(|sd| {
+                    let w = window(&sd.samples, lo, hi);
+                    (!w.is_empty()).then(|| (sd.labels.clone(), w.iter().map(|s| (s.t, s.v)).collect()))
+                })
+                .collect();
+            return Ok(Body::Stream(Box::new(move |sink| {
+                sink.out.push_str(MATRIX_HEAD);
+                json_matrix(sink, owned.iter().map(|(l, p)| (l, p.iter().copied())))?;
                 sink.out.push_str("]}}");
                 Ok(())
             })));
@@ -2461,16 +3408,28 @@ mod tests {
         assert_eq!(d.matches("\"1\"").count(), 5);
         assert!(call(true, &[("query", "up"), ("start", "0"), ("end", "1000000"), ("step", "1")]).unwrap_err().contains("11,000"));
 
+        let sub_raw = call(false, &[("query", "(cpu_usage{host=\"h1\"} * 2)[2m:1m]"), ("time", "600")]).unwrap();
+        assert!(sub_raw.contains(r#""resultType":"matrix""#), "{sub_raw}");
+        assert!(sub_raw.contains(r#""values":[[540,"0.5"],[600,"0.5"]]"#), "{sub_raw}");
+
         for (q, want) in [
-            ("up and on() up", "`and`"),
-            ("quantile_over_time(0.9, up[5m])", "unsupported function `quantile_over_time`"),
-            ("quantile(0.9, up)", "unsupported aggregation `quantile`"),
-            ("up[5m:1m]", "subqueries"),
-            ("sum(rate(up[5m])[10m:])", "subqueries"),
-            ("up / on(job) up", "`on`"),
-            ("up / ignoring(job) up", "`ignoring`"),
+            ("up atan2 up", "`atan2`"),
+            ("count_values(\"v\", up)", "unsupported aggregation `count_values`"),
             ("rate(up)", "argument 1 must be range vector"),
             ("1 > 2", "bool"),
+            ("1 and 2", "instant vector operands"),
+            ("up / on(job) 2", "only allowed between instant vectors"),
+            ("up / group_left up", "requires `on(...)` or `ignoring(...)`"),
+            ("up and on(job) group_left up", "not allowed on set operators"),
+            ("up / on(job) group_left(job) up", "must not appear in both"),
+            ("rate(up[5m])[10m]", "use `[range:step]`"),
+            ("up[5m][10m:1m]", "subquery expects scalar or instant vector"),
+            ("up[5m:0s]", "subquery step must be positive"),
+            ("up[1y:1s]", "11,000 points per subquery"),
+            ("holt_winters(up[5m], 0, 0.5)", "smoothing factor"),
+            ("holt_winters(up[5m], 0.5, 1)", "trend factor"),
+            ("smooth_exponential(up, 0)", "smoothing factor"),
+            ("quantiles(\"\", 0.5, up)", "invalid destination label name"),
             ("up @ 100", "`@`"),
             ("{job=~\".*\"}", "non-empty matcher"),
             ("up{job=~\"a\\\\bc\"}", "unsupported escape"),
@@ -2480,6 +3439,7 @@ mod tests {
             assert!(e.contains(want), "{q}: {e}");
         }
         assert!(call(true, &[("query", "up[5m]"), ("start", "0"), ("end", "1")]).unwrap_err().contains("range vector"));
+        assert!(call(true, &[("query", "up[5m:1m]"), ("start", "0"), ("end", "1")]).unwrap_err().contains("range vector"));
     }
 
     #[test]
@@ -2623,6 +3583,301 @@ mod tests {
             assert_eq!(result.len(),1); assert_eq!(result[0].1.len(),2);
             assert_eq!(result[0].1[1].0,i64::MAX);
         }
+    }
+
+    #[test]
+    fn vector_matching_and_set_operators() {
+        let s = store();
+        // Add metadata series to exercise group_left/group_right label inclusion.
+        s.append("t", &[
+            SeriesData { labels: lbl(&[("__name__", "host_info"), ("host", "h1"), ("role", "db")]), samples: vec![Sample { t: 600_000, v: 2.0 }] },
+            SeriesData { labels: lbl(&[("__name__", "host_info"), ("host", "h2"), ("role", "app")]), samples: vec![Sample { t: 600_000, v: 4.0 }] },
+            SeriesData { labels: lbl(&[("__name__", "svc_budget"), ("service", "api"), ("tier", "gold")]), samples: vec![Sample { t: 600_000, v: 3.0 }] },
+            SeriesData { labels: lbl(&[("__name__", "svc_budget"), ("service", "web"), ("tier", "silver")]), samples: vec![Sample { t: 600_000, v: 1.0 }] },
+        ]);
+
+        // Set operators: and, unless, or + precedence (`and` binds tighter than `or`).
+        assert_vals(
+            &at(&s, "cpu_usage and on(host) host_info", 600),
+            &[(&[("__name__", "cpu_usage"), ("host", "h1")], 0.25), (&[("__name__", "cpu_usage"), ("host", "h2")], 0.5)],
+        );
+        assert_vals(
+            &at(&s, "cpu_usage unless on(host) host_info", 600),
+            &[(&[("__name__", "cpu_usage"), ("host", "h3")], 0.75)],
+        );
+        assert_vals(
+            &at(&s, "cpu_usage{host=\"h1\"} or cpu_usage{host=\"h2\"} and on(host) host_info{role=\"db\"}", 600),
+            &[(&[("__name__", "cpu_usage"), ("host", "h1")], 0.25)],
+        );
+        assert_vals(
+            &at(&s, "cpu_usage{host=\"h1\"} or cpu_usage{host=\"h3\"}", 600),
+            &[(&[("__name__", "cpu_usage"), ("host", "h1")], 0.25), (&[("__name__", "cpu_usage"), ("host", "h3")], 0.75)],
+        );
+
+        // One-to-one with `on` drops non-matching labels; `ignoring` drops ignored labels.
+        assert_vals(
+            &at(&s, "cpu_usage * on(host) host_info", 600),
+            &[(&[("host", "h1")], 0.5), (&[("host", "h2")], 2.0)],
+        );
+        assert_vals(
+            &at(&s, "cpu_usage + ignoring(role) host_info", 600),
+            &[(&[("host", "h1")], 2.25), (&[("host", "h2")], 4.5)],
+        );
+
+        // Many-to-one (`group_left`) with peer normalization and extra label inclusion.
+        assert_vals(
+            &at(&s, "rate(http_requests_total[1m]) / on(service) group_left() avg by (service) (rate(http_requests_total[1m]))", 600),
+            &[
+                (&[("instance", "a"), ("service", "api")], 1.0 / 1.5),
+                (&[("instance", "b"), ("service", "api")], 2.0 / 1.5),
+                (&[("instance", "c"), ("service", "web")], 1.0),
+            ],
+        );
+        assert_vals(
+            &at(&s, "rate(http_requests_total[1m]) / on(service) group_left(tier) svc_budget", 600),
+            &[
+                (&[("instance", "a"), ("service", "api"), ("tier", "gold")], 1.0 / 3.0),
+                (&[("instance", "b"), ("service", "api"), ("tier", "gold")], 2.0 / 3.0),
+                (&[("instance", "c"), ("service", "web"), ("tier", "silver")], 0.5),
+            ],
+        );
+
+        // One-to-many (`group_right`) preserves operand order (`lhs / rhs`) and takes rhs labels + included lhs labels.
+        assert_vals(
+            &at(&s, "svc_budget / on(service) group_right(tier) rate(http_requests_total[1m])", 600),
+            &[
+                (&[("instance", "a"), ("service", "api"), ("tier", "gold")], 3.0),
+                (&[("instance", "b"), ("service", "api"), ("tier", "gold")], 1.5),
+                (&[("instance", "c"), ("service", "web"), ("tier", "silver")], 2.0),
+            ],
+        );
+        assert_vals(
+            &at(&s, "svc_budget > on(service) group_right(tier) rate(http_requests_total[1m])", 600),
+            &[
+                (&[("instance", "a"), ("service", "api"), ("tier", "gold")], 3.0),
+                (&[("instance", "b"), ("service", "api"), ("tier", "gold")], 3.0),
+                (&[("instance", "c"), ("service", "web"), ("tier", "silver")], 1.0),
+            ],
+        );
+
+        // Duplicate match keys on the "one" side fail explicitly.
+        let err = eval_range(&s, "t", &parse("svc_budget / on(service) group_left() http_requests_total").unwrap(), 600_000, 600_000, 1000).unwrap_err();
+        assert!(err.contains("duplicate series"), "{err}");
+    }
+
+    #[test]
+    fn subqueries_and_expression_offsets() {
+        let s = MetricsStore::new(MemBucket::new(), EngineConfig::default(), 4 << 20);
+        // Ramp series: value = t_minutes (0 at 0s, 1 at 60s, ..., 10 at 600s).
+        let samples: Vec<Sample> = (0..=40).map(|i| Sample { t: i * 15_000, v: (i as f64) * 0.25 }).collect();
+        s.append("t", &[SeriesData { labels: lbl(&[("__name__", "ramp"), ("host", "h1")]), samples }]);
+        s.flush("t").unwrap();
+
+        // Subquery alignment: at t=605s with [3m:1m], aligned points in (425s, 605s] are 480s(8), 540s(9), 600s(10).
+        assert_vals(&at(&s, "avg_over_time(ramp[3m:1m])", 605), &[(&[("host", "h1")], 9.0)]);
+        assert_vals(&at(&s, "count_over_time(ramp[3m:1m])", 605), &[(&[("host", "h1")], 3.0)]);
+        assert_vals(&at(&s, "mad_over_time(ramp[3m:1m])", 605), &[(&[("host", "h1")], 1.0)]);
+
+        // Expression offset on compound expressions and subqueries.
+        assert_vals(&at(&s, "(ramp * 2) offset 2m", 600), &[(&[("host", "h1")], 16.0)]);
+        assert_vals(&at(&s, "avg_over_time(ramp[3m:1m] offset 2m)", 600), &[(&[("host", "h1")], 7.0)]);
+        assert_vals(&at(&s, "avg_over_time(ramp[3m:1m]) offset 2m", 600), &[(&[("host", "h1")], 7.0)]);
+        assert_vals(&at(&s, "(ramp) offset -1m", 540), &[(&[("__name__", "ramp"), ("host", "h1")], 10.0)]);
+
+        // Subquery over a rate() over a range query with default step `[2m:]` (inherits outer step 60s).
+        let base = store();
+        let r = range(&base, "avg_over_time(rate(http_requests_total{instance=\"b\"}[1m])[2m:])", 300, 600, 60);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].1.len(), 6);
+        assert!(r[0].1.iter().all(|&(_, v)| (v - 2.0).abs() < 1e-9), "{r:?}");
+
+        // Nested subqueries.
+        assert_vals(&at(&s, "max_over_time(avg_over_time(ramp[2m:1m])[4m:2m])", 600), &[(&[("host", "h1")], 9.5)]);
+
+        // head_selections propagates subquery range and expression offset and disables `latest`.
+        let q = parse("avg_over_time(ramp[3m:1m] offset 2m)").unwrap();
+        let sels = q.head_selections(Some((600_000, 600_000)));
+        assert_eq!(sels.len(), 1);
+        assert!(!sels[0].latest);
+        assert_eq!(sels[0].max_t, 480_000);
+        assert!(sels[0].min_t <= 60_001, "min_t={}", sels[0].min_t);
+
+        // Bounded memory under tight budget releases cleanly on subquery exhaustion.
+        let cfg = EngineConfig::default().with_resource_limits(crate::resources::ResourceLimits {
+            memory_bytes: 16 << 10, ..Default::default()
+        });
+        let resources = cfg.resources.clone();
+        let tiny = MetricsStore::new(MemBucket::new(), cfg, 0);
+        tiny.append("t", &[SeriesData { labels: lbl(&[("__name__", "m"), ("id", "1")]), samples: vec![Sample { t: 0, v: 1.0 }] }]);
+        let params = HashMap::from([("query".into(), "avg_over_time(m[1h:1s])".into()), ("time".into(), "100".into())]);
+        assert!(http_query(&tiny, "t", false, &params).unwrap_err().starts_with("resource exhausted:"));
+        drop(tiny);
+        assert_eq!(resources.memory().used(), 0);
+    }
+
+    #[test]
+    fn promql_and_metricsql_statistical_aggregations() {
+        let s = MetricsStore::new(MemBucket::new(), EngineConfig::default(), 4 << 20);
+        let mk = |name: &str, svc: &str, inst: &str, v: f64| SeriesData {
+            labels: lbl(&[("__name__", name), ("svc", svc), ("inst", inst)]),
+            samples: vec![Sample { t: 600_000, v }],
+        };
+        // Normal cohort + one clear outlier in svc="a"; flat baseline + single spike in svc="b".
+        s.append("t", &[
+            mk("lat", "a", "1", 10.0), mk("lat", "a", "2", 11.0), mk("lat", "a", "3", 9.0),
+            mk("lat", "a", "4", 10.5), mk("lat", "a", "5", 9.5), mk("lat", "a", "6", 40.0),
+            mk("lat", "b", "1", 5.0), mk("lat", "b", "2", 5.0), mk("lat", "b", "3", 5.0),
+            mk("lat", "b", "4", 5.0), mk("lat", "b", "5", 50.0),
+            mk("shifted", "c", "1", 1e9 + 1.0), mk("shifted", "c", "2", 1e9 + 2.0), mk("shifted", "c", "3", 1e9 + 3.0),
+            mk("flat", "d", "1", 7.0), mk("flat", "d", "2", 7.0),
+        ]);
+        s.flush("t").unwrap();
+
+        // Numerically stable stddev / stdvar on large shifted values (exact pop var = 2/3).
+        assert_vals(&at(&s, "stdvar(shifted)", 600), &[(&[], 2.0 / 3.0)]);
+        assert_vals(&at(&s, "stddev(shifted)", 600), &[(&[], (2.0_f64 / 3.0).sqrt())]);
+
+        // quantile & median with by/without (prefix and postfix).
+        assert_vals(&at(&s, "median by (svc) (lat)", 600), &[(&[("svc", "a")], 10.25), (&[("svc", "b")], 5.0)]);
+        assert_vals(&at(&s, "quantile(0.5, lat) by (svc)", 600), &[(&[("svc", "a")], 10.25), (&[("svc", "b")], 5.0)]);
+        assert_vals(&at(&s, "quantile(0.25, lat{svc=\"a\"})", 600), &[(&[], 9.625)]);
+        assert!(at(&s, "quantile(-0.1, lat)", 600)[0].1.is_infinite() && at(&s, "quantile(-0.1, lat)", 600)[0].1 < 0.0);
+        assert!(at(&s, "quantile(1.1, lat)", 600)[0].1.is_infinite() && at(&s, "quantile(1.1, lat)", 600)[0].1 > 0.0);
+
+        // zscore: constant cohort yields 0 (not NaN); shifted cohort yields -sqrt(1.5), 0, +sqrt(1.5).
+        assert_vals(&at(&s, "zscore(flat)", 600), &[(&[("inst", "1"), ("svc", "d")], 0.0), (&[("inst", "2"), ("svc", "d")], 0.0)]);
+        let z = 1.0 / (2.0_f64 / 3.0).sqrt();
+        assert_vals(
+            &at(&s, "zscore(shifted) by (svc)", 600),
+            &[
+                (&[("inst", "1"), ("svc", "c")], -z),
+                (&[("inst", "2"), ("svc", "c")], 0.0),
+                (&[("inst", "3"), ("svc", "c")], z),
+            ],
+        );
+
+        // outliers_mad & outliers_iqr catch the outlier in both noisy and flat-baseline cohorts, keeping original labels.
+        assert_vals(
+            &at(&s, "outliers_mad(3, lat) by (svc)", 600),
+            &[
+                (&[("__name__", "lat"), ("inst", "6"), ("svc", "a")], 40.0),
+                (&[("__name__", "lat"), ("inst", "5"), ("svc", "b")], 50.0),
+            ],
+        );
+        assert_vals(
+            &at(&s, "outliers_iqr(1.5, lat) by (svc)", 600),
+            &[
+                (&[("__name__", "lat"), ("inst", "6"), ("svc", "a")], 40.0),
+                (&[("__name__", "lat"), ("inst", "5"), ("svc", "b")], 50.0),
+            ],
+        );
+
+        // quantiles multi-output aggregation.
+        assert_vals(
+            &at(&s, "quantiles(\"q\", 0.5, 1, lat{svc=\"b\"}) by (svc)", 600),
+            &[(&[("q", "0.5"), ("svc", "b")], 5.0), (&[("q", "1"), ("svc", "b")], 50.0)],
+        );
+    }
+
+    #[test]
+    fn promql_and_metricsql_range_functions() {
+        let s = MetricsStore::new(MemBucket::new(), EngineConfig::default(), 4 << 20);
+        // [1, 1, 2, 2, 4, 6, 9] at t=10..=70s -> median=2, MAD=median([1,1,0,0,2,4,7])=1.
+        let mad_samples: Vec<Sample> = [1., 1., 2., 2., 4., 6., 9.].iter().enumerate()
+            .map(|(i, &v)| Sample { t: (i as i64 + 1) * 10_000, v }).collect();
+        // Linear ramp y(t_s) = 10 + 2 * t_s at t=10, 20, 30, 40s -> predict_linear(+60s at t=40s) = 10 + 2*100 = 210.
+        let lin_samples: Vec<Sample> = (1..=4).map(|i| Sample { t: i * 10_000, v: 10.0 + 2.0 * (i * 10) as f64 }).collect();
+        // Counter with 2 resets and 4 value changes (two consecutive NaNs do not count as a change).
+        let flappy: Vec<Sample> = [(10, 5.), (20, 5.), (30, 10.), (40, 2.), (50, 8.), (60, 1.), (70, f64::NAN), (80, f64::NAN)]
+            .into_iter().map(|(s, v)| Sample { t: s * 1000, v }).collect();
+        // Constant series for zscore_over_time == 0.
+        let flat: Vec<Sample> = (1..=4).map(|i| Sample { t: i * 10_000, v: 42.0 }).collect();
+        s.append("t", &[
+            SeriesData { labels: lbl(&[("__name__", "m"), ("k", "mad")]), samples: mad_samples },
+            SeriesData { labels: lbl(&[("__name__", "m"), ("k", "lin")]), samples: lin_samples },
+            SeriesData { labels: lbl(&[("__name__", "m"), ("k", "flap")]), samples: flappy },
+            SeriesData { labels: lbl(&[("__name__", "m"), ("k", "flat")]), samples: flat },
+        ]);
+        s.flush("t").unwrap();
+
+        assert_vals(&at(&s, "mad_over_time(m{k=\"mad\"}[2m])", 70), &[(&[("k", "mad")], 1.0)]);
+        assert_vals(&at(&s, "median_over_time(m{k=\"mad\"}[2m])", 70), &[(&[("k", "mad")], 2.0)]);
+        assert_vals(&at(&s, "quantile_over_time(0.5, m{k=\"mad\"}[2m])", 70), &[(&[("k", "mad")], 2.0)]);
+        assert_vals(
+            &at(&s, "quantiles_over_time(\"q\", 0, 0.5, 1, m{k=\"mad\"}[2m])", 70),
+            &[(&[("k", "mad"), ("q", "0")], 1.0), (&[("k", "mad"), ("q", "0.5")], 2.0), (&[("k", "mad"), ("q", "1")], 9.0)],
+        );
+        assert_vals(&at(&s, "predict_linear(m{k=\"lin\"}[1m], 60)", 40), &[(&[("k", "lin")], 210.0)]);
+        assert_vals(&at(&s, "changes(m{k=\"flap\"}[2m])", 80), &[(&[("k", "flap")], 5.0)]);
+        assert_vals(&at(&s, "resets(m{k=\"flap\"}[2m])", 80), &[(&[("k", "flap")], 2.0)]);
+        assert_vals(&at(&s, "zscore_over_time(m{k=\"flat\"}[1m])", 40), &[(&[("k", "flat")], 0.0)]);
+        assert_vals(&at(&s, "share_gt_over_time(m{k=\"mad\"}[2m], 2)", 70), &[(&[("k", "mad")], 3.0 / 7.0)]);
+        assert_vals(&at(&s, "share_le_over_time(m{k=\"mad\"}[2m], 2)", 70), &[(&[("k", "mad")], 4.0 / 7.0)]);
+
+        // holt_winters == double_exponential_smoothing on exact ramp: exact linear ramp tracks perfectly!
+        assert_vals(&at(&s, "holt_winters(m{k=\"lin\"}[1m], 0.5, 0.5)", 40), &[(&[("k", "lin")], 90.0)]);
+        assert_vals(&at(&s, "double_exponential_smoothing(m{k=\"lin\"}[1m], 0.5, 0.5)", 40), &[(&[("k", "lin")], 90.0)]);
+
+        // Verify prepared_range matches generic_range bit-for-bit for new single-arg range functions.
+        for src in [
+            "sum(mad_over_time(m{k=\"mad\"}[40s]))",
+            "avg(median_over_time(m{k=\"mad\"}[40s]))",
+            "max(zscore_over_time(m{k=\"mad\"}[40s]))",
+            "sum(changes(m{k=\"flap\"}[40s]))",
+            "sum(resets(m{k=\"flap\"}[40s]))",
+        ] {
+            let q = parse(src).unwrap();
+            let ev = Eval::fetch(&s, "t", &q, 10_000, 80_000).unwrap();
+            let expected = generic_range(&ev, 10_000, 80_000, 10_000);
+            let actual = prepared_range::evaluate(&s, "t", &q, 10_000, 80_000, 10_000, &s.query_memory()).unwrap().unwrap();
+            assert_range_bits(&actual, &expected);
+        }
+    }
+
+    #[test]
+    fn metricsql_range_transforms() {
+        let s = MetricsStore::new(MemBucket::new(), EngineConfig::default(), 4 << 20);
+        // Points at 0s, 60s, 120s, 180s with values 10, 20, 30, 40.
+        let samples = vec![
+            Sample { t: 0, v: 10.0 },
+            Sample { t: 60_000, v: 20.0 },
+            Sample { t: 120_000, v: 30.0 },
+            Sample { t: 180_000, v: 40.0 },
+        ];
+        s.append("t", &[SeriesData { labels: lbl(&[("__name__", "val"), ("h", "1")]), samples }]);
+        s.flush("t").unwrap();
+
+        let vals = |q: &str| -> Vec<f64> {
+            let r = range(&s, q, 0, 180, 60);
+            assert_eq!(r.len(), 1, "{q}");
+            r[0].1.iter().map(|&(_, v)| v).collect()
+        };
+        let approx = |a: &[f64], b: &[f64]| {
+            assert_eq!(a.len(), b.len(), "{a:?} vs {b:?}");
+            for (x, y) in a.iter().zip(b) { assert!((x - y).abs() < 1e-9, "{a:?} vs {b:?}"); }
+        };
+
+        approx(&vals("smooth_exponential(val, 0.5)"), &[10.0, 15.0, 22.5, 31.25]);
+        approx(&vals("smooth_exponential(val, 1)"), &[10.0, 20.0, 30.0, 40.0]);
+        approx(&vals("range_avg(val)"), &[25.0, 25.0, 25.0, 25.0]);
+        approx(&vals("range_min(val)"), &[10.0, 10.0, 10.0, 10.0]);
+        approx(&vals("range_max(val)"), &[40.0, 40.0, 40.0, 40.0]);
+        approx(&vals("range_median(val)"), &[25.0, 25.0, 25.0, 25.0]);
+        approx(&vals("range_quantile(0.75, val)"), &[32.5, 32.5, 32.5, 32.5]);
+        let sd = 125.0_f64.sqrt();
+        approx(&vals("range_stddev(val)"), &[sd, sd, sd, sd]);
+        // Composable inside arithmetic expressions (O(T), evaluated once).
+        approx(&vals("val - range_avg(val)"), &[-15.0, -5.0, 5.0, 15.0]);
+        approx(&vals("running_sum(val)"), &[10.0, 30.0, 60.0, 100.0]);
+        approx(&vals("running_avg(val)"), &[10.0, 15.0, 20.0, 25.0]);
+        approx(&vals("running_min(val)"), &[10.0, 10.0, 10.0, 10.0]);
+        approx(&vals("running_max(val)"), &[10.0, 20.0, 30.0, 40.0]);
+
+        // Nested inside a subquery: (0, 180] has 60(20), 120(30), 180(40) -> 32.5; (-60, 180] includes 0(10) -> 31.25.
+        assert_vals(&at(&s, "max_over_time(smooth_exponential(val, 0.5)[3m:1m])", 180), &[(&[("h", "1")], 32.5)]);
+        assert_vals(&at(&s, "max_over_time(smooth_exponential(val, 0.5)[4m:1m])", 180), &[(&[("h", "1")], 31.25)]);
+        // Instant query single-point behavior.
+        assert_vals(&at(&s, "range_avg(val)", 180), &[(&[("h", "1")], 40.0)]);
     }
 
 }

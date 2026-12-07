@@ -43,7 +43,7 @@ pub(super) fn evaluate(
     store: &MetricsStore, tenant: &str, q: &Query, start: i64, end: i64, step: i64,
     memory: &QueryMemory,
 ) -> Result<Option<Vec<RangeSeries>>, String> {
-    if let Expr::Bin { op: BinOp::Div, lhs, rhs, .. } = &q.expr
+    if let Expr::Bin { op: BinOp::Div, matching: None, lhs, rhs, .. } = &q.expr
         && is_sum_rate(lhs) && is_sum_rate(rhs)
     {
         let denominators = memory.scoped();

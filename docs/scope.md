@@ -7,7 +7,7 @@ compressed projection/matching.
 
 | Interface | Current scope | Outside current scope |
 |---|---|---|
-| Metrics | Prometheus remote-write v1/v2, text and OTLP/JSON ingest; selectors, arithmetic, common aggregations, rates, classic histogram quantiles | Full PromQL, recording/alerting rules, Alertmanager delivery, configured remote-read sources |
+| Metrics | Prometheus remote-write v1/v2, text and OTLP/JSON ingest; selectors, arithmetic, vector matching (`on`/`ignoring`/`group_left`/`group_right`), set operators (`and`/`or`/`unless`), subqueries, expression offsets, aggregations, rates, classic histogram quantiles, and statistical/anomaly functions (`quantile`/`mad`/`zscore`/`outliers_mad`/`outliers_iqr`, `predict_linear`, `holt_winters`, `smooth_exponential`, `range_*`, `running_*`) | Full PromQL/MetricsQL, `@` modifier, recording/alerting rules, Alertmanager delivery, configured remote-read sources |
 | Logs | Loki push, OTLP/JSON and NDJSON; stream/field filters, projection, aggregates, SQL, ranked BM25 and optional `VEC1` hybrid semantic search | Full LogQL, live tail, pattern/line-format pipelines |
 | Traces | OTLP/HTTP JSON or protobuf; trace lookup, span trees, resource/span filters, Tempo JSON/protobuf responses | Full TraceQL, structural operators and TraceQL metrics |
 | SQL addon | Read-only SQL over logs, metrics and spans, text predicates, ranked log and vector search | Fleet SQL vector namespace queries. See [SQL schemas and limits](sql-datafusion.md) |

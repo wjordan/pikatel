@@ -13,7 +13,7 @@ fn constant(expr: &Expr) -> Option<f64> {
 }
 
 pub(super) fn evaluate(ev: &Eval<'_>, start: i64, end: i64, step: i64) -> Result<Option<Vec<RangeSeries>>, String> {
-    let Expr::Bin { op, ret_bool, lhs, rhs } = &ev.q.expr else { return Ok(None) };
+    let Expr::Bin { op, ret_bool, matching: None, lhs, rhs } = &ev.q.expr else { return Ok(None) };
     if !op.is_cmp() { return Ok(None); }
     let (id, scalar, reversed) = match (lhs.as_ref(), rhs.as_ref()) {
         (Expr::Sel(id), rhs) => match constant(rhs) {
@@ -108,7 +108,7 @@ mod tests {
             "2 <= probe", "probe == 0", "probe != bool 3",
         ] {
             let q = parse(source).unwrap();
-            let ev = Eval { q: &q, data: vec![data.clone()], memory: QueryMemory::new(Budget::new(8 << 20)), _workspace: None };
+            let ev = Eval { q: &q, data: vec![data.clone()], subqueries: Vec::new(), range_transforms: Vec::new(), memory: QueryMemory::new(Budget::new(8 << 20)), _workspace: None };
             let expected = generic_range(&ev, 0, 780_000, 15_000);
             assert_range_bits(&evaluate(&ev, 0, 780_000, 15_000).unwrap().unwrap(), &expected);
         }
@@ -119,7 +119,7 @@ mod tests {
         let q = parse("probe >= bool 2").unwrap();
         let data = (0..384).rev().map(|i| series("probe", &format!("h{i}"), &[(0, i as f64), (1_000, -1.), (2_000, 3.)])).collect();
         let budget = Budget::new(32 << 20);
-        let ev = Eval { q: &q, data: vec![data], memory: QueryMemory::new(budget.clone()), _workspace: None };
+        let ev = Eval { q: &q, data: vec![data], subqueries: Vec::new(), range_transforms: Vec::new(), memory: QueryMemory::new(budget.clone()), _workspace: None };
         assert_range_bits(&evaluate(&ev, 0, 3_000, 1_000).unwrap().unwrap(), &generic_range(&ev, 0, 3_000, 1_000));
         drop(ev);
         assert_eq!(budget.used(), 0);
@@ -129,7 +129,7 @@ mod tests {
     fn bool_name_collisions_merge_disjoint_points_and_reject_overlaps() {
         let q = parse("{__name__=~\"a|b\"} > bool 0").unwrap();
         let mut ev = Eval { q: &q, data: vec![vec![series("a", "h", &[(0,1.)]), series("b", "h", &[(300_000,2.)])]],
-            memory: QueryMemory::new(Budget::new(1 << 20)), _workspace: None };
+            subqueries: Vec::new(), range_transforms: Vec::new(), memory: QueryMemory::new(Budget::new(1 << 20)), _workspace: None };
         assert_range_bits(&evaluate(&ev, 0, 300_000, 300_000).unwrap().unwrap(), &generic_range(&ev, 0, 300_000, 300_000));
         ev.data[0][1].samples[0].t = 0;
         assert!(evaluate(&ev, 0, 0, 1).unwrap_err().contains("same labelset"));
@@ -139,19 +139,19 @@ mod tests {
     fn bounded_output_and_timestamp_edges() {
         let q = parse("probe > 0").unwrap();
         let budget = Budget::new(128);
-        let ev = Eval { q: &q, data: vec![vec![series("probe", "h", &[(0,1.)])]], memory: QueryMemory::new(budget.clone()), _workspace: None };
+        let ev = Eval { q: &q, data: vec![vec![series("probe", "h", &[(0,1.)])]], subqueries: Vec::new(), range_transforms: Vec::new(), memory: QueryMemory::new(budget.clone()), _workspace: None };
         assert!(evaluate(&ev, 0, 0, 1).unwrap_err().starts_with("resource exhausted:"));
         drop(ev); assert_eq!(budget.used(), 0);
         for source in ["probe > 0", "probe offset -1s > 0", "probe offset 1s > 0"] {
             let q = parse(source).unwrap();
             let ev = Eval { q: &q, data: vec![vec![series("probe", "h", &[(i64::MIN,1.), (i64::MAX,2.)])]],
-                memory: QueryMemory::new(Budget::new(1 << 20)), _workspace: None };
+                subqueries: Vec::new(), range_transforms: Vec::new(), memory: QueryMemory::new(Budget::new(1 << 20)), _workspace: None };
             assert!(evaluate(&ev, i64::MAX - 1, i64::MAX, 1).is_ok());
             assert!(evaluate(&ev, i64::MIN, i64::MIN + 1, 1).is_ok());
             assert!(evaluate(&ev, 0, 1, 0).is_err());
         }
         let q = parse("probe > time()").unwrap();
-        let ev = Eval { q: &q, data: vec![], memory: QueryMemory::new(Budget::new(1024)), _workspace: None };
+        let ev = Eval { q: &q, data: vec![], subqueries: Vec::new(), range_transforms: Vec::new(), memory: QueryMemory::new(Budget::new(1024)), _workspace: None };
         assert!(evaluate(&ev, 0, 1, 1).unwrap().is_none());
     }
 }
