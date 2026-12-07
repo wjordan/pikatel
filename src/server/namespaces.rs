@@ -169,6 +169,7 @@ struct Query {
     rank_by: Option<(String, String, Value)>,
     vector: Option<Value>,
     query: Option<String>,
+    semantic: Option<String>,
     filters: Option<Value>,
     top_k: Option<usize>,
 }
@@ -181,26 +182,45 @@ pub(super) fn query(
 ) -> Result<String, String> {
     let req: Query = serde_json::from_slice(body).map_err(|e| e.to_string())?;
     let predicate = req.filters.as_ref().map(filter).transpose()?;
+    let embed_text = |text: &str| -> Result<Vec<f32>, String> {
+        let model = store
+            .embedder()
+            .ok_or_else(|| "semantic search requires --embed-model-dir".to_string())?;
+        let mut buf = vec![0.0f32; model.dim];
+        model.embed_str(text, &mut buf);
+        Ok(buf)
+    };
     let v;
-    let rank = match (&req.rank_by, &req.vector, &req.query) {
-        (Some((col, op, value)), None, None)
+    let rank = match (&req.rank_by, &req.vector, &req.query, &req.semantic) {
+        (Some((col, op, value)), None, None, None)
             if col == "vector" && op.eq_ignore_ascii_case("ann") =>
         {
             v = vector(value)?;
             VectorRank::Ann(&v, 8)
         }
-        (Some((col, op, value)), None, None)
+        (Some((col, op, value)), None, None, None)
             if matches!(col.as_str(), "text" | "_msg") && op.eq_ignore_ascii_case("bm25") =>
         {
             VectorRank::Bm25(value.as_str().ok_or("BM25 requires query text")?)
         }
-        (None, Some(value), None) => {
+        (Some((col, op, value)), None, None, None)
+            if matches!(col.as_str(), "text" | "_msg") && op.eq_ignore_ascii_case("semantic") =>
+        {
+            let text = value.as_str().ok_or("semantic ranking requires query text")?;
+            v = embed_text(text)?;
+            VectorRank::Ann(&v, 8)
+        }
+        (None, Some(value), None, None) => {
             v = vector(value)?;
             VectorRank::Ann(&v, 8)
         }
-        (None, None, Some(q)) => VectorRank::Bm25(q),
-        (None, None, None) => VectorRank::FilterOnly,
-        _ => return Err("expected one ANN vector or BM25 text ranking".into()),
+        (None, None, Some(q), None) => VectorRank::Bm25(q),
+        (None, None, None, Some(q)) => {
+            v = embed_text(q)?;
+            VectorRank::Ann(&v, 8)
+        }
+        (None, None, None, None) => VectorRank::FilterOnly,
+        _ => return Err("expected one ANN vector, semantic, or BM25 text ranking".into()),
     };
     let mut rows = store.query_for_tenant(
         tenant,

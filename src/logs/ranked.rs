@@ -2,9 +2,13 @@
 use super::*;
 use crate::cache::CacheRef;
 use crate::text::ranked_index::{CorpusStats, FieldPostings, Index, Query, RowTerms};
+use log_object::vector_index::{
+    BYOV_COLUMN, QuantizedQuery, VectorDirectory, VectorFieldRange, VectorIndex, chunk_spans,
+    quantize_f32_i8, score_row_byov,
+};
 use std::cmp::Ordering;
 
-/// Reciprocal rank fusion: a row at 1-based rank `r` of a field's list earns `1 / (60 + r)`.
+/// Reciprocal rank fusion: a row at 1-based rank `r` of a selector's list earns `weight / (60 + r)`.
 const FUSION_RANK_CONSTANT: f64 = 60.0;
 
 /// Several fields ranked over one snapshot and fused by reciprocal rank.
@@ -17,6 +21,55 @@ pub struct FusedQuery<'a> {
     /// Return each hit's labels and whole entry.
     pub rows: bool,
     /// `(count, chars)`: per field, the windows of each hit that best cover the query.
+    pub passages: Option<(usize, usize)>,
+}
+
+/// One ranked selector in a hybrid fused log search.
+#[derive(Clone, Copy)]
+pub enum FusedSelector<'a> {
+    Bm25 {
+        /// `None` ranks the aggregate index (message plus all logical fields).
+        field: Option<Bm25Field<'a>>,
+        query: &'a str,
+        weight: f64,
+    },
+    Semantic {
+        field: Bm25Field<'a>,
+        query: &'a str,
+        weight: f64,
+    },
+    Vector {
+        field: Bm25Field<'a>,
+        query: &'a [f32],
+        weight: f64,
+    },
+}
+
+impl<'a> FusedSelector<'a> {
+    pub fn field(&self) -> Option<Bm25Field<'a>> {
+        match *self {
+            Self::Bm25 { field, .. } => field,
+            Self::Semantic { field, .. } | Self::Vector { field, .. } => Some(field),
+        }
+    }
+
+    pub fn weight(&self) -> f64 {
+        match *self {
+            Self::Bm25 { weight, .. } | Self::Semantic { weight, .. } | Self::Vector { weight, .. } => weight,
+        }
+    }
+}
+
+/// Lexical, semantic and BYOV selectors ranked over one snapshot and fused by weighted reciprocal rank.
+pub struct HybridFusedQuery<'a> {
+    pub selectors: &'a [FusedSelector<'a>],
+    pub time: (i64, i64),
+    /// Hits each selector contributes.
+    pub depth: usize,
+    pub limit: usize,
+    /// Return each hit's labels and whole entry.
+    pub rows: bool,
+    /// `(count, chars)`: per selector, best covering windows (lexical) or winning chunk spans (semantic).
     pub passages: Option<(usize, usize)>,
 }
 
@@ -58,6 +111,9 @@ struct DiskLayout {
     layout: Layout,
     index: Option<FieldPostings>,
     fields: BTreeMap<String, FieldPostings>,
+    vectors: VectorDirectory,
+    line_equals_aggregate: bool,
+    has_byov_col: bool,
     ids: Vec<u8>,
     duplicates: HashSet<usize>,
 }
@@ -73,9 +129,20 @@ impl DiskLayout {
     fn postings(&self, field: Option<Bm25Field<'_>>) -> Option<FieldPostings> {
         match field {
             None => self.index,
-            Some(Bm25Field::Line) => self.fields.get("").copied(),
+            Some(Bm25Field::Line) => self
+                .fields
+                .get("")
+                .copied()
+                .or_else(|| self.line_equals_aggregate.then_some(self.index).flatten()),
             Some(Bm25Field::Field(name)) if !name.is_empty() => self.fields.get(name).copied(),
             Some(_) => None,
+        }
+    }
+    fn vector_field(&self, field: Bm25Field<'_>) -> Option<VectorFieldRange> {
+        match field {
+            Bm25Field::Line => self.vectors.fields.get("").copied(),
+            Bm25Field::Field(name) if !name.is_empty() => self.vectors.fields.get(name).copied(),
+            Bm25Field::Field(_) => None,
         }
     }
 }
@@ -120,6 +187,55 @@ impl Scorer {
             .map(|bytes| Index::open(bytes))
             .transpose()
     }
+}
+
+fn field_text<'a>(entry: &'a LogEntry, field: Bm25Field<'_>) -> &'a str {
+    match field {
+        Bm25Field::Line => entry.line.as_str(),
+        Bm25Field::Field(name) => entry.fields.get(name).unwrap_or(""),
+    }
+}
+
+fn trim_chars(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((idx, _)) => &text[..idx],
+        None => text,
+    }
+}
+
+fn score_entry_chunks(
+    entry: &LogEntry,
+    field: Bm25Field<'_>,
+    chunk_chars: usize,
+    model: &crate::text::Model2VecWeights,
+    query: &QuantizedQuery,
+    embed_buf: &mut [f32],
+    q_scratch: &mut Vec<i8>,
+) -> Option<(f64, (u32, u32))> {
+    let text = field_text(entry, field);
+    if text.is_empty() {
+        return None;
+    }
+    let mut best = f32::NEG_INFINITY;
+    let mut best_span = (0u32, 0u32);
+    for (start, len) in chunk_spans(text, chunk_chars) {
+        if !model.embed_str(&text[start..start + len], embed_buf) {
+            continue;
+        }
+        q_scratch.clear();
+        let (min_val, scale, sum_x) = quantize_f32_i8(embed_buf, q_scratch);
+        let raw_q: &[u8] = unsafe {
+            std::slice::from_raw_parts(q_scratch.as_ptr() as *const u8, q_scratch.len())
+        };
+        let sim = query.cosine(min_val, scale, sum_x, raw_q);
+        if sim > best {
+            best = sim;
+            if let (Ok(s), Ok(l)) = (u32::try_from(start), u32::try_from(len)) {
+                best_span = (s, l);
+            }
+        }
+    }
+    (best.is_finite() && best > 0.0).then_some((best as f64, best_span))
 }
 
 fn analyze(query: &Query, entry: &LogEntry, field: Option<Bm25Field<'_>>) -> RowTerms {
@@ -272,6 +388,9 @@ impl LogsStore {
             .load_typed_accounted(&key, 0, |charge| {
                 let mut view = self.open_object(om)?;
                 let directory = view.ranked_fields()?;
+                let vectors = view.vector_fields()?;
+                let line_equals_aggregate = view.logical_fields_empty()?;
+                let has_byov_col = view.has_stored_column(BYOV_COLUMN);
                 let index = match directory.aggregate {
                     Some(aggregate) => Some(aggregate),
                     None => view
@@ -302,7 +421,16 @@ impl LogsStore {
                     .fields
                     .keys()
                     .map(|k| k.capacity() + 2 * std::mem::size_of::<(String, FieldPostings)>())
-                    .sum::<usize>();
+                    .sum::<usize>()
+                    .saturating_add(
+                        vectors
+                            .fields
+                            .keys()
+                            .map(|k| {
+                                k.capacity() + 2 * std::mem::size_of::<(String, VectorFieldRange)>()
+                            })
+                            .sum::<usize>(),
+                    );
                 let size = size.saturating_add(fields_size);
                 self.cache.reserve_construction(
                     charge,
@@ -393,6 +521,9 @@ impl LogsStore {
                         layout,
                         index,
                         fields: directory.fields,
+                        vectors,
+                        line_equals_aggregate,
+                        has_byov_col,
                         ids,
                         duplicates,
                     },
@@ -549,41 +680,420 @@ impl LogsStore {
         input: &str,
         request: &FusedQuery<'_>,
     ) -> Result<Vec<FusedLogHit>, StoreError> {
-        let query = Query::new(input);
-        if query.is_empty() || request.limit.min(request.depth) == 0 || request.time.0 > request.time.1 {
+        let selectors: Vec<_> = request
+            .fields
+            .iter()
+            .map(|&field| FusedSelector::Bm25 {
+                field: Some(field),
+                query: input,
+                weight: 1.0,
+            })
+            .collect();
+        self.fused_search(
+            tenant,
+            &HybridFusedQuery {
+                selectors: &selectors,
+                time: request.time,
+                depth: request.depth,
+                limit: request.limit,
+                rows: request.rows,
+                passages: request.passages,
+            },
+        )
+    }
+
+    fn disk_vector_index(
+        &self,
+        om: &ObjMeta,
+        disk: &DiskLayout,
+        range: VectorFieldRange,
+    ) -> Result<CacheRef<Vec<u8>>, String> {
+        let key = format!("vector-field:{}:{}:{}:{}", om.size, range.offset, range.len, om.key);
+        let (bytes, _) = self
+            .cache
+            .load_typed_accounted(&key, range.len as u64, |_| {
+                let bytes = self.ranked_bytes(om, range.offset, range.len)?;
+                let index = VectorIndex::open(&bytes)?;
+                if index.rows() != disk.layout.times.len() {
+                    return Err("vector index and object sizes disagree".into());
+                }
+                let size = bytes.capacity();
+                Ok((bytes, size))
+            })?;
+        Ok(bytes)
+    }
+
+    /// Ranks rows by MaxSim cosine similarity over chunk vectors for one field across `segments`.
+    /// Uses `VEC1` sections when present and matching, falling back to on-the-fly chunk embedding
+    /// for unflushed head rows or older unindexed objects when `embedder` is provided.
+    fn rank_vector(
+        &self,
+        segments: &[Segment],
+        field: Bm25Field<'_>,
+        query: &QuantizedQuery,
+        embedder: Option<&crate::text::Model2VecWeights>,
+        time: (i64, i64),
+        top_k: usize,
+    ) -> Result<(Vec<Candidate>, HashMap<(usize, usize), (u32, u32, f64)>), String> {
+        let mut candidates = Vec::new();
+        let mut spans: HashMap<(usize, usize), (u32, u32, f64)> = HashMap::new();
+        let mut scratch = self.ranked_reserve(0)?;
+        let mut floor: Option<Candidate> = None;
+        let mut next_cut = top_k.saturating_mul(2).max(64);
+        let fallback_chunk_chars = self.vector_chunk_chars() as usize;
+        let expected_fp = embedder.map(|m| m.fingerprint);
+
+        let mut push_candidate = |src: usize,
+                                  row: usize,
+                                  t: i64,
+                                  score: f64,
+                                  span: (u32, u32),
+                                  candidates: &mut Vec<Candidate>,
+                                  spans: &mut HashMap<(usize, usize), (u32, u32, f64)>,
+                                  floor: &mut Option<Candidate>,
+                                  next_cut: &mut usize|
+         -> Result<(), String> {
+            if !score.is_finite() || score <= 0.0 {
+                return Ok(());
+            }
+            let candidate = Candidate { score, t, src, row };
+            if floor.is_some_and(|f| candidate.compare(&f) == Ordering::Greater) {
+                return Ok(());
+            }
+            if candidates.len() == candidates.capacity() {
+                let more = candidates.capacity().max(4);
+                scratch.absorb(
+                    self.ranked_reserve(more.saturating_mul(std::mem::size_of::<Candidate>()))?,
+                );
+                candidates
+                    .try_reserve_exact(more)
+                    .map_err(|e| e.to_string())?;
+            }
+            candidates.push(candidate);
+            spans.insert((src, row), (span.0, span.1, score));
+            if candidates.len() >= *next_cut {
+                *floor = Some(Candidate::cut(candidates, top_k));
+                *next_cut = candidates.len().saturating_mul(2).max(64);
+            }
+            Ok(())
+        };
+
+        let mut embed_buf = vec![0.0f32; query.dim];
+        let mut q_scratch: Vec<i8> = Vec::with_capacity(query.dim);
+        let field_key = match field {
+            Bm25Field::Line => "",
+            Bm25Field::Field(name) => name,
+        };
+
+        for (src, segment) in segments.iter().enumerate() {
+            let layout = segment.source.layout();
+            match &segment.source {
+                Source::Disk(om, disk) => {
+                    if om.max_t < time.0 || om.min_t > time.1 {
+                        continue;
+                    }
+                    let indexed_match = disk.vector_field(field).filter(|_| {
+                        disk.vectors.dim as usize == query.dim
+                            && expected_fp.is_none_or(|fp| disk.vectors.model_fingerprint == fp)
+                    });
+                    if let Some(range) = indexed_match {
+                        let bytes = self
+                            .disk_vector_index(om, disk, range)
+                            .map_err(|e| format!("{}: {e}", om.key))?;
+                        let index = VectorIndex::open(&bytes)?;
+                        let scored = index.score_rows(query, |row| {
+                            !segment.excluded.contains(&row)
+                                && time.0 <= layout.times[row]
+                                && layout.times[row] <= time.1
+                        })?;
+                        for (row, sim, span) in scored {
+                            push_candidate(
+                                src,
+                                row,
+                                layout.times[row],
+                                sim as f64,
+                                span,
+                                &mut candidates,
+                                &mut spans,
+                                &mut floor,
+                                &mut next_cut,
+                            )?;
+                        }
+                    } else if embedder.is_some() || disk.has_byov_col {
+                        let mut view = self.open_object(om)?;
+                        let blocks: Vec<_> = (0..view.blocks.len())
+                            .filter(|&b| {
+                                view.blocks[b].max_t >= time.0 && view.blocks[b].min_t <= time.1
+                            })
+                            .collect();
+                        for batch in blocks.chunks(16) {
+                            let mut err = Ok(());
+                            let mut block_ids = batch.iter().copied();
+                            self.read_blocks(om, &mut view, batch, None, None, &mut |_, entries, _| {
+                                let b = block_ids.next().unwrap();
+                                let first = layout.blocks[b].first;
+                                for (i, entry) in entries.iter().enumerate() {
+                                    let row = first + i;
+                                    let t = layout.times[row];
+                                    if segment.excluded.contains(&row) || t < time.0 || t > time.1 {
+                                        continue;
+                                    }
+                                    let scored = match embedder {
+                                        Some(model) => Ok(score_entry_chunks(
+                                            entry,
+                                            field,
+                                            fallback_chunk_chars,
+                                            model,
+                                            query,
+                                            &mut embed_buf,
+                                            &mut q_scratch,
+                                        )),
+                                        None => score_row_byov(
+                                            entry.fields.byov_bytes(),
+                                            field_key,
+                                            query,
+                                        ),
+                                    };
+                                    match scored {
+                                        Ok(Some((sim, span))) => {
+                                            err = push_candidate(
+                                                src,
+                                                row,
+                                                t,
+                                                sim,
+                                                span,
+                                                &mut candidates,
+                                                &mut spans,
+                                                &mut floor,
+                                                &mut next_cut,
+                                            );
+                                            if err.is_err() {
+                                                return false;
+                                            }
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => {
+                                            err = Err(e);
+                                            return false;
+                                        }
+                                    }
+                                }
+                                true
+                            })?;
+                            err?;
+                        }
+                    } else if disk.vector_field(field).is_some()
+                        && disk.vectors.dim as usize != query.dim
+                    {
+                        return Err(format!(
+                            "vector query dimension {} does not match index dimension {}",
+                            query.dim, disk.vectors.dim
+                        ));
+                    }
+                }
+                Source::Head(_, entries) => {
+                    for (row, entry) in entries.iter().enumerate() {
+                        let t = layout.times[row];
+                        if segment.excluded.contains(&row) || t < time.0 || t > time.1 {
+                            continue;
+                        }
+                        let scored = match embedder {
+                            Some(model) => score_entry_chunks(
+                                entry,
+                                field,
+                                fallback_chunk_chars,
+                                model,
+                                query,
+                                &mut embed_buf,
+                                &mut q_scratch,
+                            ),
+                            None => score_row_byov(entry.fields.byov_bytes(), field_key, query)?,
+                        };
+                        if let Some((sim, span)) = scored {
+                            push_candidate(
+                                src,
+                                row,
+                                t,
+                                sim,
+                                span,
+                                &mut candidates,
+                                &mut spans,
+                                &mut floor,
+                                &mut next_cut,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+
+        if candidates.len() > top_k {
+            Candidate::cut(&mut candidates, top_k);
+        }
+        candidates.sort_unstable_by(Candidate::compare);
+        Ok((candidates, spans))
+    }
+
+    /// Evaluates lexical BM25, built-in semantic and BYOV selectors over one tenant snapshot,
+    /// combining them by weighted reciprocal rank (`weight / (60 + rank)`).
+    pub fn fused_search(
+        &self,
+        tenant: &str,
+        request: &HybridFusedQuery<'_>,
+    ) -> Result<Vec<FusedLogHit>, StoreError> {
+        if request.selectors.is_empty()
+            || request.limit.min(request.depth) == 0
+            || request.time.0 > request.time.1
+        {
             return Ok(Vec::new());
         }
+        enum Prepared<'a> {
+            Bm25 {
+                field: Option<Bm25Field<'a>>,
+                query: Query,
+                weight: f64,
+            },
+            Vector {
+                field: Bm25Field<'a>,
+                query: Option<QuantizedQuery>,
+                embedder: Option<Arc<crate::text::Model2VecWeights>>,
+                weight: f64,
+            },
+        }
+        let mut prepared = Vec::with_capacity(request.selectors.len());
+        let mut any_active = false;
+        for &selector in request.selectors {
+            let weight = selector.weight();
+            if !weight.is_finite() || weight <= 0.0 {
+                return Err(StoreError::Corrupt(
+                    "selector weight must be a positive finite number".into(),
+                ));
+            }
+            match selector {
+                FusedSelector::Bm25 { field, query, weight } => {
+                    let q = Query::new(query);
+                    if !q.is_empty() {
+                        any_active = true;
+                    }
+                    prepared.push(Prepared::Bm25 {
+                        field,
+                        query: q,
+                        weight,
+                    });
+                }
+                FusedSelector::Semantic { field, query, weight } => {
+                    let model = self.embedder().ok_or_else(|| {
+                        StoreError::Corrupt(
+                            "semantic search requires --embed-model-dir".into(),
+                        )
+                    })?;
+                    let mut buf = vec![0.0f32; model.dim];
+                    let q = model.embed_str(query, &mut buf).then(|| {
+                        any_active = true;
+                        QuantizedQuery::from_f32(&buf)
+                    });
+                    prepared.push(Prepared::Vector {
+                        field,
+                        query: q,
+                        embedder: Some(model),
+                        weight,
+                    });
+                }
+                FusedSelector::Vector { field, query, weight } => {
+                    if query.is_empty() || query.iter().any(|x| !x.is_finite()) {
+                        return Err(StoreError::Corrupt(
+                            "vector query must be a nonempty array of finite numbers".into(),
+                        ));
+                    }
+                    any_active = true;
+                    prepared.push(Prepared::Vector {
+                        field,
+                        query: Some(QuantizedQuery::from_f32(query)),
+                        embedder: None,
+                        weight,
+                    });
+                }
+            }
+        }
+        if !any_active {
+            return Ok(Vec::new());
+        }
+
         let filter = RankedLogFilter {
             time: request.time,
             matchers: &[],
             attribute: None,
         };
+        enum PassageSource {
+            Lexical(Option<CorpusStats>),
+            Vector(HashMap<(usize, usize), (u32, u32, f64)>),
+        }
+
         self.with_snapshot(tenant, |objects, streams| {
             let segments = self.open_segments(tenant, objects, streams)?;
             let _fusion_charge = self.ranked_reserve(
-                request
-                    .fields
+                prepared
                     .len()
                     .saturating_mul(request.depth)
                     .saturating_mul(2 * std::mem::size_of::<(Candidate, [u8; 32], f64)>()),
             )?;
             let mut fused: Vec<(Candidate, [u8; 32], f64)> = Vec::new();
             let mut slot = HashMap::new();
-            let mut stats = Vec::with_capacity(request.fields.len());
-            for &field in request.fields {
-                let scorers = self.scorers(&segments, &query, Some(field))?;
-                let (candidates, corpus) =
-                    self.rank(&segments, &scorers, &query, &filter, request.depth)?;
-                let ordered = self.ordered_refs(tenant, &segments, &candidates, request.depth)?;
-                for (rank, (c, id)) in ordered.into_iter().enumerate() {
-                    let gain = 1.0 / (FUSION_RANK_CONSTANT + (rank + 1) as f64);
-                    let at = *slot.entry((c.src, c.row)).or_insert(fused.len());
-                    match fused.get_mut(at) {
-                        Some(hit) => hit.2 += gain,
-                        None => fused.push((c, id, gain)),
+            let mut passage_sources = Vec::with_capacity(prepared.len());
+
+            for sel in &prepared {
+                match sel {
+                    Prepared::Bm25 { field, query, weight } => {
+                        if query.is_empty() {
+                            passage_sources.push(PassageSource::Lexical(None));
+                            continue;
+                        }
+                        let scorers = self.scorers(&segments, query, *field)?;
+                        let (candidates, corpus) =
+                            self.rank(&segments, &scorers, query, &filter, request.depth)?;
+                        let ordered =
+                            self.ordered_refs(tenant, &segments, &candidates, request.depth)?;
+                        for (rank, (c, id)) in ordered.into_iter().enumerate() {
+                            let gain = *weight / (FUSION_RANK_CONSTANT + (rank + 1) as f64);
+                            let at = *slot.entry((c.src, c.row)).or_insert(fused.len());
+                            match fused.get_mut(at) {
+                                Some(hit) => hit.2 += gain,
+                                None => fused.push((c, id, gain)),
+                            }
+                        }
+                        passage_sources.push(PassageSource::Lexical(Some(corpus)));
+                    }
+                    Prepared::Vector {
+                        field,
+                        query,
+                        embedder,
+                        weight,
+                    } => {
+                        let Some(q) = query.as_ref() else {
+                            passage_sources.push(PassageSource::Vector(HashMap::new()));
+                            continue;
+                        };
+                        let (candidates, spans) = self.rank_vector(
+                            &segments,
+                            *field,
+                            q,
+                            embedder.as_deref(),
+                            request.time,
+                            request.depth,
+                        )?;
+                        let ordered =
+                            self.ordered_refs(tenant, &segments, &candidates, request.depth)?;
+                        for (rank, (c, id)) in ordered.into_iter().enumerate() {
+                            let gain = *weight / (FUSION_RANK_CONSTANT + (rank + 1) as f64);
+                            let at = *slot.entry((c.src, c.row)).or_insert(fused.len());
+                            match fused.get_mut(at) {
+                                Some(hit) => hit.2 += gain,
+                                None => fused.push((c, id, gain)),
+                            }
+                        }
+                        passage_sources.push(PassageSource::Vector(spans));
                     }
                 }
-                stats.push(corpus);
             }
             fused.sort_by(|a, b| b.2.total_cmp(&a.2));
             fused.truncate(request.limit);
@@ -598,7 +1108,9 @@ impl LogsStore {
                 for (src, mut group) in groups {
                     group.sort_unstable();
                     let rows: Vec<_> = group.iter().map(|&(row, _)| row).collect();
-                    for (entry, (_, i)) in segments[src].source.read(self, &rows)?.into_iter().zip(group) {
+                    for (entry, (_, i)) in
+                        segments[src].source.read(self, &rows)?.into_iter().zip(group)
+                    {
                         _row_charge.absorb(self.ranked_reserve(
                             entry.line.capacity().saturating_add(entry.fields.heap_bytes()),
                         )?);
@@ -611,20 +1123,59 @@ impl LogsStore {
                 .zip(entries)
                 .map(|((c, id, score), entry)| {
                     let passages = match (request.passages, &entry) {
-                        (Some((count, chars)), Some(entry)) => request
-                            .fields
+                        (Some((count, chars)), Some(entry)) => prepared
                             .iter()
-                            .zip(&stats)
-                            .map(|(field, corpus)| {
-                                let text = match field {
-                                    Bm25Field::Line => entry.line.as_str(),
-                                    Bm25Field::Field(name) => entry.fields.get(name).unwrap_or(""),
-                                };
-                                query
-                                    .passages(text, corpus, chars, count)
-                                    .into_iter()
-                                    .map(|p| (text[p.bytes].to_owned(), p.score))
-                                    .collect()
+                            .zip(&passage_sources)
+                            .map(|(sel, source)| match (sel, source) {
+                                (
+                                    Prepared::Bm25 { field, query, .. },
+                                    PassageSource::Lexical(Some(corpus)),
+                                ) => {
+                                    let owned_all: String;
+                                    let text = match *field {
+                                        Some(f) => field_text(entry, f),
+                                        None if entry.fields.is_empty() => entry.line.as_str(),
+                                        None => {
+                                            owned_all = std::iter::once(entry.line.as_str())
+                                                .chain(
+                                                    entry
+                                                        .fields
+                                                        .iter()
+                                                        .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+                                                        .map(|(_, v)| v),
+                                                )
+                                                .collect::<Vec<_>>()
+                                                .join("\n");
+                                            owned_all.as_str()
+                                        }
+                                    };
+                                    query
+                                        .passages(text, corpus, chars, count)
+                                        .into_iter()
+                                        .map(|p| (text[p.bytes].to_owned(), p.score))
+                                        .collect()
+                                }
+                                (Prepared::Bm25 { .. }, _) => Vec::new(),
+                                (Prepared::Vector { field, .. }, PassageSource::Vector(spans)) => {
+                                    let text = field_text(entry, *field);
+                                    if text.is_empty() {
+                                        return Vec::new();
+                                    }
+                                    match spans.get(&(c.src, c.row)) {
+                                        Some(&(start, len, sim)) => {
+                                            let a = start as usize;
+                                            let b = a.saturating_add(len as usize);
+                                            match text.get(a..b) {
+                                                Some(chunk) => {
+                                                    vec![(trim_chars(chunk, chars).to_owned(), sim)]
+                                                }
+                                                None => Vec::new(),
+                                            }
+                                        }
+                                        None => Vec::new(),
+                                    }
+                                }
+                                (Prepared::Vector { .. }, _) => Vec::new(),
                             })
                             .collect(),
                         _ => Vec::new(),
@@ -1640,5 +2191,44 @@ mod tests {
         let hits = store.bm25_search("t", "retry", 0, 2, &[], 2).unwrap();
         assert!(bucket.read.lock().unwrap().is_none());
         assert_eq!(hits.iter().map(|h| h.entry.t).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
+    fn fieldless_object_reuses_aggregate_postings_for_line_only() {
+        let store = LogsStore::new(MemBucket::new(), EngineConfig::default(), 2 << 20);
+        store.set_log_index_mode(Some(log_object::LogIndexMode::Ranked));
+        // Deliberately do not set ranked_fields.
+        store.append(
+            "t",
+            &[StreamData {
+                labels: vec![("service".into(), "sshd".into())],
+                entries: vec![
+                    LogEntry {
+                        t: 1_700_000_000_000_000_000,
+                        line: "Failed password for invalid user admin".into(),
+                        fields: Fields::default(),
+                    },
+                    LogEntry {
+                        t: 1_700_000_001_000_000_000,
+                        line: "Accepted publickey for deploy".into(),
+                        fields: Fields::default(),
+                    },
+                ],
+            }],
+        );
+        store.flush("t").unwrap();
+        store.maintain("t", 1_700_172_800_000_000_000).unwrap();
+        let objs = store.engine.list_objects("t").unwrap();
+        assert_eq!(objs.len(), 1);
+        let disk = store.ranked_disk_layout(&objs[0]).unwrap();
+        assert!(disk.line_equals_aggregate);
+        assert!(disk.fields.is_empty());
+        let line_p = disk.postings(Some(Bm25Field::Line)).unwrap();
+        let agg_p = disk.postings(None).unwrap();
+        assert_eq!(
+            (line_p.offset, line_p.stored),
+            (agg_p.offset, agg_p.stored),
+            "fieldless object must reuse aggregate postings for Bm25Field::Line"
+        );
     }
 }

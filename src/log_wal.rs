@@ -5,6 +5,7 @@ use crate::resources::{Budget, Reservation};
 use std::sync::Arc;
 
 const MAGIC: &[u8; 4] = b"TLW1";
+const MAGIC_V2: &[u8; 4] = b"TLW2";
 const MAX_BYTES: usize = 64 << 20;
 
 fn reserve(memory: &Arc<Budget>, bytes: usize) -> Result<Reservation, String> {
@@ -17,6 +18,10 @@ pub(crate) fn encode(streams: &[StreamData], memory: &Arc<Budget>) -> Result<(Ve
 
 /// Log replay extracts fields from the original line when a row carries no explicit fields.
 pub(crate) fn encode_fields(streams: &[StreamData], memory: &Arc<Budget>, explicit: bool) -> Result<(Vec<u8>, Reservation), String> {
+    let has_byov = streams
+        .iter()
+        .flat_map(|s| &s.entries)
+        .any(|e| !e.fields.byov_bytes().is_empty());
     let mut size = 4usize;
     let mut add = |n: usize| -> Result<(), String> {
         size = size.checked_add(n).filter(|&n| n <= MAX_BYTES).ok_or("log WAL batch exceeds 64 MiB; split batch")?;
@@ -28,6 +33,7 @@ pub(crate) fn encode_fields(streams: &[StreamData], memory: &Arc<Budget>, explic
         for e in &s.entries {
             add(16 + e.line.len())?;
             if explicit { for (k, v) in &e.fields { add(8 + k.len() + v.len())?; } }
+            if has_byov { add(4 + e.fields.byov_bytes().len())?; }
         }
     }
     // Both the row bytes and compression output coexist until compression completes.
@@ -49,21 +55,29 @@ pub(crate) fn encode_fields(streams: &[StreamData], memory: &Arc<Budget>, explic
             } else {
                 number(&mut raw, 0);
             }
+            if has_byov {
+                let byov = e.fields.byov_bytes();
+                number(&mut raw, byov.len());
+                raw.extend_from_slice(byov);
+            }
         }
     }
     let compressed = compress_block(&raw, 1)?;
     let mut out = Vec::with_capacity(8 + compressed.len());
     let charge = reserve(memory, out.capacity())?;
-    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(if has_byov { MAGIC_V2 } else { MAGIC });
     out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
     out.extend_from_slice(&compressed);
     Ok((out, charge))
 }
 
-pub(crate) fn is_row_batch(data: &[u8]) -> bool { data.starts_with(MAGIC) }
+pub(crate) fn is_row_batch(data: &[u8]) -> bool {
+    data.starts_with(MAGIC) || data.starts_with(MAGIC_V2)
+}
 
 pub(crate) fn decode(data: &[u8], memory: &Arc<Budget>) -> Result<(Vec<StreamData>, Reservation), String> {
     if data.len() < 8 || !is_row_batch(data) { return Err("invalid log WAL header".into()); }
+    let has_byov = data.starts_with(MAGIC_V2);
     let size = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
     if size > MAX_BYTES { return Err("log WAL decoded batch exceeds 64 MiB".into()); }
     let _raw_charge = reserve(memory, size)?;
@@ -89,6 +103,12 @@ pub(crate) fn decode(data: &[u8], memory: &Arc<Budget>) -> Result<(Vec<StreamDat
             self.charge.absorb(reserve(self.memory, n)?);
             std::str::from_utf8(self.take(n)?).map_err(|e| e.to_string())
         }
+        fn bytes(&mut self) -> Result<&'a [u8], String> {
+            let n = self.number()?;
+            if n > self.data.len() { return Err("truncated log WAL bytes".into()); }
+            self.charge.absorb(reserve(self.memory, n)?);
+            self.take(n)
+        }
         fn string(&mut self) -> Result<String, String> { self.text().map(str::to_owned) }
     }
     let mut r = Reader { data: &raw, memory, charge: reserve(memory, 0)? };
@@ -107,8 +127,14 @@ pub(crate) fn decode(data: &[u8], memory: &Arc<Budget>) -> Result<(Vec<StreamDat
             let n = r.count(8, 8)?;
             let mut fields = FieldsBuilder::default();
             for _ in 0..n { fields.push(r.text()?, r.text()?); }
-            let (fields, repeated) = fields.finish();
+            let (mut fields, repeated) = fields.finish();
             if repeated { return Err("duplicate log WAL field".into()); }
+            if has_byov {
+                let byov = r.bytes()?;
+                if !byov.is_empty() {
+                    fields.set_byov(byov);
+                }
+            }
             entries.push(LogEntry { t, line, fields });
         }
         streams.push(StreamData { labels, entries });
@@ -163,5 +189,41 @@ mod tests {
         }
         let mut oversized = MAGIC.to_vec(); oversized.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode(&oversized, &memory).is_err());
+    }
+
+    #[test]
+    fn wal_v2_preserves_byov_blobs_and_v1_stays_default_without_byov() {
+        let memory = Budget::new(1 << 20);
+        let plain = vec![StreamData {
+            labels: vec![("service".into(), "api".into())],
+            entries: vec![LogEntry {
+                t: 10,
+                line: "hello".into(),
+                fields: Default::default(),
+            }],
+        }];
+        let (v1_bytes, _) = encode(&plain, &memory).unwrap();
+        assert_eq!(&v1_bytes[..4], MAGIC);
+
+        let blob = log_object::vector_index::encode_row_byov(4, &[("", 0, 5, &[1.0, 0.0, 0.0, 0.0])]).unwrap();
+        let mut f_only_byov = crate::logs::Fields::default();
+        f_only_byov.set_byov(&blob);
+        let mut f_both = crate::logs::Fields::from([("note", "disk full")]);
+        f_both.set_byov(&blob);
+        let with_byov = vec![StreamData {
+            labels: vec![("service".into(), "api".into())],
+            entries: vec![
+                LogEntry { t: 10, line: "hello".into(), fields: f_only_byov },
+                LogEntry { t: 20, line: "world".into(), fields: f_both },
+                LogEntry { t: 30, line: "plain".into(), fields: Default::default() },
+            ],
+        }];
+        let (v2_bytes, _) = encode(&with_byov, &memory).unwrap();
+        assert_eq!(&v2_bytes[..4], MAGIC_V2);
+        let (decoded, _) = decode(&v2_bytes, &memory).unwrap();
+        assert_eq!(decoded, with_byov);
+        assert_eq!(decoded[0].entries[0].fields.byov_bytes(), blob.as_slice());
+        assert_eq!(decoded[0].entries[1].fields.byov_bytes(), blob.as_slice());
+        assert!(decoded[0].entries[2].fields.byov_bytes().is_empty());
     }
 }

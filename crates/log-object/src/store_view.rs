@@ -412,6 +412,32 @@ impl NativeView {
         field_directory(&self.buf[..end], &sections)
     }
 
+    pub fn vector_fields(&self) -> Result<crate::vector_index::VectorDirectory, String> {
+        let end = self.buf.len() - FOOTER_LEN;
+        let sections = parse_section_directory(&self.buf[..end], self.buf.len())?;
+        vector_directory(&self.buf[..end], &sections)
+    }
+
+    /// True when `SEC_FIELDS` v2 certifies the object has zero logical fields beyond the message,
+    /// so `line_only` and aggregate BM25 postings are identical.
+    pub fn logical_fields_empty(&self) -> Result<bool, String> {
+        let end = self.buf.len() - FOOTER_LEN;
+        let sections = parse_section_directory(&self.buf[..end], self.buf.len())?;
+        let Some(sec) = sections.iter().find(|s| s.kind == super::format::SEC_FIELDS && s.version == 2) else {
+            return Ok(false);
+        };
+        let bytes = self.buf.get(sec.off..sec.off + sec.len).ok_or("invalid fields section")?;
+        let mut pos = 0;
+        let n = super::wire::read_count(bytes, &mut pos)?;
+        Ok(n == 0 && pos == bytes.len())
+    }
+
+    /// True when any block in the object carries a stored column named `name`.
+    pub fn has_stored_column(&self, name: &str) -> bool {
+        self.object()
+            .is_ok_and(|o| o.entries.iter().any(|e| e.col_ranges.contains_key(name)))
+    }
+
     /// Per block of `within`: whether it may hold every needle, using indexes and compressed
     /// matches. Other blocks are not searched and come back false. With `word` a needle counts
     /// only where no word byte adjoins it, as a JSON value lies in its line.
@@ -1477,6 +1503,38 @@ fn field_directory(
     crate::ranked_index::FieldDirectory::decode(dir, start, bound)
 }
 
+fn vector_directory(
+    body: &[u8], sections: &[super::format::Section],
+) -> Result<crate::vector_index::VectorDirectory, String> {
+    let mut matches = sections.iter().filter(|s| s.kind == crate::format::SEC_VECTOR_FIELDS);
+    let Some(s) = matches.next() else { return Ok(Default::default()); };
+    if matches.next().is_some() { return Err("duplicate vector field directory".into()); }
+    if s.version != 1 { return Ok(Default::default()); }
+    let dir = body.get(s.off..s.off + s.len).ok_or("invalid vector field directory")?;
+    let prefix = dir.get(..8).ok_or("missing vector field base offset")?;
+    let start = usize::try_from(u64::from_le_bytes(prefix.try_into().unwrap())).map_err(|_| "vector range overflow")?;
+    if start >= s.off || sections.iter().any(|p| p.off <= start && start < p.off + p.len) {
+        return Err("invalid vector field offset".into());
+    }
+    let bound = sections.iter().filter(|p| p.len > 0 && p.off >= start)
+        .map(|p| p.off).min().ok_or("invalid vector field range")?;
+    crate::vector_index::VectorDirectory::decode(dir, start, bound)
+}
+
+/// Parses the optional `SEC_VECTOR_FIELDS` directory directly from an in-memory object buffer.
+pub fn vector_directory_from_bytes(
+    data: &[u8],
+) -> Result<crate::vector_index::VectorDirectory, String> {
+    let Some(end) = data.len().checked_sub(FOOTER_LEN) else {
+        return Ok(Default::default());
+    };
+    if !data.ends_with(b"TSL3") {
+        return Ok(Default::default());
+    }
+    let secs = parse_section_directory(&data[..end], data.len())?;
+    vector_directory(&data[..end], &secs)
+}
+
 pub fn inspect(data: &[u8]) -> Result<Inspection, String> {
     let mut zdec = BlockDecoder::new();
     let obj = TslogObject::open(data, &mut zdec)?;
@@ -1498,6 +1556,11 @@ pub fn inspect(data: &[u8]) -> Result<Inspection, String> {
             out.sections.push((section, postings.stored));
         }
     }
+    let vectors = vector_directory(&data[..end], &secs)?;
+    for (name, range) in vectors.fields {
+        let section = if name.is_empty() { "vector line chunks" } else { "vector field chunks" };
+        out.sections.push((section, range.len));
+    }
     for s in &secs {
         let name = match s.kind {
             SEC_BLOCKS => "blocks",
@@ -1510,6 +1573,7 @@ pub fn inspect(data: &[u8]) -> Result<Inspection, String> {
             term_index::SECTION => "terms",
             super::format::SEC_RANKED => "ranked index descriptor",
             super::format::SEC_RANKED_FIELDS => "ranked field directory",
+            super::format::SEC_VECTOR_FIELDS => "vector field directory",
             super::ident_index::SECTION => "identifiers",
             super::SEC_ZLINES => "line data",
             super::SEC_ZINDEX => "line index",

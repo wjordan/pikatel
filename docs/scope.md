@@ -8,7 +8,7 @@ compressed projection/matching.
 | Interface | Current scope | Outside current scope |
 |---|---|---|
 | Metrics | Prometheus remote-write v1/v2, text and OTLP/JSON ingest; selectors, arithmetic, common aggregations, rates, classic histogram quantiles | Full PromQL, recording/alerting rules, Alertmanager delivery, configured remote-read sources |
-| Logs | Loki push, OTLP/JSON and NDJSON; stream/field filters, projection, aggregates, SQL and ranked search | Full LogQL, live tail, pattern/line-format pipelines |
+| Logs | Loki push, OTLP/JSON and NDJSON; stream/field filters, projection, aggregates, SQL, ranked BM25 and optional `VEC1` hybrid semantic search | Full LogQL, live tail, pattern/line-format pipelines |
 | Traces | OTLP/HTTP JSON or protobuf; trace lookup, span trees, resource/span filters, Tempo JSON/protobuf responses | Full TraceQL, structural operators and TraceQL metrics |
 | SQL addon | Read-only SQL over logs, metrics and spans, text predicates, ranked log and vector search | Fleet SQL vector namespace queries. See [SQL schemas and limits](sql-datafusion.md) |
 | Storage | Local or S3-compatible buckets; per-owner manifests, bounded memory/cache/spill, WAL replay and maintenance | Guaranteed compatibility across storage format versions |

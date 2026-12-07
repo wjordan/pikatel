@@ -180,6 +180,12 @@ impl UnifiedDb {
         })
     }
 
+    /// Configures a shared static embedding model for both log `VEC1` indexing/search and vector namespaces.
+    pub fn set_embedder(&self, model: Option<Arc<crate::text::Model2VecWeights>>) {
+        self.logs.set_embedder(model.clone());
+        self.vectors.set_embedder(model);
+    }
+
     /// Opens a `UnifiedDb` with a durable `SegmentedWal` at `wal_dir` and immediately replays
     /// any uncommitted records from previous runs into the in-memory heads.
     pub fn new_with_wal(

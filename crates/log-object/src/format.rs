@@ -30,6 +30,8 @@ pub(crate) const SEC_FIELDS: u16 = 18;
 pub(crate) const SEC_RANKED: u16 = 19;
 /// Directory of the independently compressed ranked projections and canonical row IDs.
 pub(crate) const SEC_RANKED_FIELDS: u16 = 20;
+/// Directory of optional per-field `VEC1` quantized chunk vector sections.
+pub(crate) const SEC_VECTOR_FIELDS: u16 = 21;
 
 pub fn logical_field_names(data: &[u8]) -> Result<Option<Vec<String>>, String> {
     let end = data.len().checked_sub(12).ok_or("object too small")?;

@@ -4,9 +4,25 @@ use std::cmp::Ordering;
 use std::fmt;
 
 /// Fields with sorted, unique keys, packed as `n: u32`, then per field the u32 ends of its key
-/// and value within the string area, then the string area. Empty holds no allocation.
-#[derive(Clone, Default, PartialEq, Eq, Hash)]
+/// and value within the string area, then the string area, followed by an optional opaque binary
+/// BYOV vector attachment (invisible to public field iteration, equality and hashing, but included
+/// in `heap_bytes()`). Empty holds no allocation.
+#[derive(Clone, Default)]
 pub struct Fields(Box<[u8]>);
+
+impl PartialEq for Fields {
+    fn eq(&self, other: &Self) -> bool {
+        self.public_slice() == other.public_slice()
+    }
+}
+
+impl Eq for Fields {}
+
+impl std::hash::Hash for Fields {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.public_slice().hash(state);
+    }
+}
 
 fn word(b: &[u8], i: usize) -> usize {
     u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap()) as usize
@@ -18,7 +34,7 @@ impl Fields {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.len() == 0
     }
 
     /// Total length of the keys and values.
@@ -27,15 +43,55 @@ impl Fields {
         if n == 0 { 0 } else { word(&self.0, 2 * n) }
     }
 
-    /// Bytes this owns on the heap.
+    /// Bytes this owns on the heap, including any attached BYOV vector payload.
     pub fn heap_bytes(&self) -> usize {
         self.0.len()
     }
 
+    fn public_end(&self) -> usize {
+        if self.0.is_empty() {
+            return 0;
+        }
+        let n = word(&self.0, 0);
+        if n == 0 { 4 } else { 4 + 8 * n + word(&self.0, 2 * n) }
+    }
+
+    fn public_slice(&self) -> &[u8] {
+        if self.len() == 0 { &[] } else { &self.0[..self.public_end()] }
+    }
+
+    /// Opaque `BV1` BYOV vector blob attached to this row, if any.
+    pub fn byov_bytes(&self) -> &[u8] {
+        &self.0[self.public_end()..]
+    }
+
+    /// Attaches or clears an opaque `BV1` BYOV vector blob without disturbing public fields.
+    pub fn set_byov(&mut self, byov: &[u8]) {
+        let n = self.len();
+        if n == 0 && byov.is_empty() {
+            self.0 = Box::default();
+            return;
+        }
+        let pub_end = self.public_end();
+        let mut out = Vec::with_capacity(if n == 0 { 4 } else { pub_end } + byov.len());
+        if n == 0 {
+            out.extend_from_slice(&0u32.to_le_bytes());
+        } else {
+            out.extend_from_slice(&self.0[..pub_end]);
+        }
+        out.extend_from_slice(byov);
+        self.0 = out.into_boxed_slice();
+    }
+
     fn parts(&self) -> (&[u8], &str) {
-        let (ends, s) = self.0.get(4..).unwrap_or_default().split_at(8 * self.len());
+        let n = self.len();
+        if n == 0 {
+            return (&[], "");
+        }
+        let ends_end = 4 + 8 * n;
+        let text_end = ends_end + word(&self.0, 2 * n);
         // SAFETY: the string area is built only from whole `&str`s laid back to back.
-        (ends, unsafe { std::str::from_utf8_unchecked(s) })
+        (&self.0[4..ends_end], unsafe { std::str::from_utf8_unchecked(&self.0[ends_end..text_end]) })
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
@@ -79,7 +135,11 @@ impl Fields {
 
     pub fn remove(&mut self, key: &str) -> Option<String> {
         let v = self.get(key)?.to_string();
+        let byov = self.byov_bytes().to_vec();
         *self = self.iter().filter(|(k, _)| *k != key).collect();
+        if !byov.is_empty() {
+            self.set_byov(&byov);
+        }
         Some(v)
     }
 }
@@ -129,7 +189,11 @@ impl<K: AsRef<str>, V: AsRef<str>> Extend<(K, V)> for Fields {
         let n = b.spans.len();
         it.into_iter().for_each(|(k, v)| b.push(k.as_ref(), v.as_ref()));
         if b.spans.len() > n {
+            let byov = self.byov_bytes().to_vec();
             *self = b.finish().0;
+            if !byov.is_empty() {
+                self.set_byov(&byov);
+            }
         }
     }
 }
@@ -255,5 +319,41 @@ mod tests {
         let long = [("abcdefghij", "1"), ("abcdefgh", "2"), ("abcdefgh\0", "3"), ("ab\0", "4"), ("ab", "5"), ("abcdefghi", "6"), ("abcdefgh", "7")];
         let want: BTreeMap<&str, &str> = long.into_iter().collect();
         assert!(Fields::from(long).iter().eq(want.iter().map(|(k, v)| (*k, *v))));
+    }
+
+    #[test]
+    fn byov_trailer_is_transparent_to_logical_equality_and_survives_mutations() {
+        use std::hash::{Hash, Hasher};
+        let hash_of = |f: &Fields| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            f.hash(&mut h);
+            h.finish()
+        };
+
+        let mut empty_with_vec = Fields::default();
+        assert!(empty_with_vec.byov_bytes().is_empty());
+        empty_with_vec.set_byov(b"BV1\0payload");
+        assert!(empty_with_vec.is_empty());
+        assert_eq!(empty_with_vec.len(), 0);
+        assert!(empty_with_vec.get("a").is_none());
+        assert_eq!(empty_with_vec.byov_bytes(), b"BV1\0payload");
+        assert_eq!(empty_with_vec, Fields::default());
+        assert_eq!(hash_of(&empty_with_vec), hash_of(&Fields::default()));
+        assert!(empty_with_vec.heap_bytes() >= b"BV1\0payload".len());
+
+        // Inserting and removing fields preserves the trailing BYOV blob.
+        empty_with_vec.insert("k", "v");
+        assert_eq!(empty_with_vec.get("k"), Some("v"));
+        assert_eq!(empty_with_vec.byov_bytes(), b"BV1\0payload");
+        assert_eq!(empty_with_vec, Fields::from([("k", "v")]));
+        assert_eq!(hash_of(&empty_with_vec), hash_of(&Fields::from([("k", "v")])));
+
+        assert_eq!(empty_with_vec.remove("k").as_deref(), Some("v"));
+        assert!(empty_with_vec.is_empty());
+        assert_eq!(empty_with_vec.byov_bytes(), b"BV1\0payload");
+
+        empty_with_vec.set_byov(&[]);
+        assert!(empty_with_vec.byov_bytes().is_empty());
+        assert_eq!(empty_with_vec.heap_bytes(), 0);
     }
 }

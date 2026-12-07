@@ -107,9 +107,8 @@ its selected field. Missing or empty field values do not count toward that field
 
 Older objects and fields without an index remain searchable through a scan. Use the same
 flags with `pikatel maintain ./data --tenant=NAME --recompact` to index an existing archive.
-`"fuse":[{"line_only":true},{"field":"user_text"}]` ranks both views in one request, combines
-them by reciprocal rank, and can return the passages of each hit that cover the query.
-[Fused search](docs/ranked-search.md) · [CPU reranking client](bench/agent_memory/README.md)
+`"fuse":[{"all":true},{"field":"user_text"},{"field":"user_text","semantic":true,"weight":0.5}]` ranks lexical and optional `VEC1` semantic or BYOV (`"vector":[...]`) views in one request, combines them by weighted reciprocal rank, and returns covering passages (configure `--embed-model-dir` + `--log-vector-fields=user_text` for built-in static vectors, or attach `"vectors"` per entry on `POST /v1/logs/ingest` for external embeddings).
+[Fused lexical & semantic search](docs/ranked-search.md) · [CPU reranking client](bench/agent_memory/README.md)
 
 </details>
 

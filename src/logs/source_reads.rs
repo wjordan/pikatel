@@ -21,9 +21,11 @@ type SourceRows = HashMap<[u8; 32], SourceRow>;
 
 impl LogEntry {
     fn needs_source_normalization(&self) -> bool {
-        self.fields
-            .iter()
-            .any(|(k, v)| k.is_empty() || v.is_empty() || matches!(k, WHOLE_FIELDS | MSG_FIELD))
+        self.fields.iter().any(|(k, v)| {
+            k.is_empty()
+                || v.is_empty()
+                || matches!(k, WHOLE_FIELDS | MSG_FIELD | log_object::vector_index::BYOV_COLUMN)
+        })
     }
     fn normalized_source<'a>(&'a self, derived: &mut BTreeMap<String, String>) -> Cow<'a, Self> {
         let mut entry = Cow::Borrowed(self);
@@ -34,11 +36,15 @@ impl LogEntry {
     }
     pub(super) fn normalize_source_fields(&mut self, derived: &mut BTreeMap<String, String>) {
         if self.needs_source_normalization() {
+            let byov = self.fields.byov_bytes().to_vec();
             let mut stored = Vec::new();
             stored_fields(self, derived, &mut stored);
             self.fields = logical_fields(&self.line, stored.into_iter(), None)
                 .into_iter()
                 .collect();
+            if !byov.is_empty() {
+                self.fields.set_byov(&byov);
+            }
         }
     }
 }

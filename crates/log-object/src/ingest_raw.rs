@@ -779,6 +779,7 @@ pub struct ObjectAssembler<W: Write> {
     identifiers: Vec<Vec<u8>>,
     terms: Option<super::term_index::RowTokens>,
     ranked: Option<super::ranked_index::FieldBuilders>,
+    vectors: Option<super::vector_index::VectorFieldBuilders>,
     /// The lines' zform file: its data region in a spool at (offset, length), and its index.
     lines: Option<(super::spool::Spool, u64, u64, Vec<u8>)>,
     field_names: Option<Vec<String>>,
@@ -796,6 +797,7 @@ impl<W: Write> ObjectAssembler<W> {
             identifiers: Vec::new(),
             terms: None,
             ranked: None,
+            vectors: None,
             lines: None,
             field_names: None,
             fields_stored: true,
@@ -816,6 +818,10 @@ impl<W: Write> ObjectAssembler<W> {
 
     pub(super) fn set_ranked_index(&mut self, ranked: super::ranked_index::FieldBuilders) {
         self.ranked = Some(ranked);
+    }
+
+    pub(super) fn set_vector_index(&mut self, vectors: super::vector_index::VectorFieldBuilders) {
+        self.vectors = Some(vectors);
     }
 
     /// Writes the zform file whose data region is `len` bytes at `off` of `spool` as the object's
@@ -906,6 +912,10 @@ impl<W: Write> ObjectAssembler<W> {
             self.flush_buf()?;
             Some(ranked.write(&mut self.sink, &mut self.written)?)
         } else { None };
+        let vector_dir = if let Some(vectors) = self.vectors.take() {
+            self.flush_buf()?;
+            Some(vectors.write(&mut self.sink, &mut self.written)?)
+        } else { None };
         // Lines follow for the same reason: a reader fetches the parts of them it needs.
         let mut line_root = Vec::new();
         if let Some((mut spool, off, len, index)) = self.lines.take() {
@@ -951,6 +961,10 @@ impl<W: Write> ObjectAssembler<W> {
                     out.extend_from_slice(&dir);
                 }
             }
+        }
+        if let Some(dir) = vector_dir {
+            sections.push(Section { kind: super::format::SEC_VECTOR_FIELDS, version: 1, required: false, off: base + out.len(), len: dir.len() });
+            out.extend_from_slice(&dir);
         }
         // Readers open the block filters with the directory and fetch identifiers on demand.
         let (bsec, bloom_dir, bloom_cols) =

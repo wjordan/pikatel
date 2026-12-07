@@ -220,6 +220,10 @@ Signal & Codec Tuning:
       --metrics-no-histogram-groups    Disable batched histogram groups
       --log-term-index[=counts|ranked] Index compacted logs: words, counts, or corpus-ranked BM25
       --log-ranked-fields <names>       Comma-separated log fields to index separately in ranked mode
+      --embed-model-dir <dir>          Static safetensors + tokenizer.json model for semantic search
+      --embed-dim <n>                  Optional Matryoshka truncation width for --embed-model-dir
+      --log-vector-fields <names>      Comma-separated fields (use _msg for line) to index as VEC1 chunks
+      --log-vector-chunk-chars <n>     Chunk window in Unicode characters for VEC1 [default: 1024]
       --log-whole-open                 Read log object dictionaries whole at open
       --no-auto-train                  Disable automatic zform profile training
       --train-min-bytes <size>         Min live log bytes before auto-training [default: 256MiB]
@@ -418,6 +422,10 @@ struct DbOpts {
     whole_open: bool,
     term_index: Option<log_object::LogIndexMode>,
     ranked_fields: Vec<String>,
+    embed_model_dir: Option<PathBuf>,
+    embed_dim: Option<usize>,
+    vector_fields: Vec<String>,
+    vector_chunk_chars: u32,
 }
 
 impl DbOpts {
@@ -498,10 +506,40 @@ impl DbOpts {
                 ranked_fields.push(name.to_owned());
             }
         }
+        let embed_model_dir = opts.val(&["--embed-model-dir"])?.map(PathBuf::from);
+        let embed_dim: Option<usize> = opts.parse(&["--embed-dim"], "a positive integer")?;
+        if embed_dim.is_some() && embed_model_dir.is_none() {
+            return Err("--embed-dim requires --embed-model-dir".into());
+        }
+        let mut vector_fields = Vec::new();
+        if let Some(names) = opts.val(&["--log-vector-fields"])? {
+            if embed_model_dir.is_none() {
+                return Err("--log-vector-fields requires --embed-model-dir".into());
+            }
+            for name in names.split(',').map(str::trim) {
+                if name.is_empty() {
+                    return Err("--log-vector-fields requires nonempty field names".into());
+                }
+                vector_fields.push(name.to_owned());
+            }
+        }
+        let vector_chunk_chars: u32 = opts
+            .parse(&["--log-vector-chunk-chars"], "a positive integer")?
+            .unwrap_or(log_object::vector_index::DEFAULT_CHUNK_CHARS);
+        if !(log_object::vector_index::MIN_CHUNK_CHARS..=log_object::vector_index::MAX_CHUNK_CHARS)
+            .contains(&vector_chunk_chars)
+        {
+            return Err(format!(
+                "--log-vector-chunk-chars must be between {} and {}",
+                log_object::vector_index::MIN_CHUNK_CHARS,
+                log_object::vector_index::MAX_CHUNK_CHARS
+            ));
+        }
         Ok(Self {
             s3, bucket_dir, owner, cfg, retire_delay, cache_dir, cache_disk, cache_mem,
             metrics_cache_series, no_hist_groups, train_min, train_sample, no_auto_train,
-            whole_open, term_index, ranked_fields,
+            whole_open, term_index, ranked_fields, embed_model_dir, embed_dim,
+            vector_fields, vector_chunk_chars,
         })
     }
 
@@ -546,6 +584,12 @@ impl DbOpts {
         if let Some(n) = self.train_sample { policy.sample_bytes = n; }
         db.logs.set_log_index_mode(self.term_index);
         db.logs.set_ranked_fields(self.ranked_fields);
+        if let Some(dir) = &self.embed_model_dir {
+            let model = pikatel::text::Model2VecWeights::load_dir_with_dim(dir, self.embed_dim)?;
+            db.set_embedder(Some(Arc::new(model)));
+        }
+        db.logs.set_vector_fields(self.vector_fields);
+        db.logs.set_vector_chunk_chars(self.vector_chunk_chars)?;
         db.logs.set_whole_open(self.whole_open);
         db.traces.logs_store().set_train_policy((!self.no_auto_train).then_some(policy.clone()));
         db.logs.set_train_policy((!self.no_auto_train).then_some(policy));

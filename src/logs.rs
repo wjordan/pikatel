@@ -21,7 +21,7 @@ pub use crate::log_fields::{Fields, FieldsBuilder};
 use crate::mem_gauges;
 
 mod ranked;
-pub use ranked::{FusedLogHit, FusedQuery};
+pub use ranked::{FusedLogHit, FusedQuery, FusedSelector, HybridFusedQuery};
 mod source_reads;
 pub(crate) use source_reads::{SourceRefs, group_source_refs};
 
@@ -351,7 +351,7 @@ pub fn extract_json_into(line: &str, fields: &mut Fields) {
 fn derive_fields(line: &str, fields: &mut Fields) -> bool {
     let Some(members) = json_members(line) else { return true };
     let dotted = members.iter().any(|m| m.key.contains('.'));
-    if !dotted && fields.is_empty() {
+    if !dotted && fields.is_empty() && fields.byov_bytes().is_empty() {
         let mut b = crate::log_fields::FieldsBuilder::with_capacity(line.len(), members.len());
         emit_members(&members, &Fields::default(), &mut b, false);
         *fields = b.finish().0;
@@ -722,6 +722,10 @@ fn stored_fields<'a>(e: &'a LogEntry, derived: &mut BTreeMap<String, String>, ou
     if whole {
         out.push((WHOLE_FIELDS, b"1".as_slice()));
     }
+    let byov = e.fields.byov_bytes();
+    if !byov.is_empty() {
+        out.push((log_object::vector_index::BYOV_COLUMN, byov));
+    }
 }
 
 /// Row `i` of a decoded native block, its derivable fields re-derived from the line; with
@@ -729,8 +733,15 @@ fn stored_fields<'a>(e: &'a LogEntry, derived: &mut BTreeMap<String, String>, ou
 pub(crate) fn entry_from_row(t: i64, msg: Vec<u8>, cols: &[(String, Vec<Vec<u8>>)], i: usize, want: Option<&[&str]>) -> LogEntry {
     let line = String::from_utf8(msg).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     let stored = cols.iter().map(|(k, vs)| (k.as_str(), vs[i].as_slice()));
-    let fields = logical_fields(&line, stored, want);
-    LogEntry { t, line, fields: fields.into_iter().collect() }
+    let mut fields: Fields = logical_fields(&line, stored, want).into_iter().collect();
+    if want.is_none() {
+        if let Some((_, vs)) = cols.iter().find(|(k, _)| k == log_object::vector_index::BYOV_COLUMN) {
+            if !vs[i].is_empty() {
+                fields.set_byov(&vs[i]);
+            }
+        }
+    }
+    LogEntry { t, line, fields }
 }
 
 fn logical_fields<'a>(
@@ -748,7 +759,7 @@ fn logical_fields<'a>(
         }
     }
     for (n, v) in cols {
-        if v.is_empty() || n == WHOLE_FIELDS {
+        if v.is_empty() || n == WHOLE_FIELDS || n == log_object::vector_index::BYOV_COLUMN {
             continue;
         }
         let k = name(n);
@@ -769,6 +780,30 @@ pub(crate) fn index_ranked_log_row(
     index.push_projected(line.as_bytes(), &fields, || {
         logical_row_digest(tenant, labels, rows.ts[i], &line, fields.iter().map(|(k, v)| (k.as_str(), v.as_str())))
     })
+}
+
+pub(crate) fn index_vector_log_row(
+    index: &mut log_object::vector_index::VectorFieldBuilders,
+    model: Option<&crate::text::Model2VecWeights>,
+    rows: &log_object::spool::BlockRows,
+    i: usize,
+) -> Result<(), String> {
+    let line = String::from_utf8_lossy(rows.msg(i));
+    let stored = rows.names.iter().enumerate().map(|(c, name)| (name.as_str(), rows.val(c, i)));
+    let fields = logical_fields(&line, stored, None);
+    let byov = rows
+        .names
+        .iter()
+        .position(|n| n == log_object::vector_index::BYOV_COLUMN)
+        .map(|c| rows.val(c, i))
+        .filter(|b| !b.is_empty());
+    match model {
+        Some(m) => {
+            let embed = |text: &str, out: &mut [f32]| m.embed_str(text, out);
+            index.push_projected_with_byov(&line, &fields, byov, Some(&embed))
+        }
+        None => index.push_projected_with_byov(&line, &fields, byov, None),
+    }
 }
 
 /// The stored column holding field `k`.
@@ -1114,6 +1149,9 @@ pub struct LogsCodec {
     pub term_index: Mutex<Option<u32>>,
     pub(crate) ranked_index: std::sync::atomic::AtomicBool,
     pub(crate) ranked_fields: Mutex<Vec<String>>,
+    pub(crate) vector_fields: Mutex<Vec<String>>,
+    pub(crate) vector_chunk_chars: std::sync::atomic::AtomicU32,
+    pub(crate) embedder: Mutex<Option<Arc<crate::text::Model2VecWeights>>>,
     /// Each tenant's current profile as one maintenance pass read it: its merges share one read.
     pub(crate) profiles: Mutex<HashMap<String, Option<Arc<(Current, Vec<u8>)>>>>,
     /// None: profiles are used but never trained.
@@ -1195,6 +1233,12 @@ impl LogsCodec {
             term_index,
             ranked_index,
             ranked_fields: self.ranked_fields.lock().unwrap().clone(),
+            vector_fields: self.vector_fields.lock().unwrap().clone(),
+            vector_chunk_chars: match self.vector_chunk_chars.load(std::sync::atomic::Ordering::Relaxed) {
+                0 => log_object::vector_index::DEFAULT_CHUNK_CHARS,
+                n => n,
+            },
+            embedder: self.embedder.lock().unwrap().clone(),
             draft: job.level == LEVEL_DRAFT,
             ..CompactOpts::default()
         };
@@ -1680,6 +1724,44 @@ impl LogsStore {
         *self.engine.codec().ranked_fields.lock().unwrap() = names;
     }
 
+    pub fn set_embedder(&self, model: Option<Arc<crate::text::Model2VecWeights>>) {
+        *self.engine.codec().embedder.lock().unwrap() = model;
+    }
+
+    pub fn embedder(&self) -> Option<Arc<crate::text::Model2VecWeights>> {
+        self.engine.codec().embedder.lock().unwrap().clone()
+    }
+
+    /// Logical string fields (`"_msg"` or `""` for the message) to embed as `VEC1` chunk vectors at compaction.
+    pub fn set_vector_fields(&self, mut names: Vec<String>) {
+        for name in &mut names {
+            if name == "_msg" {
+                name.clear();
+            }
+        }
+        names.sort_unstable();
+        names.dedup();
+        *self.engine.codec().vector_fields.lock().unwrap() = names;
+    }
+
+    pub fn set_vector_chunk_chars(&self, chars: u32) -> Result<(), String> {
+        use log_object::vector_index::{MAX_CHUNK_CHARS, MIN_CHUNK_CHARS};
+        if !(MIN_CHUNK_CHARS..=MAX_CHUNK_CHARS).contains(&chars) {
+            return Err(format!(
+                "vector chunk chars must be between {MIN_CHUNK_CHARS} and {MAX_CHUNK_CHARS}"
+            ));
+        }
+        self.engine.codec().vector_chunk_chars.store(chars, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn vector_chunk_chars(&self) -> u32 {
+        match self.engine.codec().vector_chunk_chars.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => log_object::vector_index::DEFAULT_CHUNK_CHARS,
+            n => n,
+        }
+    }
+
     pub fn ranked_index_enabled(&self) -> bool {
         self.engine.codec().ranked_index.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -1735,6 +1817,9 @@ impl LogsStore {
     pub(crate) fn prepare_fields(streams: &mut [StreamData]) -> bool {
         let mut check_fields = false;
         for entry in streams.iter_mut().flat_map(|s| &mut s.entries) {
+            if !entry.fields.byov_bytes().is_empty() {
+                check_fields = true;
+            }
             if entry.fields.is_empty() {
                 check_fields |= !derive_fields(&entry.line, &mut entry.fields);
             } else {

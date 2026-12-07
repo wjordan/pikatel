@@ -13,6 +13,7 @@ pub mod ranked_index;
 pub mod spool;
 pub mod store_view;
 pub mod term_index;
+pub mod vector_index;
 
 /// Optional lexical index written when compacting logs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

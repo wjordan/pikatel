@@ -37,6 +37,10 @@ pub struct CompactOpts {
     /// Embed message BM25 postings, including the logical row's field values.
     pub ranked_index: bool,
     pub ranked_fields: Vec<String>,
+    /// Logical fields (use `"_msg"` or `""` for the message) to embed as `VEC1` chunk vectors.
+    pub vector_fields: Vec<String>,
+    pub vector_chunk_chars: u32,
+    pub embedder: Option<std::sync::Arc<crate::text::Model2VecWeights>>,
     pub row_order: RowOrder,
     pub hints: FieldHints,
     /// Where the row spool's (unlinked) temp file goes; keep it off tmpfs for large inputs.
@@ -58,6 +62,9 @@ impl Default for CompactOpts {
             term_index: None,
             ranked_index: false,
             ranked_fields: Vec::new(),
+            vector_fields: Vec::new(),
+            vector_chunk_chars: log_object::vector_index::DEFAULT_CHUNK_CHARS,
+            embedder: None,
             row_order: RowOrder::Time,
             hints: FieldHints::default(),
             spool_dir: std::env::temp_dir(),
@@ -117,9 +124,22 @@ pub(crate) fn compact_inputs(
     let mut total_rows = 0usize;
     let mut field_names = std::collections::BTreeSet::new();
     let mut read = Vec::with_capacity(inputs.len());
+    let mut byov_dim: Option<u16> = None;
     let budget = opts.resources.compaction();
     let src = *src;
     std::thread::scope(|s| -> Result<(), String> {
+        let mut record_byov_dim = |dim: u16| -> Result<(), String> {
+            if let Some(prev) = byov_dim {
+                if prev != dim {
+                    return Err(format!(
+                        "conflicting BYOV vector dimensions across compaction inputs ({prev} vs {dim})"
+                    ));
+                }
+            } else {
+                byov_dim = Some(dim);
+            }
+            Ok(())
+        };
         // Later inputs fetched while one decodes, in order, each holding its charge.
         let (mut ahead, mut next) = (std::collections::VecDeque::new(), 1);
         for (i, &(key, size)) in inputs.iter().enumerate() {
@@ -146,7 +166,43 @@ pub(crate) fn compact_inputs(
             let schema = log_object::logical_field_names(&file_bytes)?;
             let legacy_schema = schema.is_none();
             if let Some(names) = schema { field_names.extend(names); }
+            let vec_dir = log_object::store_view::vector_directory_from_bytes(&file_bytes)?;
+            let mut carried_indexes: Vec<(String, log_object::vector_index::VectorIndex<'_>)> = Vec::new();
+            if !vec_dir.fields.is_empty() {
+                let carry_all = vec_dir.model_fingerprint == 0;
+                let same_model = opts
+                    .embedder
+                    .as_ref()
+                    .is_some_and(|m| m.fingerprint == vec_dir.model_fingerprint);
+                for (fname, range) in &vec_dir.fields {
+                    let reembed = same_model
+                        && opts.vector_fields.iter().any(|f| {
+                            let key = if f == "_msg" { "" } else { f.as_str() };
+                            key == fname.as_str()
+                        });
+                    if carry_all || (same_model && !reembed) {
+                        let slice = file_bytes
+                            .get(range.offset..range.offset + range.len)
+                            .ok_or("vector index slice out of bounds")?;
+                        carried_indexes.push((
+                            fname.clone(),
+                            log_object::vector_index::VectorIndex::open(slice)?,
+                        ));
+                    }
+                }
+                if !carried_indexes.is_empty() {
+                    record_byov_dim(vec_dir.dim)?;
+                }
+            }
+            let mut vec_chunks_by_row: std::collections::HashMap<usize, Vec<log_object::vector_index::ByovChunk<'_>>> =
+                std::collections::HashMap::new();
+            for (fname, idx) in &carried_indexes {
+                for (row_id, chunk) in idx.iter_chunks(fname.as_str()) {
+                    vec_chunks_by_row.entry(row_id).or_default().push(chunk);
+                }
+            }
             let mut obj = TslogObject::open(&file_bytes, &mut zdec)?;
+            let mut obj_row = 0usize;
             for b in 0..obj.entries.len() {
                 let (ts, msgs, cols) = decode_block_rows(&mut obj, b, None, None, &mut zdec)?;
                 let labels = &obj.entries[b].labels;
@@ -163,16 +219,40 @@ pub(crate) fn compact_inputs(
                         }
                     }
                 }
+                let byov_col = cols
+                    .iter()
+                    .position(|(n, _)| n == log_object::vector_index::BYOV_COLUMN);
                 let mut fields: Vec<(&str, &[u8])> = Vec::with_capacity(cols.len());
                 for i in 0..ts.len() {
                     if legacy_schema {
                         let entry = crate::logs::entry_from_row(ts[i], msgs[i].clone(), &cols, i, None);
                         field_names.extend(entry.fields.iter().map(|(k, _)| k.to_owned()));
                     }
-                    fields.clear();
-                    fields.extend(cols.iter().map(|(n, v)| (n.as_str(), v[i].as_slice())));
-                    rows_out.push(labels, ts[i], &msgs[i], &fields)?;
+                    let carried_blob = if let Some(ci) = byov_col {
+                        if !cols[ci].1[i].is_empty() {
+                            record_byov_dim(log_object::vector_index::peek_row_byov_dim(&cols[ci].1[i])?)?;
+                        }
+                        None
+                    } else if let Some(chunks) = vec_chunks_by_row.get(&(obj_row + i)) {
+                        Some(log_object::vector_index::encode_row_byov_quantized(
+                            vec_dir.dim,
+                            chunks,
+                        )?)
+                    } else {
+                        None
+                    };
+                    if let Some(blob) = &carried_blob {
+                        let mut with_byov: Vec<(&str, &[u8])> = Vec::with_capacity(cols.len() + 1);
+                        with_byov.extend(cols.iter().map(|(n, v)| (n.as_str(), v[i].as_slice())));
+                        with_byov.push((log_object::vector_index::BYOV_COLUMN, blob.as_slice()));
+                        rows_out.push(labels, ts[i], &msgs[i], &with_byov)?;
+                    } else {
+                        fields.clear();
+                        fields.extend(cols.iter().map(|(n, v)| (n.as_str(), v[i].as_slice())));
+                        rows_out.push(labels, ts[i], &msgs[i], &fields)?;
+                    }
                 }
+                obj_row += ts.len();
                 total_rows += ts.len();
             }
         }
@@ -180,14 +260,51 @@ pub(crate) fn compact_inputs(
     })?;
     if read.is_empty() { return Ok(None); }
 
+    field_names.remove(log_object::vector_index::BYOV_COLUMN);
     rows_out.field_names = Some(field_names.into_iter().collect());
     let prefix = tenant_prefix(&opts.root, tenant);
     let tmp = dst.temp_path(&prefix, &opts.spool_dir)?;
     let sink = crate::resources::StagingFile::create(&tmp, opts.resources.scratch())
         .map_err(|e| super::spool::io_msg(&format!("{tmp:?}"), e))?;
+    let static_active = opts.embedder.is_some() && !opts.vector_fields.is_empty();
+    let vector_plan: Option<(u16, &[String], u64, Option<std::sync::Arc<crate::text::Model2VecWeights>>)> =
+        if static_active {
+            let model = opts.embedder.as_ref().unwrap();
+            let dim = u16::try_from(model.dim).map_err(|_| "embedder dimension exceeds u16")?;
+            if let Some(bdim) = byov_dim {
+                if bdim != dim {
+                    return Err(format!(
+                        "BYOV vector dimension {bdim} does not match embedder dimension {dim}"
+                    ));
+                }
+            }
+            Some((dim, &opts.vector_fields, model.fingerprint, Some(model.clone())))
+        } else {
+            byov_dim.map(|dim| (dim, &[][..], 0u64, None))
+        };
+    let vector_add = vector_plan.as_ref().map(|(_, _, _, model_opt)| {
+        let model_opt = model_opt.clone();
+        move |builder: &mut log_object::vector_index::VectorFieldBuilders,
+              rows: &log_object::spool::BlockRows,
+              i: usize| {
+            crate::logs::index_vector_log_row(builder, model_opt.as_deref(), rows, i)
+        }
+    });
+    let vectors = match (vector_plan, vector_add.as_ref()) {
+        (Some((dim, fields, model_fingerprint, _)), Some(add)) => Some(VectorRows {
+            budget,
+            fields,
+            dim,
+            chunk_chars: opts.vector_chunk_chars,
+            model_fingerprint,
+            add,
+        }),
+        _ => None,
+    };
     let indexes = ObjectIndexes {
         terms: opts.term_index.map(|k| (opts.spool_dir.as_path(), Some(opts.resources.scratch().disk.clone()), Some(budget.clone()), k)),
         ranked: opts.ranked_index.then_some(RankedRows { budget, tenant, fields: &opts.ranked_fields, add: crate::logs::index_ranked_log_row }),
+        vectors,
     };
     let encoded = encode_spooled_object_with_indexes(
         rows_out,

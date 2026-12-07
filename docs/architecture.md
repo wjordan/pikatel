@@ -21,7 +21,7 @@ Compression belongs to zform.
 
 | component | owns | excludes |
 | --- | --- | --- |
-| `crates/log-object` | database object assembly, zform adapter, term/identifier indexes, column dependency names and selective reads | tenant profiles, database manifests, object-store clients, query orchestration, HTTP |
+| `crates/log-object` | database object assembly, zform adapter, term/identifier/ranked/`VEC1` chunk-vector indexes, column dependency names and selective reads | tenant profiles, database manifests, object-store clients, query orchestration, HTTP |
 | `crates/resource-budget` | hierarchical reservations, tracked buffers, spill files, bounded cache and concurrent miss coordination | default database limits, CLI flags, per-query policy |
 | `crates/telemetry-digest` | streaming SHA-256, HMAC-SHA256 and hexadecimal encoding | object-store clients and signing policy |
 | `src/resources.rs`, `resource_runtime.rs` | database budget tree and query lifetime accounting | generic allocation and cache implementation |
@@ -65,7 +65,10 @@ writes check the previous object's version. Stores without atomic conditional wr
 need a single writer per namespace. A server can serve its cached snapshot until it
 reloads or encounters a write conflict. Local writes use an atomic rename. Older BYOV
 and BYV2 snapshots need their matching `.tomb` file and migrate on the next successful
-write. Each write still rewrites the namespace.
+write. Each write still rewrites the namespace. When `--embed-model-dir` is configured,
+one mmap'd pure-Rust `Model2VecWeights` instance is shared between `LogsStore` (`VEC1`
+chunk vectors and hybrid `fuse` queries, see [ranked-search.md](ranked-search.md)) and
+`VectorStore` (auto-embedding upserts and `"semantic"` namespace queries).
 
 Public format types support query adapters without shared module scope or private-interface
 suppression. Codec tests live in the codec crate; store/query integration tests live in the

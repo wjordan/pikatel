@@ -129,6 +129,9 @@ fn encode_line_block(
     let mut cols = vec![EncodedCol { name: "_msg".into(), mode, data }];
     let mut blooms = vec![BlockBloom { col: "_msg".into(), tok: Vec::new(), tri: Vec::new(), num: None }];
     for (c, name) in rows.names.iter().enumerate() {
+        if name == super::vector_index::BYOV_COLUMN {
+            continue;
+        }
         let vals = rows.col(c);
         let mut graph = || frame_column(super::COL_GRAPH, &zform::column::Encoder::default().encode(&vals), zenc);
         let mut data = if hints.message_column { super::columns::hex_or_graph(&vals, graph) } else { graph() };
@@ -239,9 +242,19 @@ pub struct RankedRows<'a> {
     pub add: fn(&mut super::ranked_index::FieldBuilders, &str, &[(String, String)], &BlockRows, usize) -> Result<(), String>,
 }
 
+pub struct VectorRows<'a> {
+    pub budget: &'a std::sync::Arc<resource_budget::Budget>,
+    pub fields: &'a [String],
+    pub dim: u16,
+    pub chunk_chars: u32,
+    pub model_fingerprint: u64,
+    pub add: &'a dyn Fn(&mut super::vector_index::VectorFieldBuilders, &BlockRows, usize) -> Result<(), String>,
+}
+
 pub struct ObjectIndexes<'a> {
     pub terms: Option<TermSpill<'a>>,
     pub ranked: Option<RankedRows<'a>>,
+    pub vectors: Option<VectorRows<'a>>,
 }
 
 pub fn encode_spooled_object<W: Write>(
@@ -256,7 +269,7 @@ pub fn encode_spooled_object<W: Write>(
     lines: &LineOpts,
 ) -> Result<(W, usize, usize, i64, i64, Vec<u8>, PlanFit), String> {
     encode_spooled_object_with_indexes(
-        rows, sink, profile_hash, no_text, ObjectIndexes { terms: term_index, ranked: None },
+        rows, sink, profile_hash, no_text, ObjectIndexes { terms: term_index, ranked: None, vectors: None },
         row_order, hints, zstd_level, lines,
     )
 }
@@ -355,15 +368,28 @@ pub fn encode_spooled_object_with_indexes<W: Write>(
         Some(r) => Some((super::ranked_index::FieldBuilders::new(r.budget, r.fields)?, r.tenant, r.add)),
         None => None,
     };
+    let mut vectors = match indexes.vectors {
+        Some(v) => Some((
+            super::vector_index::VectorFieldBuilders::new(
+                v.budget,
+                v.fields,
+                v.dim,
+                v.chunk_chars,
+                v.model_fingerprint,
+            )?,
+            v.add,
+        )),
+        None => None,
+    };
     // Fields can reference the completed message file, so encode messages first.
-    let mut written = if hints.message_column && lines.profile.is_none() && terms.is_none() && ranked.is_none() {
+    let mut written = if hints.message_column && lines.profile.is_none() && terms.is_none() && ranked.is_none() && vectors.is_none() {
         None
     } else {
         let local = if lines.profile.is_none() { local_profile(&blocks, &mut spool)? } else { None };
         // Top-k reads decompress only the text frames containing the winning rows. The
         // timestamp and attribute columns keep their ordinary, larger blocks.
         let block_bytes = super::ingest_raw::block_byte_limit();
-        let frame_bytes = if ranked.is_some() { block_bytes.min(8 << 10) } else { block_bytes };
+        let frame_bytes = if ranked.is_some() || vectors.is_some() { block_bytes.min(8 << 10) } else { block_bytes };
         let mut survey = LineSurvey::new(lines, local, zstd_level, frame_bytes)?;
         if survey.reads() {
             for spec in &blocks {
@@ -375,6 +401,9 @@ pub fn encode_spooled_object_with_indexes<W: Write>(
             let rows = load_rows(spec, &mut spool)?;
             if let Some((builder, tenant, add)) = &mut ranked {
                 for i in 0..rows.len() { add(builder, tenant, spec.labels, &rows, i)?; }
+            }
+            if let Some((builder, add)) = &mut vectors {
+                for i in 0..rows.len() { add(builder, &rows, i)?; }
             }
             let msgs = rows.msgs();
             let (pushed, tokenized) = std::thread::scope(|s| {
@@ -419,6 +448,9 @@ pub fn encode_spooled_object_with_indexes<W: Write>(
     }
     if let Some((builder, _, _)) = ranked {
         asm.set_ranked_index(builder);
+    }
+    if let Some((builder, _)) = vectors {
+        asm.set_vector_index(builder);
     }
     let (sink, total, idx_len) = asm.finish(prof_opt, &mut zenc)?;
     let summary_bloom = build_bloom(&summary_tokens);

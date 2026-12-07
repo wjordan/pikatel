@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 pub const DEFAULT_TENANT: &str = "default";
 pub const DEFAULT_MAX_RESIDENT_NAMESPACES: usize = 256;
@@ -93,7 +93,7 @@ pub struct VectorStore {
     max_resident_namespaces: usize,
     access_clock: AtomicU64,
     evictions: AtomicU64,
-    embedder: Option<Arc<Model2VecWeights>>,
+    embedder: RwLock<Option<Arc<Model2VecWeights>>>,
 }
 
 impl VectorStore {
@@ -140,7 +140,7 @@ impl VectorStore {
             max_resident_namespaces: max_resident_namespaces.max(1),
             access_clock: AtomicU64::new(1),
             evictions: AtomicU64::new(0),
-            embedder,
+            embedder: RwLock::new(embedder),
         })
     }
 
@@ -148,8 +148,12 @@ impl VectorStore {
         self.bucket.as_ref()
     }
 
-    pub fn embedder(&self) -> Option<&Arc<Model2VecWeights>> {
-        self.embedder.as_ref()
+    pub fn embedder(&self) -> Option<Arc<Model2VecWeights>> {
+        self.embedder.read().unwrap().clone()
+    }
+
+    pub fn set_embedder(&self, embedder: Option<Arc<Model2VecWeights>>) {
+        *self.embedder.write().unwrap() = embedder;
     }
 
     pub fn resident_namespaces_count(&self) -> usize {
@@ -279,14 +283,15 @@ impl VectorStore {
         records: Vec<ByovRecordInput>,
     ) -> Result<(usize, usize), String> {
         let (t, ns_name) = Self::resolve_tenant_and_namespace(tenant, namespace);
+        let embedder = self.embedder();
         let dim = records
             .iter()
             .find_map(|r| r.vector.as_ref().map(|v| v.len()))
-            .or_else(|| self.embedder.as_ref().map(|e| e.dim))
+            .or_else(|| embedder.as_ref().map(|e| e.dim))
             .unwrap_or(128);
         let ns_arc = self.get_or_create_tenant_namespace(&t, &ns_name, dim)?;
         let mut ns = ns_arc.lock().unwrap();
-        ns.upsert_batch(records, self.embedder.as_deref())
+        ns.upsert_batch(records, embedder.as_deref())
     }
 
     /// Tombstones a slice of primary-key IDs in `namespace`. Returns number of newly tombstoned rows.

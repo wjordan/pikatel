@@ -3,7 +3,7 @@ use super::platform::MmapBytes;
 use super::text_search::xxh64;
 use super::wire::{read_bytes, read_string, read_uvarint};
 use super::json::{JsonVal, parse_json_val};
-use super::search_ext::{HeapCandidate, VEC_DIM, embed_text_128d, score_text_bm25_terms, stem_ascii_word, tokenize_query_terms};
+use super::search_ext::{HeapCandidate, VEC_DIM, embed_text_128d, score_text_bm25_terms, tokenize_query_terms};
 use super::ingest_raw;
 use std::collections::{BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
@@ -49,19 +49,55 @@ pub struct Model2VecWeights {
     pub(super) mmap: MmapBytes,
     pub(super) data_offset: usize,
     pub vocab_size: usize,
+    pub stride_dim: usize,
     pub dim: usize,
     pub dtype: SafetensorDtype,
+    pub fingerprint: u64,
+    pub(super) unk_id: Option<u32>,
     pub(super) vocab_hash_map: HashMap<u64, u32>,
+}
+
+impl std::fmt::Debug for Model2VecWeights {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Model2VecWeights")
+            .field("vocab_size", &self.vocab_size)
+            .field("stride_dim", &self.stride_dim)
+            .field("dim", &self.dim)
+            .field("dtype", &self.dtype)
+            .field("fingerprint", &format_args!("{:#018x}", self.fingerprint))
+            .finish()
+    }
+}
+
+fn is_bert_punct(c: char) -> bool {
+    let cp = c as u32;
+    (33..=47).contains(&cp)
+        || (58..=64).contains(&cp)
+        || (91..=96).contains(&cp)
+        || (123..=126).contains(&cp)
+        || (!c.is_ascii() && !c.is_alphanumeric() && !c.is_whitespace() && !c.is_control())
 }
 
 impl Model2VecWeights {
     pub fn load_dir(dir: &Path) -> Result<Self, String> {
+        Self::load_dir_with_dim(dir, None)
+    }
+
+    pub fn load_dir_with_dim(dir: &Path, truncate_dim: Option<usize>) -> Result<Self, String> {
         let st_path = dir.join("model.safetensors");
         let tok_path = dir.join("tokenizer.json");
-        Self::load_files(&st_path, &tok_path)
+        Self::load_files_with_dim(&st_path, &tok_path, truncate_dim)
     }
 
     pub fn load_files(safetensors_path: &Path, tokenizer_path: &Path) -> Result<Self, String> {
+        Self::load_files_with_dim(safetensors_path, tokenizer_path, None)
+    }
+
+    pub fn load_files_with_dim(
+        safetensors_path: &Path,
+        tokenizer_path: &Path,
+        truncate_dim: Option<usize>,
+    ) -> Result<Self, String> {
         let mmap = MmapBytes::open(safetensors_path)?;
         if mmap.len() < 8 {
             return Err("safetensors file too small (< 8 bytes)".into());
@@ -77,11 +113,15 @@ impl Model2VecWeights {
             .as_obj()
             .ok_or_else(|| "safetensors header is not a JSON object".to_string())?;
 
-        // Prefer "embeddings" tensor or first 2D tensor [vocab_size, dim]
+        // Prefer "embeddings" (Model2Vec) or "embedding.weight" (StaticEmbedding), else first 2D tensor.
         let mut chosen_meta: Option<&HashMap<String, JsonVal>> = None;
-        if let Some(v) = obj.get("embeddings").and_then(|v| v.as_obj()) {
-            chosen_meta = Some(v);
-        } else {
+        for preferred in ["embeddings", "embedding.weight"] {
+            if let Some(v) = obj.get(preferred).and_then(|v| v.as_obj()) {
+                chosen_meta = Some(v);
+                break;
+            }
+        }
+        if chosen_meta.is_none() {
             for (k, v) in obj {
                 if k == "__metadata__" {
                     continue;
@@ -107,13 +147,24 @@ impl Model2VecWeights {
             other => return Err(format!("unsupported safetensors dtype: {}", other)),
         };
 
-        let (vocab_size, dim) = match meta.get("shape") {
+        let (vocab_size, stride_dim) = match meta.get("shape") {
             Some(JsonVal::Arr(arr)) if arr.len() == 2 => {
                 let v = arr[0].as_i64().unwrap_or(0) as usize;
                 let d = arr[1].as_i64().unwrap_or(0) as usize;
                 (v, d)
             }
             _ => return Err("invalid shape in safetensors metadata".into()),
+        };
+        if vocab_size == 0 || stride_dim == 0 {
+            return Err("embedding tensor dimensions must be nonzero".into());
+        }
+        let dim = match truncate_dim {
+            Some(0) => return Err("embed dimension must be nonzero".into()),
+            Some(d) if d > stride_dim => {
+                return Err(format!("embed dimension {d} exceeds model width {stride_dim}"));
+            }
+            Some(d) => d,
+            None => stride_dim,
         };
 
         let (start_off, end_off) = match meta.get("data_offsets") {
@@ -130,8 +181,8 @@ impl Model2VecWeights {
             SafetensorDtype::F32 => 4,
             SafetensorDtype::F16 => 2,
         };
-        let expected_bytes = vocab_size * dim * elem_bytes;
-        if end_off - start_off < expected_bytes || data_offset + expected_bytes > mmap.len() {
+        let expected_bytes = vocab_size * stride_dim * elem_bytes;
+        if end_off.saturating_sub(start_off) < expected_bytes || data_offset + expected_bytes > mmap.len() {
             return Err("safetensors tensor data out of bounds".into());
         }
 
@@ -140,6 +191,7 @@ impl Model2VecWeights {
         let mut tpos = 0usize;
         let tok_json = parse_json_val(&tok_bytes, &mut tpos)?;
         let mut vocab_hash_map: HashMap<u64, u32> = HashMap::with_capacity(vocab_size * 2);
+        let mut unk_id: Option<u32> = None;
 
         if let Some(root) = tok_json.as_obj() {
             let vocab_obj = root
@@ -154,6 +206,9 @@ impl Model2VecWeights {
                     if let Some(id) = id_val.as_i64() {
                         let tid = id as u32;
                         if (tid as usize) < vocab_size {
+                            if tok_str == "[UNK]" {
+                                unk_id = Some(tid);
+                            }
                             vocab_hash_map.insert(xxh64(tok_str.as_bytes()), tid);
                         }
                     }
@@ -168,23 +223,40 @@ impl Model2VecWeights {
                     if idx >= vocab_size {
                         break;
                     }
-                    if let JsonVal::Arr(pair) = item {
-                        if let Some(s) = pair.first().and_then(|x| x.as_str()) {
-                            vocab_hash_map.insert(xxh64(s.as_bytes()), idx as u32);
+                    let tok = match item {
+                        JsonVal::Arr(pair) => pair.first().and_then(|x| x.as_str()),
+                        other => other.as_str(),
+                    };
+                    if let Some(s) = tok {
+                        if s == "[UNK]" {
+                            unk_id = Some(idx as u32);
                         }
-                    } else if let Some(s) = item.as_str() {
                         vocab_hash_map.insert(xxh64(s.as_bytes()), idx as u32);
                     }
                 }
             }
         }
 
+        // Fingerprint tensor metadata + boundary weight bytes so VEC1 objects verify model identity.
+        let mut fp_buf = Vec::with_capacity(64 + 128);
+        fp_buf.extend_from_slice(&(vocab_size as u64).to_le_bytes());
+        fp_buf.extend_from_slice(&(stride_dim as u64).to_le_bytes());
+        fp_buf.extend_from_slice(&(dim as u64).to_le_bytes());
+        fp_buf.push(match dtype { SafetensorDtype::F32 => 1, SafetensorDtype::F16 => 2 });
+        let sample = expected_bytes.min(64);
+        fp_buf.extend_from_slice(&mmap[data_offset..data_offset + sample]);
+        fp_buf.extend_from_slice(&mmap[data_offset + expected_bytes - sample..data_offset + expected_bytes]);
+        let fingerprint = xxh64(&fp_buf);
+
         Ok(Self {
             mmap,
             data_offset,
             vocab_size,
+            stride_dim,
             dim,
             dtype,
+            fingerprint,
+            unk_id,
             vocab_hash_map,
         })
     }
@@ -198,7 +270,7 @@ impl Model2VecWeights {
         let d_len = self.dim.min(acc.len());
         match self.dtype {
             SafetensorDtype::F32 => {
-                let row_byte_off = self.data_offset + tid * self.dim * 4;
+                let row_byte_off = self.data_offset + tid * self.stride_dim * 4;
                 let bytes = &self.mmap[row_byte_off..row_byte_off + d_len * 4];
                 for d in 0..d_len {
                     let v = f32::from_le_bytes([
@@ -211,7 +283,7 @@ impl Model2VecWeights {
                 }
             }
             SafetensorDtype::F16 => {
-                let row_byte_off = self.data_offset + tid * self.dim * 2;
+                let row_byte_off = self.data_offset + tid * self.stride_dim * 2;
                 let bytes = &self.mmap[row_byte_off..row_byte_off + d_len * 2];
                 for d in 0..d_len {
                     let bits = u16::from_le_bytes([bytes[d * 2], bytes[d * 2 + 1]]);
@@ -221,80 +293,118 @@ impl Model2VecWeights {
         }
     }
 
-    pub fn embed_f32(&self, text: &[u8], out: &mut [f32]) {
-        for x in out.iter_mut() {
-            *x = 0.0;
-        }
-        let limit = text.len().min(512);
-        let mut word_buf = [0u8; 64];
-        let mut sub_buf = [0u8; 66];
-        sub_buf[0] = b'#';
-        sub_buf[1] = b'#';
-        let mut i = 0usize;
+    /// Greedy longest-match WordPiece tokenization + unweighted mean pool + L2 normalization
+    /// matching `sentence_transformers.models.StaticEmbedding` / `model2vec`.
+    /// Returns `true` when at least one vocabulary token matched and produced a nonzero vector.
+    pub fn embed_str(&self, text: &str, out: &mut [f32]) -> bool {
+        out.fill(0.0);
         let mut matched_tokens = 0usize;
+        let mut word = String::with_capacity(64);
+        let mut piece_buf = String::with_capacity(68);
+        let mut sub_ids: Vec<u32> = Vec::with_capacity(8);
 
-        while i < limit {
-            while i < limit && !text[i].is_ascii_alphanumeric() {
-                i += 1;
+        let mut emit_word = |w: &str, acc: &mut [f32]| {
+            if w.is_empty() || w.chars().count() > 100 {
+                return;
             }
-            let mut wlen = 0usize;
-            while i < limit && text[i].is_ascii_alphanumeric() {
-                if wlen < word_buf.len() {
-                    word_buf[wlen] = text[i].to_ascii_lowercase();
-                    wlen += 1;
-                }
-                i += 1;
-            }
-            if wlen < 2 {
-                continue;
-            }
-            let w = &word_buf[..wlen];
-            let h = xxh64(w);
-            if let Some(&tid) = self.vocab_hash_map.get(&h) {
-                let sif = 1.0f32 / (1.0f32 + 1e-3f32 * (tid as f32));
-                self.add_token_row(tid, sif, out);
-                matched_tokens += 1;
-                continue;
-            }
-            // Subword prefix / stem / character trigram fallback inside vocab_hash_map
-            let stem = stem_ascii_word(w);
-            if stem.len() >= 3 && stem.len() != w.len() {
-                if let Some(&tid) = self.vocab_hash_map.get(&xxh64(stem)) {
-                    let sif = 0.9f32 / (1.0f32 + 1e-3f32 * (tid as f32));
-                    self.add_token_row(tid, sif, out);
+            if let Some(&tid) = self.vocab_hash_map.get(&xxh64(w.as_bytes())) {
+                if self.unk_id != Some(tid) {
+                    self.add_token_row(tid, 1.0, acc);
                     matched_tokens += 1;
-                    continue;
                 }
+                return;
             }
-            if wlen >= 4 {
-                for k in 0..wlen - 2 {
-                    sub_buf[2] = w[k];
-                    sub_buf[3] = w[k + 1];
-                    sub_buf[4] = w[k + 2];
-                    let sh = xxh64(&sub_buf[..5]);
-                    if let Some(&tid) = self.vocab_hash_map.get(&sh) {
-                        self.add_token_row(tid, 0.35, out);
-                        matched_tokens += 1;
-                    } else if self.vocab_size > 0 {
-                        let fallback_tid = (sh as usize % self.vocab_size) as u32;
-                        self.add_token_row(fallback_tid, 0.15, out);
+            // Greedy longest-match WordPiece subword split.
+            sub_ids.clear();
+            let mut start = 0usize;
+            let len = w.len();
+            let mut bad = false;
+            while start < len {
+                let mut end = len;
+                let mut found = None;
+                while start < end {
+                    let key_bytes = if start == 0 {
+                        w[start..end].as_bytes()
+                    } else {
+                        piece_buf.clear();
+                        piece_buf.push_str("##");
+                        piece_buf.push_str(&w[start..end]);
+                        piece_buf.as_bytes()
+                    };
+                    if let Some(&tid) = self.vocab_hash_map.get(&xxh64(key_bytes)) {
+                        found = Some(tid);
+                        break;
+                    }
+                    // Step back one Unicode scalar value.
+                    end = w[..end].char_indices().next_back().map_or(start, |(idx, _)| idx);
+                }
+                let Some(tid) = found else {
+                    bad = true;
+                    break;
+                };
+                sub_ids.push(tid);
+                start = end;
+            }
+            if !bad {
+                for &tid in &sub_ids {
+                    if self.unk_id != Some(tid) {
+                        self.add_token_row(tid, 1.0, acc);
                         matched_tokens += 1;
                     }
                 }
             }
+        };
+
+        for ch in text.chars() {
+            if ch.is_whitespace() || ch.is_control() {
+                if !word.is_empty() {
+                    emit_word(&word, out);
+                    word.clear();
+                }
+            } else if is_bert_punct(ch) {
+                if !word.is_empty() {
+                    emit_word(&word, out);
+                    word.clear();
+                }
+                let mut tmp = [0u8; 4];
+                emit_word(ch.encode_utf8(&mut tmp), out);
+            } else if ch.is_ascii() {
+                word.push(ch.to_ascii_lowercase());
+            } else {
+                for lc in ch.to_lowercase() {
+                    word.push(lc);
+                }
+            }
+        }
+        if !word.is_empty() {
+            emit_word(&word, out);
         }
 
         if matched_tokens == 0 {
-            return;
+            return false;
         }
+        let d_len = self.dim.min(out.len());
         let mut norm_sq = 0.0f32;
-        for &x in out.iter() {
+        for &x in &out[..d_len] {
             norm_sq += x * x;
         }
-        if norm_sq > 1e-12 {
-            let inv = 1.0f32 / norm_sq.sqrt();
-            for x in out.iter_mut() {
-                *x *= inv;
+        if norm_sq <= 1e-12 {
+            out.fill(0.0);
+            return false;
+        }
+        let inv = 1.0f32 / norm_sq.sqrt();
+        for x in &mut out[..d_len] {
+            *x *= inv;
+        }
+        true
+    }
+
+    pub fn embed_f32(&self, text: &[u8], out: &mut [f32]) {
+        match std::str::from_utf8(text) {
+            Ok(s) => { self.embed_str(s, out); }
+            Err(_) => {
+                let s = String::from_utf8_lossy(text);
+                self.embed_str(&s, out);
             }
         }
     }

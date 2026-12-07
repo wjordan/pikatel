@@ -654,21 +654,209 @@ pub(crate) fn dispatch_stream(
     }
 }
 
-/// `fuse` lists `{"line_only":true}` and `{"field":NAME}` selectors, each ranked on its own.
+fn parse_f32_array(val: &JsonVal, label: &str) -> Result<Vec<f32>, String> {
+    let arr = val
+        .as_arr()
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| format!("{label} must be a nonempty array of numbers"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let JsonVal::Num(_, _, f) = item else {
+            return Err(format!("{label} elements must be finite numbers"));
+        };
+        let x = *f as f32;
+        if !x.is_finite() {
+            return Err(format!("{label} elements must be finite numbers"));
+        }
+        out.push(x);
+    }
+    Ok(out)
+}
+
+fn parse_entry_vectors(
+    val: &JsonVal,
+    line: &str,
+    fields: &crate::logs::Fields,
+    batch_dim: &mut Option<u16>,
+) -> Result<Vec<u8>, String> {
+    let obj = val.as_obj().ok_or("entry vectors must be a JSON object")?;
+    if obj.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut keys: Vec<&String> = obj.keys().collect();
+    keys.sort_unstable();
+    let mut chunks: Vec<(&str, u32, u32, Vec<f32>)> = Vec::new();
+    let mut check_dim = |len: usize| -> Result<u16, String> {
+        let d = u16::try_from(len)
+            .ok()
+            .filter(|&d| d > 0)
+            .ok_or("vector dimension must be between 1 and 65535")?;
+        if let Some(prev) = *batch_dim {
+            if prev != d {
+                return Err(format!("vector dimension {d} does not match batch dimension {prev}"));
+            }
+        } else {
+            *batch_dim = Some(d);
+        }
+        Ok(d)
+    };
+    let parse_u32 = |v: &JsonVal, name: &str| -> Result<u32, String> {
+        match v {
+            JsonVal::Num(_, n, f) if *f >= 0.0 && f.fract() == 0.0 => {
+                u32::try_from(*n).map_err(|_| format!("vector chunk {name} exceeds u32"))
+            }
+            _ => Err(format!("vector chunk {name} must be a nonnegative integer")),
+        }
+    };
+    let mut derived: Option<crate::logs::Fields> = None;
+    for fname in keys {
+        let fval = &obj[fname];
+        let key = if fname == "_msg" { "" } else { fname.as_str() };
+        let target_text = if key.is_empty() {
+            line
+        } else if let Some(v) = fields.get(key) {
+            v
+        } else {
+            if derived.is_none() && line.trim_start().starts_with('{') {
+                let mut d = crate::logs::Fields::default();
+                crate::logs::extract_json_into(line, &mut d);
+                derived = Some(d);
+            }
+            derived.as_ref().and_then(|d| d.get(key)).unwrap_or("")
+        };
+        let arr = fval
+            .as_arr()
+            .filter(|a| !a.is_empty())
+            .ok_or("each vectors field must be a float array or an array of chunk objects")?;
+        match &arr[0] {
+            JsonVal::Num(..) => {
+                let vec = parse_f32_array(fval, "vector")?;
+                check_dim(vec.len())?;
+                let len = u32::try_from(target_text.len())
+                    .map_err(|_| "vector field text exceeds u32")?;
+                chunks.push((key, 0, len, vec));
+            }
+            JsonVal::Obj(..) => {
+                for item in arr {
+                    let co = item
+                        .as_obj()
+                        .ok_or("vector chunk entries must be JSON objects")?;
+                    if co
+                        .keys()
+                        .any(|k| !matches!(k.as_str(), "start" | "len" | "vector"))
+                    {
+                        return Err("vector chunk accepts start, len, and vector".into());
+                    }
+                    let vec = parse_f32_array(
+                        co.get("vector").ok_or("vector chunk requires vector")?,
+                        "vector",
+                    )?;
+                    check_dim(vec.len())?;
+                    let (start, len) = match (co.get("start"), co.get("len")) {
+                        (None, None) => (
+                            0u32,
+                            u32::try_from(target_text.len())
+                                .map_err(|_| "vector field text exceeds u32")?,
+                        ),
+                        (Some(sv), Some(lv)) => (parse_u32(sv, "start")?, parse_u32(lv, "len")?),
+                        _ => return Err("vector chunk must specify both start and len or neither".into()),
+                    };
+                    let s = start as usize;
+                    let e = s
+                        .checked_add(len as usize)
+                        .ok_or("vector chunk span overflow")?;
+                    if target_text.get(s..e).is_none() {
+                        return Err(format!(
+                            "vector chunk span [{start}, {e}) is not a valid UTF-8 slice of field {:?}",
+                            if key.is_empty() { "_msg" } else { key }
+                        ));
+                    }
+                    chunks.push((key, start, len, vec));
+                }
+            }
+            _ => {
+                return Err(
+                    "each vectors field must be a float array or an array of chunk objects".into(),
+                );
+            }
+        }
+    }
+    let Some(dim) = *batch_dim else {
+        return Ok(Vec::new());
+    };
+    let refs: Vec<(&str, u32, u32, &[f32])> = chunks
+        .iter()
+        .map(|(k, s, l, v)| (*k, *s, *l, v.as_slice()))
+        .collect();
+    log_object::vector_index::encode_row_byov(dim, &refs)
+}
+
+/// `fuse` lists 1–8 lexical, semantic or BYOV selectors, each ranked on its own and combined by
+/// weighted reciprocal rank (`weight / (60 + rank)`).
 fn fused_log_hits(
-    db: &UnifiedDb, tenant: &str, bm25: &str, obj: &HashMap<String, JsonVal>, fuse: &JsonVal,
+    db: &UnifiedDb, tenant: &str, bm25: Option<&str>, obj: &HashMap<String, JsonVal>, fuse: &JsonVal,
     time: (i64, i64), limit: usize, rows: bool,
 ) -> Result<Vec<crate::logs::FusedLogHit>, String> {
-    use crate::logs::Bm25Field;
-    let fields = fuse.as_arr().filter(|list| (1..=8).contains(&list.len())).ok_or("fuse must list one to eight selectors")?
-        .iter().map(|selector| {
-            let entry = selector.as_obj().filter(|o| o.len() == 1).and_then(|o| o.iter().next());
-            match entry.map(|(key, value)| (key.as_str(), value)) {
-                Some(("line_only", JsonVal::Bool(true))) => Ok(Bm25Field::Line),
-                Some(("field", JsonVal::Str(name))) if !name.is_empty() => Ok(Bm25Field::Field(name)),
-                _ => Err(r#"each fuse selector is {"line_only":true} or {"field":NAME}"#),
+    use crate::logs::{Bm25Field, FusedSelector, HybridFusedQuery};
+    let list = fuse.as_arr().filter(|list| (1..=8).contains(&list.len())).ok_or("fuse must list one to eight selectors")?;
+    enum OwnedSelector<'a> {
+        Bm25 { field: Option<Bm25Field<'a>>, query: &'a str, weight: f64 },
+        Semantic { field: Bm25Field<'a>, query: &'a str, weight: f64 },
+        Vector { field: Bm25Field<'a>, query: Vec<f32>, weight: f64 },
+    }
+    let mut owned = Vec::with_capacity(list.len());
+    let mut needs_ranked = false;
+    let mut needs_embedder = false;
+    for selector in list {
+        let s = selector.as_obj().ok_or("each fuse selector must be an object")?;
+        if s.keys().any(|k| !matches!(k.as_str(), "all" | "line_only" | "field" | "weight" | "semantic" | "vector")) {
+            return Err("fuse selector accepts all, line_only, field, weight, semantic, and vector".into());
+        }
+        let target = match (s.get("all"), s.get("line_only"), s.get("field")) {
+            (Some(JsonVal::Bool(true)), None, None) => None,
+            (None, Some(JsonVal::Bool(true)), None) => Some(Bm25Field::Line),
+            (None, None, Some(JsonVal::Str(name))) if !name.is_empty() => Some(Bm25Field::Field(name.as_str())),
+            _ => return Err(r#"each fuse selector requires {"all":true}, {"line_only":true}, or {"field":NAME}"#.into()),
+        };
+        let weight = match s.get("weight") {
+            None => 1.0,
+            Some(JsonVal::Num(_, _, f)) if f.is_finite() && *f > 0.0 => *f,
+            Some(_) => return Err("selector weight must be a positive finite number".into()),
+        };
+        match (s.get("semantic"), s.get("vector")) {
+            (Some(_), Some(_)) => return Err("choose either semantic or vector in a fuse selector".into()),
+            (None, None) => {
+                let q = bm25.ok_or("lexical fuse selectors require a BM25 query")?;
+                needs_ranked = true;
+                owned.push(OwnedSelector::Bm25 { field: target, query: q, weight });
             }
-        }).collect::<Result<Vec<_>, _>>()?;
+            (Some(val), None) => {
+                let Some(field) = target else {
+                    return Err("semantic selectors require line_only or field".into());
+                };
+                let q = match val {
+                    JsonVal::Bool(true) => bm25.ok_or("semantic:true requires a top-level bm25 query")?,
+                    JsonVal::Str(text) => text.as_str(),
+                    _ => return Err("semantic must be true or a query string".into()),
+                };
+                needs_embedder = true;
+                owned.push(OwnedSelector::Semantic { field, query: q, weight });
+            }
+            (None, Some(val)) => {
+                let Some(field) = target else {
+                    return Err("vector selectors require line_only or field".into());
+                };
+                let vec = parse_f32_array(val, "vector")?;
+                owned.push(OwnedSelector::Vector { field, query: vec, weight });
+            }
+        }
+    }
+    if needs_ranked && !db.logs.ranked_index_enabled() {
+        return Err("lexical fuse requires --log-term-index=ranked".into());
+    }
+    if needs_embedder && db.logs.embedder().is_none() {
+        return Err("semantic search requires --embed-model-dir".into());
+    }
     let uint = |from: &HashMap<String, JsonVal>, key: &str, default: usize, range: std::ops::RangeInclusive<usize>| match from.get(key) {
         None => Ok(default),
         Some(JsonVal::Num(_, n, f)) if f.fract() == 0.0 && usize::try_from(*n).is_ok_and(|n| *f >= 0.0 && range.contains(&n)) => Ok(*n as usize),
@@ -682,8 +870,20 @@ fn fused_log_hits(
             Some((uint(spec, "count", 1, 1..=16)?, uint(spec, "chars", 512, 16..=65_536)?))
         }
     };
-    let request = crate::logs::FusedQuery { fields: &fields, time, depth: uint(obj, "fuse_depth", 60, 1..=10_000)?, limit, rows, passages };
-    Ok(db.logs.bm25_fused(tenant, bm25, &request)?)
+    let selectors: Vec<_> = owned.iter().map(|s| match s {
+        OwnedSelector::Bm25 { field, query, weight } => FusedSelector::Bm25 { field: *field, query, weight: *weight },
+        OwnedSelector::Semantic { field, query, weight } => FusedSelector::Semantic { field: *field, query, weight: *weight },
+        OwnedSelector::Vector { field, query, weight } => FusedSelector::Vector { field: *field, query: query.as_slice(), weight: *weight },
+    }).collect();
+    let request = HybridFusedQuery {
+        selectors: &selectors,
+        time,
+        depth: uint(obj, "fuse_depth", 60, 1..=10_000)?,
+        limit,
+        rows,
+        passages,
+    };
+    Ok(db.logs.fused_search(tenant, &request)?)
 }
 
 fn fused_log_json(hits: &[crate::logs::FusedLogHit]) -> String {
@@ -1077,6 +1277,7 @@ fn route_request(
                 }
             }
             let mut entries = Vec::new();
+            let mut batch_vec_dim: Option<u16> = None;
             if let Some(JsonVal::Arr(arr)) = obj.get("entries") {
                 for item in arr {
                     if let Some(eo) = item.as_obj() {
@@ -1094,7 +1295,14 @@ fn route_request(
                                 }
                             }
                         }
-                        entries.push(LogEntry { t, line, fields: fields.finish().0 });
+                        let mut built = fields.finish().0;
+                        if let Some(vval) = eo.get("vectors") {
+                            let blob = parse_entry_vectors(vval, &line, &built, &mut batch_vec_dim)?;
+                            if !blob.is_empty() {
+                                built.set_byov(&blob);
+                            }
+                        }
+                        entries.push(LogEntry { t, line, fields: built });
                     }
                 }
             }
@@ -1143,16 +1351,14 @@ fn route_request(
                 (false, None) => None,
             };
             let bm25 = obj.get("bm25").and_then(|v| v.as_str());
+            if let Some(fuse) = obj.get("fuse") {
+                if field.is_some() { return Err("choose either fuse or a single field".into()); }
+                let hits = fused_log_hits(db, tenant, bm25, obj, fuse, (min_t, max_t), limit, !refs_only)?;
+                return Ok(fused_log_json(&hits));
+            }
             if refs_only || field.is_some() {
                 if bm25.is_none() { return Err("field selection and refs_only require a BM25 query".into()); }
                 if !db.logs.ranked_index_enabled() { return Err("field selection and refs_only require --log-term-index=ranked".into()); }
-            }
-            if let Some(fuse) = obj.get("fuse") {
-                let Some(bm25_q) = bm25 else { return Err("fuse requires a BM25 query".into()) };
-                if field.is_some() { return Err("choose either fuse or a single field".into()); }
-                if !db.logs.ranked_index_enabled() { return Err("fuse requires --log-term-index=ranked".into()); }
-                let hits = fused_log_hits(db, tenant, bm25_q, obj, fuse, (min_t, max_t), limit, !refs_only)?;
-                return Ok(fused_log_json(&hits));
             }
             if obj.contains_key("passages") || obj.contains_key("fuse_depth") {
                 return Err("passages and fuse_depth require fuse".into());
@@ -2443,6 +2649,176 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_semantic_fuse_indexes_vec1_chunks_scores_head_and_returns_passages() {
+        use crate::storage::ObjectStore;
+        use serde_json::{Value, json};
+        let dir = std::env::temp_dir().join(format!("hybrid-sem-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let model_dir = dir.join("model");
+        fs::create_dir_all(&model_dir).unwrap();
+        // 6 tokens x 8 dims (Matryoshka-truncated to 4 dims); "espress"+"##o" shares direction with "coffee".
+        let header = br#"{"embedding.weight":{"dtype":"F32","shape":[6,8],"data_offsets":[0,192]}} "#;
+        let mut st = (header.len() as u64).to_le_bytes().to_vec();
+        st.extend_from_slice(header);
+        let rows_f32: [[f32; 8]; 6] = [
+            [0., 0., 0., 0., 0., 0., 0., 0.], // 0: [UNK]
+            [1., 0., 0., 0., 9., 9., 9., 9.], // 1: coffee
+            [0.95, 0.05, 0., 0., 0., 0., 0., 0.], // 2: espress
+            [0.95, 0.05, 0., 0., 0., 0., 0., 0.], // 3: ##o
+            [0., 1., 0., 0., 0., 0., 0., 0.], // 4: latency
+            [0., 0., 1., 0., 0., 0., 0., 0.], // 5: noise
+        ];
+        for row in rows_f32 {
+            for v in row {
+                st.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        fs::write(model_dir.join("model.safetensors"), st).unwrap();
+        fs::write(
+            model_dir.join("tokenizer.json"),
+            br###"{"model":{"vocab":{"[UNK]":0,"coffee":1,"espress":2,"##o":3,"latency":4,"noise":5}}}"###,
+        )
+        .unwrap();
+
+        let weights = Arc::new(crate::text::Model2VecWeights::load_dir_with_dim(&model_dir, Some(4)).unwrap());
+        assert_eq!(weights.dim, 4);
+        assert_eq!(weights.stride_dim, 8);
+
+        let bucket = MemBucket::new();
+        let db = UnifiedDb::new(bucket.clone(), dir.join("vec"), "w", 1 << 20).unwrap();
+        let call = |path, body: Value| dispatch(&db, "POST", path, "", "acme", "", body.to_string().as_bytes());
+        let post = |path, body: Value| {
+            let r = call(path, body);
+            assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+            serde_json::from_slice::<Value>(&r.body).unwrap()
+        };
+
+        // Semantic query fails cleanly before embedder is configured.
+        assert_eq!(
+            call("/v1/logs/query", json!({"fuse":[{"field":"prompt","semantic":"coffee"}]})).status,
+            400
+        );
+
+        db.set_embedder(Some(weights));
+        db.logs.set_log_index_mode(Some(log_object::LogIndexMode::Ranked));
+        db.logs.set_ranked_fields(vec!["prompt".into()]);
+        db.logs.set_vector_fields(vec!["prompt".into(), "_msg".into()]);
+        db.logs.set_vector_chunk_chars(24).unwrap();
+
+        // Row 1: exact lexical + semantic coffee match.
+        // Row 2: pure synonym ("espresso" -> WordPiece "espress"+"##o") late in the text, zero lexical match for "coffee".
+        // Row 3: unrelated latency row.
+        let late_synonym = format!("{} espresso", "noise ".repeat(6));
+        post(
+            "/v1/logs/ingest",
+            json!({"labels":{"agent":"mem"}, "entries":[
+                {"t":1, "line":"morning coffee brew", "fields":{"prompt":"coffee"}},
+                {"t":2, "line":"general chat", "fields":{"prompt":late_synonym}},
+                {"t":3, "line":"high latency alert", "fields":{"prompt":"latency"}}
+            ]}),
+        );
+
+        let seconds = |t: &str| t.parse::<i64>().unwrap() / 1_000_000_000;
+        let check_hybrid = |expect_byov: bool| {
+            // Pure semantic query (no top-level bm25) finds both row 1 ("coffee") and row 2 ("espresso").
+            let sem = post(
+                "/v1/logs/query",
+                json!({"fuse":[{"field":"prompt","semantic":"coffee"}], "passages":{"count":1,"chars":24}}),
+            );
+            let sem_hits = sem["hits"].as_array().unwrap();
+            let sem_ts: Vec<i64> = sem_hits.iter().map(|h| seconds(h["t"].as_str().unwrap())).collect();
+            assert_eq!(sem_ts, [1, 2], "pure semantic must find both coffee and espresso synonym");
+            assert!(
+                sem_hits[1]["passages"][0][0]["text"].as_str().unwrap().contains("espresso"),
+                "semantic passage must return the late chunk containing espresso"
+            );
+
+            // Weighted hybrid BM25 + Semantic: row 1 gets both (1.0/61 + 0.5/61), row 2 gets semantic (0.5/62).
+            let hyb = post(
+                "/v1/logs/query",
+                json!({
+                    "bm25": "coffee",
+                    "fuse": [
+                        {"field": "prompt", "weight": 1.0},
+                        {"field": "prompt", "semantic": true, "weight": 0.5}
+                    ],
+                    "refs_only": true,
+                    "passages": {"count": 1, "chars": 24}
+                }),
+            );
+            let hits = hyb["hits"].as_array().unwrap();
+            assert_eq!(hits.len(), 2);
+            assert_eq!(seconds(hits[0]["t"].as_str().unwrap()), 1);
+            assert_eq!(seconds(hits[1]["t"].as_str().unwrap()), 2);
+            assert!((hits[0]["score"].as_f64().unwrap() - (1.0 / 61.0 + 0.5 / 61.0)).abs() < 1e-12);
+            assert!((hits[1]["score"].as_f64().unwrap() - (0.5 / 62.0)).abs() < 1e-12);
+            assert!(hits[1]["passages"][1][0]["text"].as_str().unwrap().contains("espresso"));
+
+            if expect_byov {
+                let byov = post(
+                    "/v1/logs/query",
+                    json!({"fuse":[{"field":"prompt","vector":[1.0, 0.0, 0.0, 0.0]}]}),
+                );
+                let bts: Vec<i64> = byov["hits"].as_array().unwrap().iter()
+                    .map(|h| seconds(h["t"].as_str().unwrap())).collect();
+                assert_eq!(bts, [1, 2]);
+            }
+        };
+
+        // 1. Unflushed head fallback.
+        check_hybrid(false);
+        // 2. Flushed + compacted into VEC1 object.
+        db.flush_logs("acme").unwrap();
+        post("/v1/maintain", json!({"now_ns": "1700172800000000000"}));
+        let objs = db.logs.engine().list_objects("acme").unwrap();
+        assert!(!objs.is_empty());
+        let obj_bytes = bucket.get(&objs[0].key).unwrap();
+        let insp = log_object::store_view::inspect(&obj_bytes).unwrap();
+        assert!(insp.sections.iter().any(|(name, _)| *name == "vector field directory"));
+        assert!(insp.sections.iter().any(|(name, _)| *name == "vector field chunks"));
+        check_hybrid(true);
+
+        // 3. Mixed compacted VEC1 + fresh unflushed head row.
+        post(
+            "/v1/logs/ingest",
+            json!({"labels":{"agent":"mem"}, "entries":[{"t":4, "line":"head", "fields":{"prompt":"espresso"}}]}),
+        );
+        let mixed = post(
+            "/v1/logs/query",
+            json!({"fuse":[{"field":"prompt","semantic":"coffee"}]}),
+        );
+        let mts: Vec<i64> = mixed["hits"].as_array().unwrap().iter()
+            .map(|h| seconds(h["t"].as_str().unwrap())).collect();
+        assert!(mts.contains(&1) && mts.contains(&2) && mts.contains(&4));
+
+        // 4. VectorStore namespace semantic upsert + query using the shared embedder.
+        post(
+            "/v1/namespaces/kb/upsert",
+            json!({"upserts":[{"id":"e1","text":"espresso"},{"id":"l1","text":"latency"}]}),
+        );
+        let ns_hits = post("/v1/namespaces/kb/query", json!({"semantic":"coffee","top_k":1}));
+        assert_eq!(ns_hits["rows"][0]["id"], "e1");
+        let ns_rank = post("/v1/namespaces/kb/query", json!({"rank_by":["text","Semantic","coffee"],"top_k":1}));
+        assert_eq!(ns_rank["rows"][0]["id"], "e1");
+
+        // 5. Validation errors.
+        for bad in [
+            json!({"fuse":[{"field":"prompt","semantic":true}]}),
+            json!({"fuse":[{"field":"prompt","semantic":"coffee","vector":[1.0]}]}),
+            json!({"fuse":[{"field":"prompt","semantic":"coffee","weight":0}]}),
+            json!({"fuse":[{"field":"prompt","semantic":"coffee","weight":-1.0}]}),
+            json!({"fuse":[{"field":"prompt","vector":[]}]}),
+            json!({"fuse":[{"field":"prompt","vector":[1.0, 2.0]}]}), // dim mismatch vs 4D VEC1
+            json!({"fuse":[{"field":"prompt","semantic":"coffee","extra":1}]}),
+        ] {
+            assert_eq!(call("/v1/logs/query", bad.clone()).status, 400, "{bad}");
+        }
+
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn ranked_field_references_preserve_order_and_identity_across_compaction() {
         use serde_json::json;
         let dir = std::env::temp_dir().join(format!("field-refs-{}", std::process::id()));
@@ -2578,5 +2954,232 @@ mod tests {
         assert_eq!(metrics["data"]["result"][0]["values"], serde_json::json!([[5, "123"]]));
         drop(db);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn byov_ingest_works_across_head_wal_raw_compaction_and_recompaction_with_all_and_line_only() {
+        use crate::storage::ObjectStore;
+        use serde_json::json;
+
+        let dir = std::env::temp_dir().join(format!("byov-e2e-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bucket = MemBucket::new();
+        let open_db = |bucket: Arc<MemBucket>| {
+            let (db, replayed) = UnifiedDb::new_with_wal(
+                bucket,
+                dir.join("vec"),
+                dir.join("wal"),
+                "w",
+                16 << 20,
+            )
+            .unwrap();
+            db.logs
+                .set_log_index_mode(Some(log_object::LogIndexMode::Ranked));
+            // Deliberately leave --log-ranked-fields empty AND --embed-model-dir unset!
+            (db, replayed)
+        };
+        let call = |db: &UnifiedDb, path: &str, body: serde_json::Value| {
+            let s = body.to_string();
+            dispatch(db, "POST", path, "", "ops", "", s.as_bytes())
+        };
+        let post = |db: &UnifiedDb, path: &str, body: serde_json::Value| {
+            let resp = call(db, path, body);
+            assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+            serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()
+        };
+
+        let (db, _) = open_db(bucket.clone());
+        let doc1_notes = "prefix noise. database connection pool exhausted under load";
+        let span_start = doc1_notes.find("database").unwrap();
+        let span_len = doc1_notes.len() - span_start;
+
+        // 1. Ingest with BYOV vectors (both whole-field _msg and multi-chunk spans on "notes").
+        let ingest1 = json!({
+            "labels": {"service": "checkout"},
+            "entries": [
+                {
+                    "t": 1700000000,
+                    "line": "checkout timeout after upstream stall",
+                    "fields": {"notes": doc1_notes},
+                    "vectors": {
+                        "_msg": [1.0, 0.0, 0.0, 0.0],
+                        "notes": [
+                            {"start": 0, "len": span_start, "vector": [0.0, 0.0, 0.0, 1.0]},
+                            {"start": span_start, "len": span_len, "vector": [0.0, 1.0, 0.0, 0.0]}
+                        ]
+                    }
+                },
+                {
+                    "t": 1700000001,
+                    "line": "tls handshake certificate expired on ingress",
+                    "fields": {"notes": "renew wildcard cert"},
+                    "vectors": {
+                        "_msg": [0.0, 0.0, 1.0, 0.0],
+                        "notes": [0.0, 0.0, 1.0, 0.0]
+                    }
+                }
+            ]
+        });
+        assert_eq!(post(&db, "/v1/logs/ingest", ingest1)["ingested"], 2);
+
+        let verify_queries = |db: &UnifiedDb, stage: &str| {
+            // Hybrid {"all": true} lexical + BYOV vector on _msg.
+            let q1 = post(
+                db,
+                "/v1/logs/query",
+                json!({
+                    "bm25": "upstream",
+                    "fuse": [
+                        {"all": true, "weight": 1.0},
+                        {"line_only": true, "vector": [1.0, 0.0, 0.0, 0.0], "weight": 1.0}
+                    ],
+                    "limit": 2,
+                    "passages": {"count": 1, "chars": 128}
+                }),
+            );
+            assert_eq!(q1["hits"][0]["line"], "checkout timeout after upstream stall", "{stage}");
+            // Verify internal BYOV_COLUMN never leaks into returned fields.
+            let fields_obj = q1["hits"][0]["fields"].as_object().unwrap();
+            assert!(!fields_obj.contains_key(log_object::vector_index::BYOV_COLUMN), "{stage}");
+            assert_eq!(fields_obj.get("notes").and_then(|v| v.as_str()), Some(doc1_notes), "{stage}");
+
+            // Multi-chunk BYOV query on "notes" selects the exact winning chunk span!
+            let q2 = post(
+                db,
+                "/v1/logs/query",
+                json!({
+                    "fuse": [{"field": "notes", "vector": [0.0, 1.0, 0.0, 0.0]}],
+                    "limit": 1,
+                    "passages": {"count": 1, "chars": 200}
+                }),
+            );
+            assert_eq!(q2["hits"][0]["line"], "checkout timeout after upstream stall", "{stage}");
+            assert_eq!(
+                q2["hits"][0]["passages"][0][0]["text"],
+                "database connection pool exhausted under load",
+                "{stage}"
+            );
+
+            // Second doc via BYOV on _msg.
+            let q3 = post(
+                db,
+                "/v1/logs/query",
+                json!({
+                    "fuse": [{"line_only": true, "vector": [0.0, 0.0, 1.0, 0.0]}],
+                    "limit": 1
+                }),
+            );
+            assert_eq!(
+                q3["hits"][0]["line"],
+                "tls handshake certificate expired on ingress",
+                "{stage}"
+            );
+        };
+
+        // Stage 1: Unflushed head.
+        verify_queries(&db, "head");
+        drop(db);
+
+        // Stage 2: WAL replay into fresh db.
+        let (db, replayed) = open_db(bucket.clone());
+        assert_eq!(replayed, 1);
+        verify_queries(&db, "wal-replay");
+
+        // Stage 3: Raw flush on disk.
+        db.flush_logs("ops").unwrap();
+        verify_queries(&db, "raw-disk");
+
+        // Stage 4: Compact to 1d (BYOV_COLUMN moves into VEC1 and is stripped from zform blocks).
+        post(&db, "/v1/maintain", json!({"now_ns": "1700172800000000000"}));
+        let objs = db.logs.engine().list_objects("ops").unwrap();
+        assert_eq!(objs.len(), 1);
+        let raw_bytes = bucket.get(&objs[0].key).unwrap();
+        let view = log_object::store_view::NativeView::whole(raw_bytes).unwrap();
+        let vdir = view.vector_fields().unwrap();
+        assert_eq!(vdir.dim, 4);
+        assert_eq!(vdir.model_fingerprint, 0);
+        assert!(vdir.fields.contains_key(""));
+        assert!(vdir.fields.contains_key("notes"));
+        assert!(
+            !view.has_stored_column(log_object::vector_index::BYOV_COLUMN),
+            "compacted zform object must strip BYOV_COLUMN"
+        );
+        verify_queries(&db, "compacted-vec1");
+
+        // Stage 5: Ingest a second BYOV batch, flush, and re-compact (merges existing VEC1 + new raw BYOV!).
+        let ingest2 = json!({
+            "labels": {"service": "checkout"},
+            "entries": [
+                {
+                    "t": 1700000005,
+                    "line": "disk quota exceeded on journal volume",
+                    "vectors": {"_msg": [0.0, 0.0, 0.0, 1.0]}
+                }
+            ],
+            "flush": true
+        });
+        assert_eq!(post(&db, "/v1/logs/ingest", ingest2)["ingested"], 1);
+        post(&db, "/v1/maintain", json!({"now_ns": "1700259200000000000"}));
+        verify_queries(&db, "recompacted-vec1");
+        let q_new = post(
+            &db,
+            "/v1/logs/query",
+            json!({
+                "fuse": [{"line_only": true, "vector": [0.0, 0.0, 0.0, 1.0]}],
+                "limit": 1
+            }),
+        );
+        assert_eq!(q_new["hits"][0]["line"], "disk quota exceeded on journal volume");
+
+        // Stage 6: Fieldless object without --log-ranked-fields uses aggregate index for line_only!
+        let fieldless = json!({
+            "labels": {"service": "sshd"},
+            "entries": [
+                {"t": 1700000010, "line": "Failed password for invalid user admin"},
+                {"t": 1700000011, "line": "Accepted publickey for deploy from 10.0.0.5"}
+            ],
+            "flush": true
+        });
+        let resp_fl = dispatch(&db, "POST", "/v1/logs/ingest", "", "fieldless", "", fieldless.to_string().as_bytes());
+        assert_eq!(resp_fl.status, 200);
+        let resp_m = dispatch(&db, "POST", "/v1/maintain", "", "fieldless", "", br#"{"now_ns":"1700172800000000000"}"#);
+        assert_eq!(resp_m.status, 200);
+        let fl_objs = db.logs.engine().list_objects("fieldless").unwrap();
+        assert_eq!(fl_objs.len(), 1);
+        let fl_view = log_object::store_view::NativeView::whole(bucket.get(&fl_objs[0].key).unwrap()).unwrap();
+        assert!(fl_view.logical_fields_empty().unwrap(), "fieldless object must certify zero logical fields");
+        assert!(fl_view.ranked_fields().unwrap().fields.is_empty(), "no per-field postings without --log-ranked-fields");
+        let resp_q = dispatch(
+            &db,
+            "POST",
+            "/v1/logs/query",
+            "",
+            "fieldless",
+            "",
+            br#"{"bm25":"invalid user","fuse":[{"line_only":true},{"all":true}],"limit":1}"#,
+        );
+        assert_eq!(resp_q.status, 200, "{}", String::from_utf8_lossy(&resp_q.body));
+        let fl_hits: serde_json::Value = serde_json::from_slice(&resp_q.body).unwrap();
+        assert_eq!(fl_hits["hits"][0]["line"], "Failed password for invalid user admin");
+
+        // Stage 7: Validation errors on BYOV ingest and {"all": true}.
+        for bad_ingest in [
+            json!({"labels":{"s":"a"},"entries":[{"t":1,"line":"hi","vectors":{"_msg":[]}}]}),
+            json!({"labels":{"s":"a"},"entries":[{"t":1,"line":"hi","vectors":{"_msg":[{"start":0,"len":99,"vector":[1.0,0.0]}]}}]}),
+            json!({"labels":{"s":"a"},"entries":[{"t":1,"line":"hi","vectors":{"_msg":[1.0,0.0]}},{"t":2,"line":"yo","vectors":{"_msg":[1.0,0.0,0.0]}}]}),
+            json!({"labels":{"s":"a"},"entries":[{"t":1,"line":"hi","vectors":{"_msg":[{"start":0,"vector":[1.0,0.0]}]}}]}),
+        ] {
+            assert_eq!(call(&db, "/v1/logs/ingest", bad_ingest.clone()).status, 400, "{bad_ingest}");
+        }
+        for bad_query in [
+            json!({"bm25":"x","fuse":[{"all":true,"line_only":true}]}),
+            json!({"fuse":[{"all":true,"vector":[1.0,0.0,0.0,0.0]}]}),
+            json!({"bm25":"x","fuse":[{"all":true,"semantic":true}]}),
+        ] {
+            assert_eq!(call(&db, "/v1/logs/query", bad_query.clone()).status, 400, "{bad_query}");
+        }
+
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
     }
 }
