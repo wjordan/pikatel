@@ -79,6 +79,8 @@ FLOOR = {
     "read_bytes": 1e-5,
     "read_rounds": 0.1,
     "read_requests": 1.0,
+    "write_bytes": 1e-5,
+    "write_requests": 1.0,
     "peak_rss": float(1 << 20),
     "coverage": 1.0,
     "cold_time": 5e-3,

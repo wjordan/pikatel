@@ -302,6 +302,13 @@ class ScoreTest(unittest.TestCase):
         verdict, areas = self.verdicts(a, c)
         self.assertEqual((verdict, areas["write_requests.logs"]), ("accept", "better"))
 
+    def test_an_engine_that_writes_nothing_to_the_store_still_scores(self):
+        silent = record()
+        for phase in ("ingest", "settle"):
+            silent["phases"][phase].update(bytes_in=0, requests=0)
+        for entry in score.areas([silent], "instructions").values():
+            self.assertGreater(score.headline(entry), 0)
+
     def test_write_bytes_alone_is_priced_not_blocking(self):
         a = record(stored=100)
         b = record(stored=90)
