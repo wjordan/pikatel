@@ -2182,6 +2182,13 @@ impl LogsStore {
     }
 
     /// Removes the tenant head (only once it is due a size flush when `full_only`).
+    /// Whether the tenant's head is due a flush that `detach` refuses until the one ahead of it is written.
+    pub(crate) fn head_stalled(&self, tenant: &str) -> bool {
+        let g = self.head.lock().unwrap();
+        let full = self.head_flush_bytes > 0 && g.get(tenant).is_some_and(|th| th.bytes >= self.head_flush_bytes);
+        full && self.pending.lock().unwrap().get(tenant).is_some_and(|heads| !heads.is_empty())
+    }
+
     pub(crate) fn detach(&self, tenant: &str, full_only: bool) -> Option<Arc<TenantHead>> {
         let mut g = self.head.lock().unwrap();
         let mut pending = self.pending.lock().unwrap();

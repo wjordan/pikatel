@@ -62,10 +62,14 @@ pub struct UnifiedDb {
 struct DetachedFlushes { state: Mutex<DetachedState>, changed: Condvar }
 
 #[derive(Default)]
-struct DetachedState { slots: usize, epoch: u64, before_cut: usize, after_cut: usize, failed: HashSet<String> }
+struct DetachedState { slots: usize, epoch: u64, before_cut: usize, after_cut: usize, finished: u64, failed: HashSet<String> }
 
 /// Bounds detached heads held in memory; further size-triggered writers wait.
 const MAX_DETACHED_FLUSHES: usize = 2;
+
+/// How long a writer to a full head waits for the flush ahead of it before admission alone
+/// bounds the head.
+const HEAD_STALL_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl DetachedFlushes {
     fn reserve(&self) {
@@ -95,8 +99,18 @@ impl DetachedFlushes {
         if epoch < s.epoch { s.before_cut -= 1 } else { s.after_cut -= 1 }
         // A failure merged its rows back into a live head, possibly after the cut looked idle.
         if !ok { s.failed.insert(tenant.to_owned()); }
+        s.finished += 1;
         drop(s);
         self.changed.notify_all();
+    }
+    fn finished(&self) -> u64 {
+        self.state.lock().unwrap().finished
+    }
+    /// Waits until a flush finishes after `seen` was read; false on reaching `until`.
+    fn wait_finish(&self, seen: u64, until: std::time::Instant) -> bool {
+        let s = self.state.lock().unwrap();
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        !self.changed.wait_timeout_while(s, left, |s| s.finished == seen).unwrap().1.timed_out()
     }
     /// Called under the exclusive gate.
     fn cut(&self) {
@@ -384,6 +398,13 @@ impl UnifiedDb {
             return Ok(());
         }
         let check_fields = LogsStore::prepare_fields(&mut streams);
+        // A head that filled while the one before it writes cannot detach. Growing it would
+        // make the next flush longer still, until a fast writer meets the admission limit.
+        let until = std::time::Instant::now() + HEAD_STALL_MAX;
+        loop {
+            let seen = self.detached.finished();
+            if !self.logs.head_stalled(tenant) || !self.detached.wait_finish(seen, until) { break; }
+        }
         let mut charge = self.admission.reserve(tenant, crate::ingestion::log_bytes(&streams))?;
         let wal_bytes = match (&self.wal, body) {
             (Some(_), None) => Some(crate::log_wal::encode_fields(&streams, &self.memory_budget(), check_fields)?),
@@ -1198,6 +1219,27 @@ mod tests {
         assert_eq!(sorted_msgs(&db, "t"), ["a"]);
         drop(db);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_full_head_waits_for_the_flush_ahead_of_it() {
+        let bucket = TestBucket::new();
+        let cfg = EngineConfig { head_flush_bytes: 1, manifest_interval: 0, ..Default::default() };
+        let dir = std::env::temp_dir().join(format!("head-stall-{}", std::process::id()));
+        let db = Arc::new(UnifiedDb::new_with_base_config(bucket.clone(), dir, cfg, 1 << 20).unwrap());
+        let (entered, release) = bucket.hold();
+        db.append_logs_owned("t", log_row("a")).unwrap();
+        entered.recv_timeout(std::time::Duration::from_millis(500)).unwrap();
+        // The head was empty, so this goes in and fills it behind the held flush.
+        db.append_logs_owned("t", log_row("b")).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer = { let db = db.clone(); std::thread::spawn(move || { db.append_logs_owned("t", log_row("c")).unwrap(); done_tx.send(()).unwrap(); }) };
+        assert!(done_rx.recv_timeout(std::time::Duration::from_millis(50)).is_err(), "a full head grew past the flush ahead of it");
+        release.send(()).unwrap();
+        done_rx.recv_timeout(std::time::Duration::from_millis(500)).expect("the writer stayed stalled after the flush");
+        writer.join().unwrap();
+        db.flush_all("t").unwrap();
+        assert_eq!(sorted_msgs(&db, "t"), ["a", "b", "c"]);
     }
 
     #[test]
